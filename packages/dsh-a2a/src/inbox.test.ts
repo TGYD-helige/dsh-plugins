@@ -1025,4 +1025,519 @@ describe('native A2A inbox', () => {
     await queued.execution;
     expect(f.agent.inbox.nextTurn).toHaveLength(0);
   });
+
+  it('serializes admission and rejects cross-protocol duplicates before TaskStore or inbox writes', async () => {
+    const store = new MemoryTaskStore();
+    const save = vi.spyOn(store, 'save');
+    const f = harness([], store);
+    let releaseExternal!: () => void;
+    const externalBusy = new Promise<void>((resolve) => {
+      releaseExternal = resolve;
+    });
+    const order: string[] = [];
+    const seen = new Set<string>(['dup-msg']);
+    const coordinate = vi.fn(
+      async (
+        request: {
+          sessionId: string;
+          protocol: 'a2a';
+          messageId: string;
+          taskId: string;
+          signal: AbortSignal;
+        },
+        run: () => Promise<unknown>,
+      ) => {
+        order.push(`enter:${request.messageId}`);
+        await externalBusy;
+        if (seen.has(request.messageId)) {
+          order.push(`reject:${request.messageId}`);
+          throw new Error('Duplicate message across protocols.');
+        }
+        seen.add(request.messageId);
+        try {
+          return await run();
+        } finally {
+          order.push(`exit:${request.messageId}`);
+        }
+      },
+    );
+    f.ctx.provide('a2aAdmission', { coordinate });
+
+    const duplicate = f.send('dup-msg', { parked: true });
+    await vi.waitFor(() => expect(coordinate).toHaveBeenCalledTimes(1));
+    expect(save).not.toHaveBeenCalled();
+    expect(f.agent.send).not.toHaveBeenCalled();
+
+    releaseExternal();
+    await duplicate.execution;
+    expect(save).not.toHaveBeenCalled();
+    expect(f.agent.send).not.toHaveBeenCalled();
+    expect(duplicate.events.at(-1)?.data.status.state).toBe(TaskState.TASK_STATE_FAILED);
+    expect(duplicate.events.at(-1)?.data.status.message.parts[0].content.value).toContain(
+      'Duplicate message across protocols.',
+    );
+
+    const fresh = f.send('fresh-msg', { parked: true });
+    await vi.waitFor(() => expect(f.agent.inbox.nextTurn).toHaveLength(1));
+    expect(order).toEqual(['enter:dup-msg', 'reject:dup-msg', 'enter:fresh-msg', 'exit:fresh-msg']);
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(f.agent.send).toHaveBeenCalledTimes(1);
+
+    const followupDup = Message.fromJSON({
+      messageId: 'dup-msg',
+      taskId: 'task-fresh-msg',
+      contextId: 'context',
+      role: 'ROLE_USER',
+      parts: [{ text: 'dup-msg' }],
+    });
+    await expect(f.native.beforeMessage(followupDup, new ServerCallContext())).rejects.toThrow(
+      'Duplicate message across protocols.',
+    );
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(f.agent.send).toHaveBeenCalledTimes(1);
+
+    await f.native.clear('context');
+    await fresh.execution;
+  });
+
+  it('releases a fresh pre-TaskStore reservation on confirmed pre-checkpoint cancellation without writing TaskStore or inbox', async () => {
+    const store = new MemoryTaskStore();
+    const save = vi.spyOn(store, 'save');
+    const f = harness([], store);
+    let finishReserve!: (reserved: boolean) => void;
+    const release = vi.fn(async (_reservation: unknown) => {});
+    const reserveStarted = new Promise<void>((resolve) => {
+      const reserve = vi.fn(
+        () =>
+          new Promise<boolean>((done) => {
+            finishReserve = done;
+            resolve();
+          }),
+      );
+      f.ctx.provide('a2aAdmission', { reserve, release });
+    });
+
+    const pending = f.send('one', { parked: true });
+    await reserveStarted;
+    await f.native.pause('context');
+    finishReserve(true);
+    await pending.execution;
+
+    await vi.waitFor(() => expect(release).toHaveBeenCalledTimes(1));
+    expect(release).toHaveBeenCalledWith(
+      expect.objectContaining({
+        session: f.agent.session,
+        sessionId: 'context',
+        taskId: 'task-one',
+        messageId: 'one',
+        dshMessageId: expect.any(String),
+      }),
+    );
+    expect(release.mock.calls[0]?.[0]).not.toHaveProperty('signal');
+    expect(save).not.toHaveBeenCalled();
+    expect(f.agent.send).not.toHaveBeenCalled();
+    expect(f.agent.inbox.nextTurn).toHaveLength(0);
+  });
+
+  it('skips release on pre-checkpoint cancellation when reserve did not create a fresh reservation', async () => {
+    const store = new MemoryTaskStore();
+    const save = vi.spyOn(store, 'save');
+    const f = harness([], store);
+    let finishReserve!: (reserved: boolean) => void;
+    const release = vi.fn(async (_reservation: unknown) => {});
+    const reserveStarted = new Promise<void>((resolve) => {
+      f.ctx.provide('a2aAdmission', {
+        reserve: vi.fn(
+          () =>
+            new Promise<boolean>((done) => {
+              finishReserve = done;
+              resolve();
+            }),
+        ),
+        release,
+      });
+    });
+
+    const pending = f.send('one', { parked: true });
+    await reserveStarted;
+    await f.native.pause('context');
+    finishReserve(false);
+    await pending.execution;
+
+    expect(release).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+    expect(f.agent.send).not.toHaveBeenCalled();
+  });
+
+  it('completes inbox commit without releasing reservation when canceled after TaskStore checkpoint begins', async () => {
+    const store = new MemoryTaskStore();
+    let finishCheckpoint!: () => void;
+    let checkpointStarted!: () => void;
+    const checkpointEntered = new Promise<void>((resolve) => {
+      checkpointStarted = resolve;
+    });
+    const originalSave = store.save.bind(store);
+    vi.spyOn(store, 'save').mockImplementation(async (task, context) => {
+      checkpointStarted();
+      await new Promise<void>((resolve) => {
+        finishCheckpoint = resolve;
+      });
+      await originalSave(task, context);
+    });
+    const f = harness([], store);
+    const reserve = vi.fn(async () => true);
+    const release = vi.fn(async (_reservation: unknown) => {});
+    f.ctx.provide('a2aAdmission', { reserve, release });
+
+    const pending = f.send('one', { parked: true });
+    await checkpointEntered;
+    await f.native.pause('context');
+    finishCheckpoint();
+    await pending.execution;
+    await vi.waitFor(() => expect(f.agent.send).toHaveBeenCalledTimes(1));
+
+    expect(reserve).toHaveBeenCalledTimes(1);
+    expect(release).not.toHaveBeenCalled();
+    expect(f.agent.inbox.nextTurn).toHaveLength(1);
+    await f.native.clear('context');
+  });
+
+  it('propagates reservation flush failure without invoking TaskStore save, release, or inbox send', async () => {
+    const store = new MemoryTaskStore();
+    const save = vi.spyOn(store, 'save');
+    const f = harness([], store);
+    const release = vi.fn(async (_reservation: unknown) => {});
+    f.ctx.provide('a2aAdmission', {
+      reserve: vi.fn(async () => {
+        throw new Error('reservation flush failed');
+      }),
+      release,
+    });
+
+    const pending = f.send('one', { parked: true });
+    await pending.execution;
+
+    expect(save).not.toHaveBeenCalled();
+    expect(release).not.toHaveBeenCalled();
+    expect(f.agent.send).not.toHaveBeenCalled();
+    expect(pending.events.at(-1)?.data.status.state).toBe(TaskState.TASK_STATE_FAILED);
+    expect(pending.events.at(-1)?.data.status.message.parts[0].content.value).toContain(
+      'reservation flush failed',
+    );
+  });
+
+  it('aborts an admission queued in coordinate without writing TaskStore or inbox and allows later admissions', async () => {
+    const store = new MemoryTaskStore();
+    const save = vi.spyOn(store, 'save');
+    const f = harness([], store);
+    let queuedSignal: AbortSignal | undefined;
+    let entered!: () => void;
+    const coordinateEntered = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const reserve = vi.fn(async () => true);
+    const coordinate = vi.fn(
+      async (request: { messageId: string; signal: AbortSignal }, run: () => Promise<unknown>) => {
+        if (request.messageId === 'queued') {
+          queuedSignal = request.signal;
+          entered();
+          await new Promise<never>((_resolve, reject) => {
+            request.signal.addEventListener('abort', () => reject(request.signal.reason), {
+              once: true,
+            });
+          });
+        }
+        return run();
+      },
+    );
+    f.ctx.provide('a2aAdmission', { coordinate, reserve });
+
+    const queued = f.send('queued', { parked: true });
+    await coordinateEntered;
+    await f.native.pause('context');
+    await queued.execution;
+
+    expect(queuedSignal?.aborted).toBe(true);
+    expect(reserve).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+    expect(f.agent.send).not.toHaveBeenCalled();
+
+    await f.native.wake('context');
+    const next = f.send('after-abort', { parked: true });
+    await vi.waitFor(() => expect(f.agent.inbox.nextTurn).toHaveLength(1));
+    expect(reserve).toHaveBeenCalledTimes(1);
+    expect(save).toHaveBeenCalledTimes(1);
+    await f.native.clear('context');
+    await next.execution;
+  });
+
+  it('completes graceful shutdown cleanly when aborting an in-flight reservation after release', async () => {
+    const store = new MemoryTaskStore();
+    const save = vi.spyOn(store, 'save');
+    const f = harness([], store);
+    let finishReserve!: (reserved: boolean) => void;
+    let released = false;
+    const reserveStarted = new Promise<void>((resolve) => {
+      f.ctx.provide('a2aAdmission', {
+        reserve: vi.fn(
+          () =>
+            new Promise<boolean>((done) => {
+              finishReserve = done;
+              resolve();
+            }),
+        ),
+        release: vi.fn(async () => {
+          released = true;
+        }),
+      });
+    });
+
+    const pending = f.send('one', { parked: true });
+    await reserveStarted;
+    const shutdown = f.native.shutdown();
+    finishReserve(true);
+    await expect(shutdown).resolves.toBeUndefined();
+    await pending.execution;
+
+    expect(released).toBe(true);
+    expect(save).not.toHaveBeenCalled();
+    expect(f.agent.send).not.toHaveBeenCalled();
+  });
+
+  it('completes graceful shutdown cleanly when reserve resolves false before admission abort runs', async () => {
+    const store = new MemoryTaskStore();
+    const save = vi.spyOn(store, 'save');
+    const f = harness([], store);
+    let finishReserve!: (reserved: boolean) => void;
+    const release = vi.fn(async (_reservation: unknown) => {});
+    const reserveStarted = new Promise<void>((resolve) => {
+      f.ctx.provide('a2aAdmission', {
+        reserve: vi.fn(
+          () =>
+            new Promise<boolean>((done) => {
+              finishReserve = done;
+              resolve();
+            }),
+        ),
+        release,
+      });
+    });
+
+    const pending = f.send('one', { parked: true });
+    await reserveStarted;
+    const shutdown = f.native.shutdown();
+    finishReserve(false);
+    await expect(shutdown).resolves.toBeUndefined();
+    await pending.execution;
+
+    expect(release).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+    expect(f.agent.send).not.toHaveBeenCalled();
+  });
+
+  it('logs release failures after a non-shutdown abort without writing TaskStore or inbox', async () => {
+    const store = new MemoryTaskStore();
+    const save = vi.spyOn(store, 'save');
+    const f = harness([], store);
+    let finishReserve!: (reserved: boolean) => void;
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const reserveStarted = new Promise<void>((resolve) => {
+      f.ctx.provide('a2aAdmission', {
+        reserve: vi.fn(
+          () =>
+            new Promise<boolean>((done) => {
+              finishReserve = done;
+              resolve();
+            }),
+        ),
+        release: vi.fn(async () => {
+          throw new Error('release store unavailable');
+        }),
+      });
+    });
+
+    const pending = f.send('one', { parked: true });
+    await reserveStarted;
+    await f.native.pause('context');
+    finishReserve(true);
+    await pending.execution;
+
+    await vi.waitFor(() =>
+      expect(error).toHaveBeenCalledWith(
+        '[dsh-a2a] admission reservation release failed:',
+        expect.objectContaining({ message: 'release store unavailable' }),
+      ),
+    );
+    expect(save).not.toHaveBeenCalled();
+    expect(f.agent.send).not.toHaveBeenCalled();
+  });
+
+  it('waits for in-flight reservation release during shutdown even after clear removes the context', async () => {
+    const store = new MemoryTaskStore();
+    const f = harness([], store);
+    let finishReserve!: (reserved: boolean) => void;
+    let finishRelease!: () => void;
+    let releaseFinished = false;
+    let releaseEntered!: () => void;
+    const releaseStarted = new Promise<void>((resolve) => {
+      releaseEntered = resolve;
+    });
+    const reserveStarted = new Promise<void>((resolve) => {
+      f.ctx.provide('a2aAdmission', {
+        reserve: vi.fn(
+          () =>
+            new Promise<boolean>((done) => {
+              finishReserve = done;
+              resolve();
+            }),
+        ),
+        release: vi.fn(
+          () =>
+            new Promise<void>((done) => {
+              releaseEntered();
+              finishRelease = () => {
+                releaseFinished = true;
+                done();
+              };
+            }),
+        ),
+      });
+    });
+
+    const pending = f.send('one', { parked: true });
+    await reserveStarted;
+    await f.native.clear('context');
+    await pending.execution;
+
+    let shutdownSettled = false;
+    const shutdown = f.native.shutdown().then(() => {
+      shutdownSettled = true;
+    });
+    await Promise.resolve();
+    expect(shutdownSettled).toBe(false);
+
+    finishReserve(true);
+    await releaseStarted;
+    expect(shutdownSettled).toBe(false);
+
+    finishRelease();
+    await shutdown;
+    expect(releaseFinished).toBe(true);
+    expect(shutdownSettled).toBe(true);
+  });
+
+  it('preserves task history appended while reserve is pending and releases reservation if store load fails', async () => {
+    const store = new MemoryTaskStore();
+    const f = harness([], store);
+    const first = f.send('one', { parked: true });
+    await vi.waitFor(() => expect(f.agent.inbox.nextTurn).toHaveLength(1));
+
+    let finishReserve!: (reserved: boolean) => void;
+    const release = vi.fn(async (_reservation: unknown) => {});
+    let reserveEntered!: () => void;
+    const reserveStarted = new Promise<void>((resolve) => {
+      reserveEntered = resolve;
+    });
+    const reserve = vi
+      .fn(async () => true)
+      .mockImplementationOnce(
+        () =>
+          new Promise<boolean>((done) => {
+            finishReserve = done;
+            reserveEntered();
+          }),
+      );
+    f.ctx.provide('a2aAdmission', { reserve, release });
+
+    const followup = Message.fromJSON({
+      messageId: 'two',
+      taskId: 'task-one',
+      contextId: 'context',
+      role: 'ROLE_USER',
+      parts: [{ text: 'two' }],
+    });
+    const admitting = f.native.beforeMessage(followup, new ServerCallContext());
+    await reserveStarted;
+
+    // Simulate a tool-call status message appended to task history while reserve() is pending.
+    const existing = (await store.load('task-one', new ServerCallContext()))!;
+    const toolStatus = Message.fromJSON({
+      messageId: 'tool-call-1',
+      taskId: 'task-one',
+      contextId: 'context',
+      role: 'ROLE_AGENT',
+      parts: [{ text: 'calling tool' }],
+    });
+    await store.save(
+      { ...existing, history: [...existing.history, toolStatus] },
+      new ServerCallContext(),
+    );
+
+    finishReserve(true);
+    await admitting;
+
+    const after = (await store.load('task-one', new ServerCallContext()))!;
+    expect(after.history.map((m) => m.messageId)).toEqual(['one', 'tool-call-1', 'two']);
+    expect(release).not.toHaveBeenCalled();
+
+    // If post-reservation store.load fails, the fresh reservation must be released before rethrowing.
+    const loadSpy = vi.spyOn(store, 'load');
+    loadSpy
+      .mockResolvedValueOnce(after) // beforeMessage initial task lookup
+      .mockRejectedValueOnce(new Error('store load failed')); // post-reserve reload inside admit
+    const third = Message.fromJSON({
+      messageId: 'three',
+      taskId: 'task-one',
+      contextId: 'context',
+      role: 'ROLE_USER',
+      parts: [{ text: 'three' }],
+    });
+    await expect(f.native.beforeMessage(third, new ServerCallContext())).rejects.toThrow(
+      'store load failed',
+    );
+    expect(release).toHaveBeenCalledTimes(1);
+    expect(release).toHaveBeenCalledWith(expect.objectContaining({ messageId: 'three' }));
+
+    await f.native.clear('context');
+    await first.execution;
+  });
+
+  it('retains shutdown release failures even when they reject before shutdown snapshots that context', async () => {
+    const store = new MemoryTaskStore();
+    const f = harness([], store);
+    let finishReserve!: (reserved: boolean) => void;
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const reserveStarted = new Promise<void>((resolve) => {
+      f.ctx.provide('a2aAdmission', {
+        reserve: vi.fn(
+          () =>
+            new Promise<boolean>((done) => {
+              finishReserve = done;
+              resolve();
+            }),
+        ),
+        release: vi.fn(async () => {
+          throw new Error('early shutdown release failed');
+        }),
+      });
+    });
+
+    const pending = f.send('one', { parked: true });
+    await reserveStarted;
+    // Start shutdown (sets this.stopping = true and yields at Promise.allSettled before snapshotting run.commits).
+    const shutdown = f.native.shutdown();
+    // Resolve reserve immediately so release fails before shutdown reaches the run.commits snapshot loop.
+    finishReserve(true);
+
+    await expect(shutdown).rejects.toMatchObject({
+      errors: expect.arrayContaining([
+        expect.objectContaining({ message: 'early shutdown release failed' }),
+      ]),
+    });
+    await pending.execution;
+    expect(error).toHaveBeenCalledWith(
+      '[dsh-a2a] admission reservation release failed:',
+      expect.objectContaining({ message: 'early shutdown release failed' }),
+    );
+  });
 });
