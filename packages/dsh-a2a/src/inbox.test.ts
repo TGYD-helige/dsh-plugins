@@ -1556,13 +1556,14 @@ describe('native A2A inbox', () => {
     const snapshot = await f.native.wakeRecovered('context', new Set([recoveredId]));
 
     expect(sendSpy).not.toHaveBeenCalled();
+    expect(f.consumed).toEqual([]);
     expect(snapshot.nextTurn.map((item) => item.id)).toEqual([f.agent.inbox.nextTurn[0].id]);
 
     await f.native.clear('context');
     await Promise.all([first.execution, second.execution]);
   });
 
-  it('wakeRecovered wakes queued input when an expected recovery ID is still pending', async () => {
+  it('wakeRecovered wakes queued input in FIFO order when an expected recovery ID is still pending', async () => {
     const store = new MemoryTaskStore();
     const f = harness([], store);
     const first = f.send('recovered', { parked: true });
@@ -1575,12 +1576,11 @@ describe('native A2A inbox', () => {
     const sendSpy = vi.spyOn(f.agent, 'send');
     sendSpy.mockClear();
     await f.native.wakeRecovered('context', new Set([recoveredId]));
+    await Promise.all([first.execution, second.execution]);
 
     expect(sendSpy).toHaveBeenCalledTimes(1);
     expect(sendSpy.mock.calls[0]?.[0].id).toBe(laterId);
     expect(sendSpy.mock.calls[0]?.[2]).toBe(true);
-
-    await f.native.clear('context');
-    await Promise.all([first.execution, second.execution]);
+    expect(f.consumed).toEqual([recoveredId, laterId]);
   });
 });
