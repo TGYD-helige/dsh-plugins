@@ -95,6 +95,33 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 
+/** Host-coordinated admission request for serializing A2A with other session protocols. */
+export interface A2aAdmissionRequest {
+  sessionId: string;
+  protocol: 'a2a';
+  messageId: string;
+  taskId: string;
+  signal: AbortSignal;
+}
+
+/** Pre-TaskStore durable reservation context for an admitted A2A message. */
+export interface A2aAdmissionReservation {
+  session: Session;
+  sessionId: string;
+  taskId: string;
+  messageId: string;
+  dshMessageId: string;
+}
+
+/** Optional host service (`ctx.provide('a2aAdmission', ...)`) for cross-protocol admission. */
+export interface A2aAdmissionCoordinator {
+  coordinate?<T>(request: A2aAdmissionRequest, run: () => Promise<T>): Promise<T>;
+  reserve?(
+    reservation: A2aAdmissionReservation & { signal: AbortSignal },
+  ): Promise<boolean> | boolean;
+  release?(reservation: A2aAdmissionReservation): Promise<void> | void;
+}
+
 /** Same-process queue control; wire messages and task subscriptions remain standard A2A. */
 export interface A2aInbox {
   /** Scoped, conservative candidates; discovery never resolves or wakes an agent. */
@@ -1367,67 +1394,119 @@ export class NativeInbox implements A2aInbox {
     task.controller.signal.addEventListener('abort', onTaskAbort, { once: true });
     if (task.controller.signal.aborted) abort.abort();
     const headers = context.state.get(STATE_HEADERS_KEY);
+    const coordinator = this.ctx.get('a2aAdmission') as A2aAdmissionCoordinator | undefined;
+    const unavailable = () =>
+      abort.signal.aborted ||
+      this.stopping ||
+      this.bridge.isClearing(run.entry.sessionId) ||
+      task.settled;
+    const unavailableError = new Error('Context or task is unavailable.');
+    const assertAvailable = () => {
+      if (!unavailable()) return;
+      abort.signal.throwIfAborted();
+      throw unavailableError;
+    };
+    let committed = false;
+    let releaseFailed = false;
     const work = run.admissionTail.then(async () => {
-      abort.signal.throwIfAborted();
-      const content = await this.content(a2aMessage, run.entry.sessionId, abort.signal);
-      abort.signal.throwIfAborted();
-      const message = createUserMessage({
-        content,
-        source: {
-          kind: 'a2a',
-          taskId: task.task.id,
-          message: JSON.stringify(Message.toJSON(a2aMessage)),
-          target,
-          queuedAt: Date.now(),
-        },
-      });
-      await this.ctx.serial('a2a/before-followup', {
-        agent: run.entry.handle.agent,
-        contextId: run.entry.sessionId,
-        taskId: task.task.id,
-        a2aMessage,
-        dshMessageId: message.id,
-        requestHeaders: headers,
-        signal: abort.signal,
-      });
-      abort.signal.throwIfAborted();
-      if (this.stopping || this.bridge.isClearing(run.entry.sessionId) || task.settled)
-        throw new Error('Context or task is unavailable.');
-      if (duplicate()) throw new Error('This message is already queued.');
-      const saved = await this.store.load(task.task.id, context);
-      abort.signal.throwIfAborted();
-      const history = saved?.history ?? task.task.history;
-      const acceptedHistory = history.some((item) => item.messageId === a2aMessage.messageId)
-        ? history
-        : [...history, markInboxInputPending(a2aMessage)];
-      await this.checkpoint({ ...task.task, history: acceptedHistory }, context);
-      // The durable checkpoint is the admission commit point. A later abort may
-      // reject the caller, but must not strand history without its native input.
-      task.task.history = acceptedHistory;
-      task.headers.set(message.id, headers);
-      accepted?.();
-      if (this.stopping && run.entry.borrowed) {
-        if (this.retainPending && !task.discardInput && !run.discardInput)
-          run.retained[target].push(structuredClone(message));
-        return;
-      }
-      run.entry.handle.agent.send(message, target, wakeup);
-      // Explicit discard markers survive cancel/clear state resets. Disposal
-      // and retain-pending shutdown deliberately leave them unset.
-      if (task.discardInput || run.discardInput) run.entry.handle.agent.inbox.remove(message.id);
-      this.observeInput('admitted', run, message);
-      await this.flush(run.entry.handle.agent.session);
-      void this.ctx
-        .parallel('a2a/message-admitted', {
+      assertAvailable();
+      const execute = async () => {
+        assertAvailable();
+        const content = await this.content(a2aMessage, run.entry.sessionId, abort.signal);
+        abort.signal.throwIfAborted();
+        const message = createUserMessage({
+          content,
+          source: {
+            kind: 'a2a',
+            taskId: task.task.id,
+            message: JSON.stringify(Message.toJSON(a2aMessage)),
+            target,
+            queuedAt: Date.now(),
+          },
+        });
+        await this.ctx.serial('a2a/before-followup', {
+          agent: run.entry.handle.agent,
           contextId: run.entry.sessionId,
           taskId: task.task.id,
-          a2aMessageId: a2aMessage.messageId,
+          a2aMessage,
           dshMessageId: message.id,
           requestHeaders: headers,
-        })
-        .catch((error: unknown) =>
-          console.error('[dsh-a2a] message-admitted listener failed:', error),
+          signal: abort.signal,
+        });
+        assertAvailable();
+        if (duplicate()) throw new Error('This message is already queued.');
+        const saved = await this.store.load(task.task.id, context);
+        assertAvailable();
+        const history = saved?.history ?? task.task.history;
+        const acceptedHistory = history.some((item) => item.messageId === a2aMessage.messageId)
+          ? history
+          : [...history, markInboxInputPending(a2aMessage)];
+        if (coordinator?.reserve) {
+          const reservation: A2aAdmissionReservation = {
+            session: run.entry.handle.agent.session,
+            sessionId: run.entry.sessionId,
+            taskId: task.task.id,
+            messageId: a2aMessage.messageId,
+            dshMessageId: message.id,
+          };
+          const reserved =
+            (await coordinator.reserve({ ...reservation, signal: abort.signal })) === true;
+          if (unavailable()) {
+            if (reserved && coordinator.release) {
+              try {
+                await coordinator.release(reservation);
+              } catch (error) {
+                releaseFailed = true;
+                console.error('[dsh-a2a] admission reservation release failed:', error);
+                throw error;
+              }
+            }
+            assertAvailable();
+          }
+        }
+        committed = true;
+        await this.checkpoint({ ...task.task, history: acceptedHistory }, context);
+        // The durable checkpoint is the admission commit point. A later abort may
+        // reject the caller, but must not strand history without its native input.
+        task.task.history = acceptedHistory;
+        task.headers.set(message.id, headers);
+        accepted?.();
+        if (this.stopping && run.entry.borrowed) {
+          if (this.retainPending && !task.discardInput && !run.discardInput)
+            run.retained[target].push(structuredClone(message));
+          return;
+        }
+        run.entry.handle.agent.send(message, target, wakeup);
+        // Explicit discard markers survive cancel/clear state resets. Disposal
+        // and retain-pending shutdown deliberately leave them unset.
+        if (task.discardInput || run.discardInput) run.entry.handle.agent.inbox.remove(message.id);
+        this.observeInput('admitted', run, message);
+        await this.flush(run.entry.handle.agent.session);
+        void this.ctx
+          .parallel('a2a/message-admitted', {
+            contextId: run.entry.sessionId,
+            taskId: task.task.id,
+            a2aMessageId: a2aMessage.messageId,
+            dshMessageId: message.id,
+            requestHeaders: headers,
+          })
+          .catch((error: unknown) =>
+            console.error('[dsh-a2a] message-admitted listener failed:', error),
+          );
+      };
+      if (coordinator?.coordinate) {
+        return coordinator.coordinate(
+          {
+            sessionId: run.entry.sessionId,
+            protocol: 'a2a',
+            messageId: a2aMessage.messageId,
+            taskId: task.task.id,
+            signal: abort.signal,
+          },
+          execute,
         );
+      }
+      return execute();
     });
     let onAbort!: () => void;
     const admitted = Promise.race([
@@ -1440,8 +1519,19 @@ export class NativeInbox implements A2aInbox {
     ]);
     // Admission order follows the abortable wait, but shutdown separately drains
     // every full commit so an interrupted caller cannot strand durable input.
-    run.commits.add(work);
-    void work.finally(() => run.commits.delete(work)).catch(() => {});
+    // Clean pre-checkpoint aborts initiated by shutdown are expected, not failures.
+    const commit = work.catch((error: unknown) => {
+      if (
+        !committed &&
+        !releaseFailed &&
+        this.stopping &&
+        (error === unavailableError || (abort.signal.aborted && error === abort.signal.reason))
+      )
+        return;
+      throw error;
+    });
+    run.commits.add(commit);
+    void commit.finally(() => run.commits.delete(commit)).catch(() => {});
     run.admissionTail = admitted.catch(() => {});
     try {
       await admitted;

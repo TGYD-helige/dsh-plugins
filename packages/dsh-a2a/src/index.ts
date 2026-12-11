@@ -34,7 +34,15 @@ export type { ExtendedAgentCardProvider } from '@a2a-js/sdk/server';
 export type { A2aApproval, A2aApprovalCodec, A2aApprovalReply } from './approval.js';
 export { defaultApprovalCodec } from './approval.js';
 export type { A2aFileMaterializer } from './content.js';
-export type { A2aInbox, A2aInboxEvent, InboxPageOptions, InboxSnapshot } from './inbox.js';
+export type {
+  A2aAdmissionCoordinator,
+  A2aAdmissionRequest,
+  A2aAdmissionReservation,
+  A2aInbox,
+  A2aInboxEvent,
+  InboxPageOptions,
+  InboxSnapshot,
+} from './inbox.js';
 export { INBOX_EXTENSION } from './inbox.js';
 export type { InboxChange } from './inbox-changes.js';
 export type { SubagentToolSource } from './translator.js';
