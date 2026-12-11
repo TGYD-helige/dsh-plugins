@@ -141,6 +141,12 @@ export interface A2aInbox {
   ): Promise<InboxSnapshot>;
   remove(contextId: string, id: string, page?: InboxPageOptions): Promise<InboxSnapshot>;
   clearPending(contextId: string, page?: InboxPageOptions): Promise<InboxSnapshot>;
+  /** Wake recovered pending input only if at least one expected message ID is still queued. */
+  wakeRecovered(
+    contextId: string,
+    expectedIds: ReadonlySet<string>,
+    page?: InboxPageOptions,
+  ): Promise<InboxSnapshot>;
   executePending(contextId: string, id?: string, page?: InboxPageOptions): Promise<InboxSnapshot>;
   resolve(contextId: string, context?: ServerCallContext): Promise<Agent>;
   content(message: Message, contextId: string, signal?: AbortSignal): Promise<ContentBlock[]>;
@@ -596,6 +602,20 @@ export class NativeInbox implements A2aInbox {
         const messages = this.pending(run);
         run.entry.handle.agent.inbox.clear();
         await this.removed(run, messages);
+      },
+      page,
+    );
+  }
+
+  async wakeRecovered(
+    contextId: string,
+    expectedIds: ReadonlySet<string>,
+    page?: InboxPageOptions,
+  ): Promise<InboxSnapshot> {
+    return this.editQueue(
+      contextId,
+      async () => {
+        await this.wake(contextId, expectedIds);
       },
       page,
     );
@@ -2082,10 +2102,11 @@ export class NativeInbox implements A2aInbox {
     this.requeueClaimed(run);
   }
 
-  async wake(contextId: string): Promise<string[]> {
+  async wake(contextId: string, expectedIds?: ReadonlySet<string>): Promise<string[]> {
     const run = await this.context(contextId);
     const agent = run.entry.handle.agent;
     const pending = this.pending(run);
+    if (expectedIds && !pending.some(({ id }) => expectedIds.has(id))) return [];
     run.paused = false;
     const target = agent.inbox.nextTurn.length ? 'next-turn' : 'next-step';
     const items = target === 'next-turn' ? agent.inbox.nextTurn : agent.inbox.nextStep;
