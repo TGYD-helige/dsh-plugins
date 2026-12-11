@@ -1371,4 +1371,173 @@ describe('native A2A inbox', () => {
     expect(save).not.toHaveBeenCalled();
     expect(f.agent.send).not.toHaveBeenCalled();
   });
+
+  it('waits for in-flight reservation release during shutdown even after clear removes the context', async () => {
+    const store = new MemoryTaskStore();
+    const f = harness([], store);
+    let finishReserve!: (reserved: boolean) => void;
+    let finishRelease!: () => void;
+    let releaseFinished = false;
+    let releaseEntered!: () => void;
+    const releaseStarted = new Promise<void>((resolve) => {
+      releaseEntered = resolve;
+    });
+    const reserveStarted = new Promise<void>((resolve) => {
+      f.ctx.provide('a2aAdmission', {
+        reserve: vi.fn(
+          () =>
+            new Promise<boolean>((done) => {
+              finishReserve = done;
+              resolve();
+            }),
+        ),
+        release: vi.fn(
+          () =>
+            new Promise<void>((done) => {
+              releaseEntered();
+              finishRelease = () => {
+                releaseFinished = true;
+                done();
+              };
+            }),
+        ),
+      });
+    });
+
+    const pending = f.send('one', { parked: true });
+    await reserveStarted;
+    await f.native.clear('context');
+    await pending.execution;
+
+    let shutdownSettled = false;
+    const shutdown = f.native.shutdown().then(() => {
+      shutdownSettled = true;
+    });
+    await Promise.resolve();
+    expect(shutdownSettled).toBe(false);
+
+    finishReserve(true);
+    await releaseStarted;
+    expect(shutdownSettled).toBe(false);
+
+    finishRelease();
+    await shutdown;
+    expect(releaseFinished).toBe(true);
+    expect(shutdownSettled).toBe(true);
+  });
+
+  it('preserves task history appended while reserve is pending and releases reservation if store load fails', async () => {
+    const store = new MemoryTaskStore();
+    const f = harness([], store);
+    const first = f.send('one', { parked: true });
+    await vi.waitFor(() => expect(f.agent.inbox.nextTurn).toHaveLength(1));
+
+    let finishReserve!: (reserved: boolean) => void;
+    const release = vi.fn(async (_reservation: unknown) => {});
+    let reserveEntered!: () => void;
+    const reserveStarted = new Promise<void>((resolve) => {
+      reserveEntered = resolve;
+    });
+    const reserve = vi
+      .fn(async () => true)
+      .mockImplementationOnce(
+        () =>
+          new Promise<boolean>((done) => {
+            finishReserve = done;
+            reserveEntered();
+          }),
+      );
+    f.ctx.provide('a2aAdmission', { reserve, release });
+
+    const followup = Message.fromJSON({
+      messageId: 'two',
+      taskId: 'task-one',
+      contextId: 'context',
+      role: 'ROLE_USER',
+      parts: [{ text: 'two' }],
+    });
+    const admitting = f.native.beforeMessage(followup, new ServerCallContext());
+    await reserveStarted;
+
+    // Simulate a tool-call status message appended to task history while reserve() is pending.
+    const existing = (await store.load('task-one', new ServerCallContext()))!;
+    const toolStatus = Message.fromJSON({
+      messageId: 'tool-call-1',
+      taskId: 'task-one',
+      contextId: 'context',
+      role: 'ROLE_AGENT',
+      parts: [{ text: 'calling tool' }],
+    });
+    await store.save(
+      { ...existing, history: [...existing.history, toolStatus] },
+      new ServerCallContext(),
+    );
+
+    finishReserve(true);
+    await admitting;
+
+    const after = (await store.load('task-one', new ServerCallContext()))!;
+    expect(after.history.map((m) => m.messageId)).toEqual(['one', 'tool-call-1', 'two']);
+    expect(release).not.toHaveBeenCalled();
+
+    // If post-reservation store.load fails, the fresh reservation must be released before rethrowing.
+    const loadSpy = vi.spyOn(store, 'load');
+    loadSpy
+      .mockResolvedValueOnce(after) // beforeMessage initial task lookup
+      .mockRejectedValueOnce(new Error('store load failed')); // post-reserve reload inside admit
+    const third = Message.fromJSON({
+      messageId: 'three',
+      taskId: 'task-one',
+      contextId: 'context',
+      role: 'ROLE_USER',
+      parts: [{ text: 'three' }],
+    });
+    await expect(f.native.beforeMessage(third, new ServerCallContext())).rejects.toThrow(
+      'store load failed',
+    );
+    expect(release).toHaveBeenCalledTimes(1);
+    expect(release).toHaveBeenCalledWith(expect.objectContaining({ messageId: 'three' }));
+
+    await f.native.clear('context');
+    await first.execution;
+  });
+
+  it('retains shutdown release failures even when they reject before shutdown snapshots that context', async () => {
+    const store = new MemoryTaskStore();
+    const f = harness([], store);
+    let finishReserve!: (reserved: boolean) => void;
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const reserveStarted = new Promise<void>((resolve) => {
+      f.ctx.provide('a2aAdmission', {
+        reserve: vi.fn(
+          () =>
+            new Promise<boolean>((done) => {
+              finishReserve = done;
+              resolve();
+            }),
+        ),
+        release: vi.fn(async () => {
+          throw new Error('early shutdown release failed');
+        }),
+      });
+    });
+
+    const pending = f.send('one', { parked: true });
+    await reserveStarted;
+    // Start shutdown (sets this.stopping = true and yields at Promise.allSettled before snapshotting run.commits).
+    const shutdown = f.native.shutdown();
+    // Resolve reserve immediately so release fails before shutdown reaches the run.commits snapshot loop.
+    finishReserve(true);
+
+    await expect(shutdown).rejects.toMatchObject({
+      errors: expect.arrayContaining([
+        expect.objectContaining({ message: 'early shutdown release failed' }),
+      ]),
+    });
+    await pending.execution;
+    expect(error).toHaveBeenCalledWith(
+      '[dsh-a2a] admission reservation release failed:',
+      expect.objectContaining({ message: 'early shutdown release failed' }),
+    );
+  });
 });

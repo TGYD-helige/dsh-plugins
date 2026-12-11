@@ -240,6 +240,8 @@ export class NativeInbox implements A2aInbox {
   private readonly resolving = new Map<string, Promise<ContextRun>>();
   private stopping = false;
   private shutdownPromise?: Promise<void>;
+  private readonly pendingReservations = new Set<Promise<void>>();
+  private readonly releaseFailures: unknown[] = [];
   private readonly preadmitted = new WeakMap<ServerCallContext, Set<string>>();
   server?: A2aServer;
   private readonly persistence?: SessionPersistence;
@@ -1435,34 +1437,63 @@ export class NativeInbox implements A2aInbox {
         });
         assertAvailable();
         if (duplicate()) throw new Error('This message is already queued.');
-        const saved = await this.store.load(task.task.id, context);
-        assertAvailable();
-        const history = saved?.history ?? task.task.history;
-        const acceptedHistory = history.some((item) => item.messageId === a2aMessage.messageId)
-          ? history
-          : [...history, markInboxInputPending(a2aMessage)];
+        let reservation: A2aAdmissionReservation | undefined;
+        let reserved = false;
+        let released = false;
+        const releaseReservation = async () => {
+          if (!reserved || released || !reservation || !coordinator?.release) return;
+          released = true;
+          try {
+            await coordinator.release(reservation);
+          } catch (error) {
+            releaseFailed = true;
+            if (this.stopping) this.releaseFailures.push(error);
+            console.error('[dsh-a2a] admission reservation release failed:', error);
+            throw error;
+          }
+        };
+        let finishReservation: (() => void) | undefined;
         if (coordinator?.reserve) {
-          const reservation: A2aAdmissionReservation = {
+          reservation = {
             session: run.entry.handle.agent.session,
             sessionId: run.entry.sessionId,
             taskId: task.task.id,
             messageId: a2aMessage.messageId,
             dshMessageId: message.id,
           };
-          const reserved =
-            (await coordinator.reserve({ ...reservation, signal: abort.signal })) === true;
-          if (unavailable()) {
-            if (reserved && coordinator.release) {
-              try {
-                await coordinator.release(reservation);
-              } catch (error) {
-                releaseFailed = true;
-                console.error('[dsh-a2a] admission reservation release failed:', error);
-                throw error;
-              }
+          const lifecycle = new Promise<void>((resolve) => {
+            finishReservation = resolve;
+          });
+          this.pendingReservations.add(lifecycle);
+          void lifecycle.finally(() => this.pendingReservations.delete(lifecycle));
+          try {
+            reserved =
+              (await coordinator.reserve({ ...reservation, signal: abort.signal })) === true;
+            if (unavailable()) {
+              await releaseReservation();
+              assertAvailable();
             }
+          } catch (error) {
+            finishReservation?.();
+            throw error;
+          }
+        }
+        let acceptedHistory: Message[];
+        try {
+          const saved = await this.store.load(task.task.id, context);
+          if (unavailable()) {
+            await releaseReservation();
             assertAvailable();
           }
+          const history = saved?.history ?? task.task.history;
+          acceptedHistory = history.some((item) => item.messageId === a2aMessage.messageId)
+            ? history
+            : [...history, markInboxInputPending(a2aMessage)];
+        } catch (error) {
+          await releaseReservation();
+          throw error;
+        } finally {
+          finishReservation?.();
         }
         committed = true;
         await this.checkpoint({ ...task.task, history: acceptedHistory }, context);
@@ -2257,6 +2288,9 @@ export class NativeInbox implements A2aInbox {
           this.observe('disposed', run);
         }
       }
+      while (this.pendingReservations.size) await Promise.allSettled([...this.pendingReservations]);
+      for (const error of this.releaseFailures.splice(0))
+        if (!failures.includes(error)) failures.push(error);
       if (failures.length) throw new AggregateError(failures, 'Native inbox shutdown failed.');
     })();
     return this.shutdownPromise;
