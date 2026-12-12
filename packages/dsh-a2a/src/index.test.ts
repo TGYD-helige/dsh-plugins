@@ -169,7 +169,8 @@ describe('dsh-a2a plugin', () => {
 
   it('mounts discovery and RPC on an existing port without binding it again', async () => {
     const router = express.Router();
-    const host = createServer(express().use(router));
+    const host = createServer();
+    const app = express().use(router);
     host.listen(0, '127.0.0.1');
     await once(host, 'listening');
     const { port } = host.address() as AddressInfo;
@@ -178,19 +179,21 @@ describe('dsh-a2a plugin', () => {
       const options = config({ port });
       options.card.publicUrl = base;
       expect(await mount(ctx, options, router)).toMatchObject({ port: 0 });
+      host.on('request', app);
       const card = await fetch(`${base}/.well-known/agent-card.json`);
       expect(await card.json()).toMatchObject({ name: 'test-agent' });
       const rpc = await fetch(`${base}/a2a/`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', 'A2A-Version': '1.0' },
         body: JSON.stringify({
           jsonrpc: '2.0',
           id: 1,
-          method: 'tasks/get',
-          params: { contextId: 'missing' },
+          method: 'ListTasks',
+          params: { tenant: '' },
         }),
       });
-      expect(await rpc.json()).toMatchObject({ id: 1, result: null });
+      expect(await rpc.json()).toMatchObject({ id: 1, result: { tasks: [] } });
+      host.off('request', app);
       await ctx.fiber.dispose();
       expect(host.listening).toBe(true);
     } finally {
