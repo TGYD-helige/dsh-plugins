@@ -106,7 +106,7 @@ export interface A2aServerOptions {
 export interface A2aServer {
   /** Reattach persistence and task subscriptions without admitting another message. */
   restoreTask(task: Task, context: ServerCallContext): DefaultExecutionEventBus;
-  /** The bound port (differs from options.port when 0). */
+  /** The bound HTTP port, or 0 when the host owns HTTP. */
   port: number;
   grpcPort?: number;
   close(): Promise<void>;

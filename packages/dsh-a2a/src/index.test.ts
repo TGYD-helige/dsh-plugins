@@ -177,7 +177,7 @@ describe('dsh-a2a plugin', () => {
       const embedded = await import('./embedded.js');
       const options = config({ port });
       options.card.publicUrl = base;
-      await embedded.apply(ctx, options);
+      expect(await embedded.apply(ctx, options)).toMatchObject({ port: 0 });
       host.on('request', ctx.a2aHttp.handle);
       const card = await fetch(`${base}/.well-known/agent-card.json`);
       expect(await card.json()).toMatchObject({ name: 'test-agent' });
