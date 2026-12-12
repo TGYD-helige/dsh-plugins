@@ -1,11 +1,15 @@
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { Context } from '@deepseek-ai/cordis';
+import express from 'express';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // The plugin's bridge imports installModelSelection from the dsh-agent root
 // module, which pulls workspace-internal packages absent here (dsh-scope).
 vi.mock('@deepseek-ai/dsh-agent', () => ({ installModelSelection: vi.fn() }));
 
-import { type A2aPluginConfig, apply, Config, inject, name } from './index.js';
+import { type A2aPluginConfig, apply, Config, inject, mount, name } from './index.js';
 
 const config = (overrides: Partial<A2aPluginConfig> = {}): A2aPluginConfig => ({
   enabled: true,
@@ -158,6 +162,46 @@ describe('dsh-a2a plugin', () => {
     );
   });
 
+  it('requires an advertised URL only when embedded HTTP is enabled', async () => {
+    expect(mount(ctx, config({ enabled: false }), express.Router())).toBeUndefined();
+    expect(() => mount(ctx, config(), express.Router())).toThrow('card.publicUrl');
+  });
+
+  it('mounts discovery and RPC on an existing port without binding it again', async () => {
+    const router = express.Router();
+    const host = createServer();
+    const app = express().use(router);
+    host.listen(0, '127.0.0.1');
+    await once(host, 'listening');
+    const { port } = host.address() as AddressInfo;
+    const base = `http://127.0.0.1:${port}`;
+    try {
+      const options = config({ port });
+      options.card.publicUrl = base;
+      expect(await mount(ctx, options, router)).toMatchObject({ port: 0 });
+      host.on('request', app);
+      const card = await fetch(`${base}/.well-known/agent-card.json`);
+      expect(await card.json()).toMatchObject({ name: 'test-agent' });
+      const rpc = await fetch(`${base}/a2a/`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'A2A-Version': '1.0' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'ListTasks',
+          params: { tenant: '' },
+        }),
+      });
+      expect(await rpc.json()).toMatchObject({ id: 1, result: { tasks: [] } });
+      host.off('request', app);
+      await ctx.fiber.dispose();
+      expect(host.listening).toBe(true);
+    } finally {
+      host.closeAllConnections();
+      await new Promise<void>((resolve) => host.close(() => resolve()));
+    }
+  });
+
   it('clears a stored context after its live bridge binding is gone', async () => {
     let session: { id: string };
     ctx.provide('agents', {
@@ -212,8 +256,11 @@ describe('dsh-a2a plugin', () => {
     ).json()) as any;
     const task = sent.result.task;
     ctx.emit('session/disposed', session! as never);
-    const service = ctx.get('a2aTasks') as { clearContext(id: string): Promise<string[]> };
+    const service = ctx.a2aTasks;
+    expect(await service.getContextId(task.id)).toBe(task.contextId);
+    expect(await service.getContextId(task.id, 'other')).toBeUndefined();
     expect(await service.clearContext(task.contextId)).toEqual([task.id]);
+    expect(await service.getContextId(task.id)).toBeUndefined();
     const got = (await (
       await fetch(base, {
         method: 'POST',

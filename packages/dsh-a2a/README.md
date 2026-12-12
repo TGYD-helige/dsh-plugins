@@ -221,6 +221,12 @@ Message, without extension negotiation. Prefer those standard methods for new in
 The operations above control already queued input; they do not add another
 queue, consumer, task-state machine or webhook configuration store.
 
+## Sharing an HTTP listener
+
+For a host with an existing Express listener, call `await mount(ctx, config, router)` from `@amaster.ai/dsh-a2a` in place of `apply`. Pass a fresh Express router and set `card.publicUrl` to the public base URL used for discovery. The plugin registers its discovery, JSON-RPC, SSE and optional REST routes, skips the HTTP bind and reports port `0`. It owns its controllers and request handlers. Mount the router behind host authentication and authorization only after startup succeeds. The host owns the listener and active sockets. Stop routing and discard the router before disposing the plugin. Optional gRPC keeps its own binding.
+
+For task-scoped checks, `await ctx.a2aTasks.getContextId(taskId, tenant)` returns the stored context ID or `undefined` for an unknown task in that tenant. The default tenant is the empty string. The host must decide whether the caller can access that context.
+
 ## Configuration
 
 Disabled by default. Configure via the profile's `cordis.patch.yml`:

@@ -13,7 +13,7 @@
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { createServer, type Server } from 'node:http';
+import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import {
   A2A_PROTOCOL_VERSION,
@@ -72,6 +72,7 @@ export interface CardSkill {
 }
 
 export interface A2aServerOptions {
+  router?: express.Router;
   inbox?: NativeInbox;
   extensions?: AgentExtension[];
   host: string;
@@ -105,7 +106,7 @@ export interface A2aServerOptions {
 export interface A2aServer {
   /** Reattach persistence and task subscriptions without admitting another message. */
   restoreTask(task: Task, context: ServerCallContext): DefaultExecutionEventBus;
-  /** The bound port (differs from options.port when 0). */
+  /** The bound HTTP port, or 0 when the host owns HTTP. */
   port: number;
   grpcPort?: number;
   close(): Promise<void>;
@@ -570,7 +571,8 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
   );
   const requestHandler = connectedRequestHandler(handler);
 
-  const app = express();
+  const standalone = options.router ? undefined : express();
+  const app = options.router ?? standalone!;
   app.use((_req, res, next) => withStreamConnection(res, next));
   // The SDK's jsonRpcHandler parses bodies with express.json()'s 100kb default;
   // raise the ceiling here — body-parser skips re-parsing an already-read body.
@@ -720,16 +722,25 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
   if (options.inbox) app.post(base || '/', inboxRpcHandler(options.inbox, card));
   app.use(base, contextLookup, legacyStreamHandler(requestHandler), rpcHandler);
 
-  const server: Server = createServer(app);
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(options.port, options.host, () => resolve());
-  });
-  const actualPort = (server.address() as AddressInfo).port;
-  if (options.port === 0 && options.card.publicUrl === undefined) {
-    const actualBase = `http://${options.host}:${actualPort}`;
-    for (const endpoint of card.supportedInterfaces)
-      endpoint.url = endpoint.url.replace(publicUrl, actualBase);
+  const server = standalone && createServer(standalone);
+  let actualPort = 0;
+  if (server) {
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(options.port, options.host, () => resolve());
+    });
+    actualPort = (server.address() as AddressInfo).port;
+    if (options.port === 0 && options.card.publicUrl === undefined) {
+      const actualBase = `http://${options.host}:${actualPort}`;
+      for (const endpoint of card.supportedInterfaces)
+        endpoint.url = endpoint.url.replace(publicUrl, actualBase);
+    }
+  }
+
+  async function closeHttp() {
+    if (!server) return;
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 
   let grpcServer: import('@grpc/grpc-js').Server | undefined;
@@ -782,8 +793,7 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
       );
     } catch (error) {
       grpcServer?.forceShutdown();
-      server.closeAllConnections();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await closeHttp();
       throw error;
     }
   }
@@ -823,12 +833,10 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
     },
     port: actualPort,
     grpcPort,
-    close: () =>
-      new Promise<void>((resolve) => {
-        for (const stop of stopHeartbeats) stop();
-        grpcServer?.forceShutdown();
-        server.closeAllConnections?.();
-        server.close(() => resolve());
-      }),
+    close: async () => {
+      for (const stop of stopHeartbeats) stop();
+      grpcServer?.forceShutdown();
+      await closeHttp();
+    },
   };
 }
