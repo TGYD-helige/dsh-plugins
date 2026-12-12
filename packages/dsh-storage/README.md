@@ -6,6 +6,24 @@ Session storage mirror for [DeepSeek Harness (dsh)](https://github.com/deepseek-
 
 Use it when a dsh profile needs durable, queryable session data in an existing relational database while preserving the runtime's local session store as the source of truth.
 
+## Native session recovery
+
+The default mirror records child discovery entries in the parent’s `ai_chat_histories.metadata` under `dsh-storage:catalog`. Child rows retain `dsh-storage:parentSessionId` and the display fields of `dsh-storage:descriptor`. The descriptor omits agent options and cannot authorize continuation.
+
+Hosts using DSH 0.2.2-rc.5 can mount `@amaster.ai/dsh-storage/persistence` in place of `@deepseek-ai/dsh-session-persistence-jsonl` with the same root and compression settings. Install the matching DSH session persistence and JSONL peers. Keep the mirror enabled for SQL writes.
+
+After authorizing a session, supply a reader that returns its validated header and contiguous events from sequence zero, or `undefined` for a missing record.
+
+```ts
+import { withSessionSource } from '@amaster.ai/dsh-storage/persistence';
+
+const snapshot = await withSessionSource(id, loadFromDatabase, () =>
+  ctx.sessionPersistence.stat(id),
+);
+```
+
+A scoped `stat` or `open` checks local persistence first. A successful import is flushed to JSONL and survives restart. Listing stays local. The host selects the tenant database and verifies parent ownership before recovering a child. A message projection cannot reconstruct every original event or execution time.
+
 ## Install
 
 ```sh

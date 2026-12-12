@@ -230,6 +230,48 @@ describe('dsh-storage plugin', () => {
     });
   });
 
+  it('persists child discovery and identity without counting messages or copying agent options', async () => {
+    apply(ctx, enabledConfig);
+    const backend = backends.instances[0];
+    const parent = { id: 'parent', header: { createdAt: 123 } };
+    const child = { id: 'child', header: { parentSession: 'parent', createdAt: 456 } };
+    const entry = {
+      version: 3,
+      childId: 'child',
+      name: 'worker',
+      mode: 'continuable',
+      label: 'Read',
+      childCreatedAt: 456,
+    };
+    ctx.events.emit('session/event', parent, ev('subagent/catalog', entry));
+    ctx.events.emit(
+      'session/event',
+      child,
+      ev('subagent/descriptor', {
+        version: 3,
+        mode: 'continuable',
+        provider: 'local',
+        label: 'Read',
+        agentOptions: { private: true },
+      }),
+    );
+    await flush();
+    const rows = backend.upsertSession.mock.calls.map(([r]: any[]) => r);
+    expect(rows.find((r: any) => r.sessionId === 'parent')).toMatchObject({
+      messageCount: 0,
+      metadata: { 'dsh-storage:catalog': [entry] },
+    });
+    const metadata = rows.find((r: any) => r.sessionId === 'child').metadata;
+    expect(metadata['dsh-storage:parentSessionId']).toBe('parent');
+    expect(metadata['dsh-storage:descriptor']).toEqual({
+      version: 3,
+      mode: 'continuable',
+      provider: 'local',
+      label: 'Read',
+    });
+    expect(backend.upsertMessage).not.toHaveBeenCalled();
+  });
+
   it('attributes subagent child rows to the child and links its parent session', async () => {
     apply(ctx, enabledConfig);
     const backend = backends.instances[0];

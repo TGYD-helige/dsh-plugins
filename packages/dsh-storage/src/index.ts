@@ -332,6 +332,23 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
     if (session?.header?.parentSession)
       accum.metadata[PARENT_SESSION_KEY] = session.header.parentSession;
 
+    const catalog = event.type === 'subagent/catalog';
+    const descriptor = event.type === 'subagent/descriptor';
+    if (catalog) {
+      const previous = accum.metadata['dsh-storage:catalog'] ?? [];
+      if (!Array.isArray(previous)) throw new Error('Invalid stored subagent catalog');
+      const { version, childId, childCreatedAt, mode, name, label } = event.data;
+      accum.metadata['dsh-storage:catalog'] = [
+        ...previous.filter((item) => item.childId !== childId),
+        { version, childId, childCreatedAt, mode, name, label },
+      ];
+    }
+    if (descriptor) {
+      // Only retain display identity. A mirror cannot authorize continuation.
+      const { version, mode, provider, label } = event.data;
+      accum.metadata['dsh-storage:descriptor'] = { version, mode, provider, label };
+    }
+
     let row: MessageRow | null = projectEvent(session, event, sessionId);
     if (row && session.header?.createdAt !== undefined) {
       row.metadata = { ...row.metadata, sessionCreatedAt: session.header.createdAt };
@@ -409,7 +426,14 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       accum.title = event.data.title;
     }
 
-    if (row || usageDelta !== 0 || event?.type === 'turn/end' || event?.type === 'session/title') {
+    if (
+      catalog ||
+      descriptor ||
+      row ||
+      usageDelta !== 0 ||
+      event?.type === 'turn/end' ||
+      event?.type === 'session/title'
+    ) {
       // Merge our bookkeeping into the existing metadata instead of
       // replacing the column — other fields (present or future) survive.
       const metadata = {
@@ -444,6 +468,8 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
         'turn/end',
         'session/title',
         'compaction/end',
+        'subagent/catalog',
+        'subagent/descriptor',
       ].includes(event?.type)
     )
       return;
