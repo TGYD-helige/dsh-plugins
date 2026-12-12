@@ -9,6 +9,7 @@ import {
   SessionPersistence,
   type SessionPersistenceCreateOptions,
   type SessionPersistenceOpenOptions,
+  type SessionPersistenceSnapshot,
 } from '@deepseek-ai/dsh-session-persistence';
 import * as jsonl from '@deepseek-ai/dsh-session-persistence-jsonl';
 
@@ -23,8 +24,13 @@ export function withSessionSource<T>(id: SessionId, load: Load, read: () => Prom
   return source.run({ id, load }, read);
 }
 
-export async function importMissing(local: SessionPersistence, id: SessionId, load: Load) {
-  if (await local.stat(id)) return;
+export async function importMissing(
+  local: SessionPersistence,
+  id: SessionId,
+  load: Load,
+): Promise<SessionPersistenceSnapshot | undefined> {
+  const snapshot = await local.stat(id);
+  if (snapshot) return snapshot;
   const saved = await load();
   if (!saved) return;
   assertStoredId(id, saved.header);
@@ -40,7 +46,7 @@ export async function importMissing(local: SessionPersistence, id: SessionId, lo
 }
 
 class DatabasePersistence extends SessionPersistence {
-  private readonly pending = new Map<SessionId, Promise<void>>();
+  private readonly pending = new Map<SessionId, Promise<SessionPersistenceSnapshot | undefined>>();
   constructor(
     ctx: Context,
     private readonly local: SessionPersistence,
@@ -55,15 +61,16 @@ class DatabasePersistence extends SessionPersistence {
     const work = importMissing(this.local, id, request.load);
     this.pending.set(id, work);
     try {
-      await work;
+      return await work;
     } finally {
       this.pending.delete(id);
     }
   }
   async stat(id: SessionId, options?: SessionPersistenceOpenOptions) {
     options?.signal?.throwIfAborted();
-    await this.recover(id);
-    return this.local.stat(id, options);
+    const snapshot = await this.recover(id);
+    options?.signal?.throwIfAborted();
+    return snapshot ?? this.local.stat(id, options);
   }
   async open(id: SessionId, access: SessionAccess, options?: SessionPersistenceOpenOptions) {
     options?.signal?.throwIfAborted();
