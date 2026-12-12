@@ -46,35 +46,54 @@ export async function importMissing(
 }
 
 class DatabasePersistence extends SessionPersistence {
-  private readonly pending = new Map<SessionId, Promise<SessionPersistenceSnapshot | undefined>>();
+  private readonly pending = new Map<
+    SessionId,
+    { readers: number; work: ReturnType<typeof importMissing> }
+  >();
   constructor(
     ctx: Context,
     private readonly local: SessionPersistence,
   ) {
     super(ctx);
   }
-  private async recover(id: SessionId) {
+  private async recover(id: SessionId, signal?: AbortSignal) {
+    signal?.throwIfAborted();
     const request = source.getStore();
     if (request?.id !== id) return;
-    const inflight = this.pending.get(id);
-    if (inflight) return inflight;
-    const work = importMissing(this.local, id, request.load);
-    this.pending.set(id, work);
+    let entry = this.pending.get(id);
+    if (!entry) {
+      const pending: { readers: number; work: ReturnType<typeof importMissing> } = {
+        readers: 0,
+        work: importMissing(this.local, id, async () => {
+          if (!pending.readers) return;
+          const saved = await request.load();
+          return pending.readers ? saved : undefined;
+        }).finally(() => this.pending.delete(id)),
+      };
+      this.pending.set(id, pending);
+      entry = pending;
+    }
+    entry.readers++;
+    let cancel: (() => void) | undefined;
     try {
-      return await work;
+      if (!signal) return await entry.work;
+      const aborted = new Promise<never>((_, reject) => {
+        cancel = () => reject(signal.reason);
+        signal.addEventListener('abort', cancel, { once: true });
+      });
+      return await Promise.race([entry.work, aborted]);
     } finally {
-      this.pending.delete(id);
+      entry.readers--;
+      if (cancel) signal?.removeEventListener('abort', cancel);
     }
   }
   async stat(id: SessionId, options?: SessionPersistenceOpenOptions) {
-    options?.signal?.throwIfAborted();
-    const snapshot = await this.recover(id);
+    const snapshot = await this.recover(id, options?.signal);
     options?.signal?.throwIfAborted();
     return snapshot ?? this.local.stat(id, options);
   }
   async open(id: SessionId, access: SessionAccess, options?: SessionPersistenceOpenOptions) {
-    options?.signal?.throwIfAborted();
-    await this.recover(id);
+    await this.recover(id, options?.signal);
     return this.local.open(id, access, options);
   }
   create(header: SessionHeader, options?: SessionPersistenceCreateOptions) {

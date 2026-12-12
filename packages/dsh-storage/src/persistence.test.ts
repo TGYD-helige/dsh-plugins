@@ -26,10 +26,37 @@ it('loads a scoped database session once through native stat and open, keeping l
     session.append('turn/start', { turn: 1 });
     const load = vi.fn(async () => ({ header: session.header, events: session.snapshotEvents() }));
     const db = ctx.sessionPersistence;
+    const controller = new AbortController();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const canceled = withSessionSource(
+      id,
+      async () => {
+        controller.abort(new Error('cancelled read'));
+        await gate;
+        return { header: session.header, events: session.snapshotEvents() };
+      },
+      () => db.stat(id, { signal: controller.signal }),
+    );
+    try {
+      await expect(
+        Promise.race([canceled, new Promise<void>((resolve) => setTimeout(resolve, 200))]),
+      ).rejects.toThrow('cancelled read');
+    } finally {
+      release();
+    }
+    await new Promise((resolve) => setImmediate(resolve));
     expect(await db.stat(id)).toBeUndefined();
     await withSessionSource(id, load, async () => {
       expect(await db.stat(SessionId('another'))).toBeUndefined();
-      const [snapshot, handle] = await Promise.all([db.stat(id), db.open(id, 'read')]);
+      const other = new AbortController();
+      const canceledOpen = db.open(id, 'read', { signal: other.signal });
+      const peers = Promise.all([db.stat(id), db.open(id, 'read')]);
+      other.abort(new Error('cancelled open'));
+      await expect(canceledOpen).rejects.toThrow('cancelled open');
+      const [snapshot, handle] = await peers;
       expect(snapshot?.header.parentSession).toBe('parent');
       expect((await handle.read()).events).toEqual(session.snapshotEvents());
       await handle.close();
