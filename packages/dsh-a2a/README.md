@@ -221,6 +221,12 @@ Message, without extension negotiation. Prefer those standard methods for new in
 The operations above control already queued input; they do not add another
 queue, consumer, task-state machine or webhook configuration store.
 
+## Sharing an HTTP listener
+
+A host that owns an HTTP server can load `@amaster.ai/dsh-a2a/embedded` in place of the default plugin. Set `card.publicUrl` to the public base URL used for discovery. This entry point skips the HTTP bind and exposes the same discovery, JSON-RPC, SSE and optional REST routes through `ctx.a2aHttp.handle(req, res)`. Call it after authenticating and authorizing the request. The host owns the listener, active sockets and route lifetime. Stop routing before disposing the plugin. Optional gRPC keeps its own binding.
+
+For task-scoped checks, `await ctx.a2aTasks.getContextId(taskId, tenant)` returns the stored context ID or `undefined` for an unknown task in that tenant. The default tenant is the empty string. The host must decide whether the caller can access that context.
+
 ## Configuration
 
 Disabled by default. Configure via the profile's `cordis.patch.yml`:

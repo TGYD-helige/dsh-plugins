@@ -13,7 +13,7 @@
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { createServer, type Server } from 'node:http';
+import { createServer, type RequestListener } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import {
   A2A_PROTOCOL_VERSION,
@@ -72,6 +72,7 @@ export interface CardSkill {
 }
 
 export interface A2aServerOptions {
+  embedded?: boolean;
   inbox?: NativeInbox;
   extensions?: AgentExtension[];
   host: string;
@@ -111,7 +112,9 @@ export interface A2aServer {
   close(): Promise<void>;
 }
 
-export async function startA2aServer(options: A2aServerOptions): Promise<A2aServer> {
+export async function startA2aServer(
+  options: A2aServerOptions,
+): Promise<A2aServer & { handle: RequestListener }> {
   const intervalMs = options.heartbeat?.intervalMs ?? 15_000;
   if (!Number.isInteger(intervalMs) || intervalMs < 1 || intervalMs > 2_147_483_647) {
     throw new Error('[dsh-a2a] heartbeat.intervalMs must be an integer from 1 to 2147483647');
@@ -720,16 +723,25 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
   if (options.inbox) app.post(base || '/', inboxRpcHandler(options.inbox, card));
   app.use(base, contextLookup, legacyStreamHandler(requestHandler), rpcHandler);
 
-  const server: Server = createServer(app);
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(options.port, options.host, () => resolve());
-  });
-  const actualPort = (server.address() as AddressInfo).port;
-  if (options.port === 0 && options.card.publicUrl === undefined) {
-    const actualBase = `http://${options.host}:${actualPort}`;
-    for (const endpoint of card.supportedInterfaces)
-      endpoint.url = endpoint.url.replace(publicUrl, actualBase);
+  const server = options.embedded ? undefined : createServer(app);
+  let actualPort = 0;
+  if (server) {
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(options.port, options.host, () => resolve());
+    });
+    actualPort = (server.address() as AddressInfo).port;
+    if (options.port === 0 && options.card.publicUrl === undefined) {
+      const actualBase = `http://${options.host}:${actualPort}`;
+      for (const endpoint of card.supportedInterfaces)
+        endpoint.url = endpoint.url.replace(publicUrl, actualBase);
+    }
+  }
+
+  async function closeHttp() {
+    if (!server) return;
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 
   let grpcServer: import('@grpc/grpc-js').Server | undefined;
@@ -782,8 +794,7 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
       );
     } catch (error) {
       grpcServer?.forceShutdown();
-      server.closeAllConnections();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await closeHttp();
       throw error;
     }
   }
@@ -823,12 +834,11 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
     },
     port: actualPort,
     grpcPort,
-    close: () =>
-      new Promise<void>((resolve) => {
-        for (const stop of stopHeartbeats) stop();
-        grpcServer?.forceShutdown();
-        server.closeAllConnections?.();
-        server.close(() => resolve());
-      }),
+    handle: app,
+    close: async () => {
+      for (const stop of stopHeartbeats) stop();
+      grpcServer?.forceShutdown();
+      await closeHttp();
+    },
   };
 }

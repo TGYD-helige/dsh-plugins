@@ -1,3 +1,6 @@
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { Context } from '@deepseek-ai/cordis';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -158,6 +161,45 @@ describe('dsh-a2a plugin', () => {
     );
   });
 
+  it('requires an advertised URL only when embedded HTTP is enabled', async () => {
+    const embedded = await import('./embedded.js');
+    expect(embedded.apply(ctx, config({ enabled: false }))).toBeUndefined();
+    expect(() => embedded.apply(ctx, config())).toThrow('card.publicUrl');
+  });
+
+  it('mounts discovery and RPC on an existing port without binding it again', async () => {
+    const host = createServer();
+    host.listen(0, '127.0.0.1');
+    await once(host, 'listening');
+    const { port } = host.address() as AddressInfo;
+    const base = `http://127.0.0.1:${port}`;
+    try {
+      const embedded = await import('./embedded.js');
+      const options = config({ port });
+      options.card.publicUrl = base;
+      await embedded.apply(ctx, options);
+      host.on('request', ctx.a2aHttp.handle);
+      const card = await fetch(`${base}/.well-known/agent-card.json`);
+      expect(await card.json()).toMatchObject({ name: 'test-agent' });
+      const rpc = await fetch(`${base}/a2a/`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tasks/get',
+          params: { contextId: 'missing' },
+        }),
+      });
+      expect(await rpc.json()).toMatchObject({ id: 1, result: null });
+      await ctx.fiber.dispose();
+      expect(host.listening).toBe(true);
+    } finally {
+      host.closeAllConnections();
+      await new Promise<void>((resolve) => host.close(() => resolve()));
+    }
+  });
+
   it('clears a stored context after its live bridge binding is gone', async () => {
     let session: { id: string };
     ctx.provide('agents', {
@@ -212,8 +254,11 @@ describe('dsh-a2a plugin', () => {
     ).json()) as any;
     const task = sent.result.task;
     ctx.emit('session/disposed', session! as never);
-    const service = ctx.get('a2aTasks') as { clearContext(id: string): Promise<string[]> };
+    const service = ctx.a2aTasks;
+    expect(await service.getContextId(task.id)).toBe(task.contextId);
+    expect(await service.getContextId(task.id, 'other')).toBeUndefined();
     expect(await service.clearContext(task.contextId)).toEqual([task.id]);
+    expect(await service.getContextId(task.id)).toBeUndefined();
     const got = (await (
       await fetch(base, {
         method: 'POST',

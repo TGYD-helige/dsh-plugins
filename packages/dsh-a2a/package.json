@@ -10,6 +10,10 @@
       "types": "./lib/types/index.d.ts",
       "default": "./lib/index.js"
     },
+    "./embedded": {
+      "types": "./lib/types/embedded.d.ts",
+      "default": "./lib/embedded.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [

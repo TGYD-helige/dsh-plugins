@@ -12,6 +12,7 @@
  * @module dsh-a2a
  */
 
+import type { RequestListener } from 'node:http';
 import { type Message, TaskState } from '@a2a-js/sdk';
 import { type ExtendedAgentCardProvider, ServerCallContext } from '@a2a-js/sdk/server';
 import type { Context } from '@deepseek-ai/cordis';
@@ -70,6 +71,10 @@ export interface A2aWorkingTaskMessageContext {
 }
 
 declare module '@deepseek-ai/cordis' {
+  interface Context {
+    a2aTasks: A2aTasks;
+    a2aHttp: { handle: RequestListener };
+  }
   interface Events {
     /** Awaited for a message targeting a running task, before waiting for its prior execution. */
     'a2a/working-task-message'(detail: A2aWorkingTaskMessageContext): void;
@@ -224,16 +229,28 @@ export interface A2aPluginConfig {
   gcs: { bucket: string; prefix: string; keyFilename: string };
 }
 
-/** Same-process gateway contract for messages/clear. */
+/** Same-process task lookup and context cleanup. */
 export interface A2aTasks {
+  getContextId(taskId: string, tenant?: string): Promise<string | undefined>;
   clearContext(contextId: string, tenant?: string): Promise<string[]>;
 }
 
-export function apply(
+export function apply(ctx: Context, config: A2aPluginConfig) {
+  return startPlugin(ctx, config, false);
+}
+
+export function applyEmbedded(ctx: Context, config: A2aPluginConfig) {
+  return startPlugin(ctx, config, true);
+}
+
+function startPlugin(
   ctx: Context,
   config: A2aPluginConfig,
+  embedded: boolean,
 ): Promise<{ port: number; grpcPort?: number }> | undefined {
   if (!config.enabled) return;
+  if (embedded && !config.card.publicUrl)
+    throw new Error('[dsh-a2a] embedded HTTP requires card.publicUrl');
 
   // This cordis fork has no ready/dispose events: startup runs inside
   // ctx.effect() (executed at fiber load) and its returned disposer runs on
@@ -277,6 +294,10 @@ export function apply(
     if (inbox) ctx.provide('a2aInbox', inbox);
 
     ctx.provide('a2aTasks', {
+      async getContextId(taskId: string, tenant = '') {
+        const task = await store.load(taskId, new ServerCallContext({ tenant }));
+        return task?.contextId;
+      },
       async clearContext(contextId: string, tenant = ''): Promise<string[]> {
         const call = new ServerCallContext({ tenant });
         return bridge.clearContext(contextId, async (liveIds) => {
@@ -305,6 +326,7 @@ export function apply(
 
     const executor = new DshAgentExecutor(bridge, (taskId) => store.suppress(taskId));
     const server = await startA2aServer({
+      embedded,
       inbox,
       extensions: inbox
         ? [
@@ -345,10 +367,12 @@ export function apply(
     grpcPort = server.grpcPort;
     if (inbox) inbox.server = server;
 
-    console.log(
-      `[dsh-a2a] A2A endpoint: http://${config.host}:${server.port}${config.basePath}/ ` +
-        `(agent card: /.well-known/agent-card.json)`,
-    );
+    if (embedded) ctx.provide('a2aHttp', { handle: server.handle });
+    else
+      console.log(
+        `[dsh-a2a] A2A endpoint: http://${config.host}:${server.port}${config.basePath}/ ` +
+          `(agent card: /.well-known/agent-card.json)`,
+      );
 
     return async () => {
       const failures: unknown[] = [];
