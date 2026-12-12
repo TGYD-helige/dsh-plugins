@@ -13,7 +13,7 @@
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { createServer, type RequestListener } from 'node:http';
+import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import {
   A2A_PROTOCOL_VERSION,
@@ -72,7 +72,7 @@ export interface CardSkill {
 }
 
 export interface A2aServerOptions {
-  embedded?: boolean;
+  router?: express.Router;
   inbox?: NativeInbox;
   extensions?: AgentExtension[];
   host: string;
@@ -112,9 +112,7 @@ export interface A2aServer {
   close(): Promise<void>;
 }
 
-export async function startA2aServer(
-  options: A2aServerOptions,
-): Promise<A2aServer & { handle: RequestListener }> {
+export async function startA2aServer(options: A2aServerOptions): Promise<A2aServer> {
   const intervalMs = options.heartbeat?.intervalMs ?? 15_000;
   if (!Number.isInteger(intervalMs) || intervalMs < 1 || intervalMs > 2_147_483_647) {
     throw new Error('[dsh-a2a] heartbeat.intervalMs must be an integer from 1 to 2147483647');
@@ -573,7 +571,8 @@ export async function startA2aServer(
   );
   const requestHandler = connectedRequestHandler(handler);
 
-  const app = express();
+  const standalone = options.router ? undefined : express();
+  const app = options.router ?? standalone!;
   app.use((_req, res, next) => withStreamConnection(res, next));
   // The SDK's jsonRpcHandler parses bodies with express.json()'s 100kb default;
   // raise the ceiling here — body-parser skips re-parsing an already-read body.
@@ -723,7 +722,7 @@ export async function startA2aServer(
   if (options.inbox) app.post(base || '/', inboxRpcHandler(options.inbox, card));
   app.use(base, contextLookup, legacyStreamHandler(requestHandler), rpcHandler);
 
-  const server = options.embedded ? undefined : createServer(app);
+  const server = standalone && createServer(standalone);
   let actualPort = 0;
   if (server) {
     await new Promise<void>((resolve, reject) => {
@@ -834,7 +833,6 @@ export async function startA2aServer(
     },
     port: actualPort,
     grpcPort,
-    handle: app,
     close: async () => {
       for (const stop of stopHeartbeats) stop();
       grpcServer?.forceShutdown();

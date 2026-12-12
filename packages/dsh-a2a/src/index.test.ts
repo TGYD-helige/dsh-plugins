@@ -2,13 +2,14 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { Context } from '@deepseek-ai/cordis';
+import express from 'express';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // The plugin's bridge imports installModelSelection from the dsh-agent root
 // module, which pulls workspace-internal packages absent here (dsh-scope).
 vi.mock('@deepseek-ai/dsh-agent', () => ({ installModelSelection: vi.fn() }));
 
-import { type A2aPluginConfig, apply, Config, inject, name } from './index.js';
+import { type A2aPluginConfig, apply, Config, inject, mount, name } from './index.js';
 
 const config = (overrides: Partial<A2aPluginConfig> = {}): A2aPluginConfig => ({
   enabled: true,
@@ -162,23 +163,21 @@ describe('dsh-a2a plugin', () => {
   });
 
   it('requires an advertised URL only when embedded HTTP is enabled', async () => {
-    const embedded = await import('./embedded.js');
-    expect(embedded.apply(ctx, config({ enabled: false }))).toBeUndefined();
-    expect(() => embedded.apply(ctx, config())).toThrow('card.publicUrl');
+    expect(mount(ctx, config({ enabled: false }), express.Router())).toBeUndefined();
+    expect(() => mount(ctx, config(), express.Router())).toThrow('card.publicUrl');
   });
 
   it('mounts discovery and RPC on an existing port without binding it again', async () => {
-    const host = createServer();
+    const router = express.Router();
+    const host = createServer(express().use(router));
     host.listen(0, '127.0.0.1');
     await once(host, 'listening');
     const { port } = host.address() as AddressInfo;
     const base = `http://127.0.0.1:${port}`;
     try {
-      const embedded = await import('./embedded.js');
       const options = config({ port });
       options.card.publicUrl = base;
-      expect(await embedded.apply(ctx, options)).toMatchObject({ port: 0 });
-      host.on('request', ctx.a2aHttp.handle);
+      expect(await mount(ctx, options, router)).toMatchObject({ port: 0 });
       const card = await fetch(`${base}/.well-known/agent-card.json`);
       expect(await card.json()).toMatchObject({ name: 'test-agent' });
       const rpc = await fetch(`${base}/a2a/`, {

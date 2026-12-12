@@ -223,7 +223,7 @@ queue, consumer, task-state machine or webhook configuration store.
 
 ## Sharing an HTTP listener
 
-A host that owns an HTTP server can load `@amaster.ai/dsh-a2a/embedded` in place of the default plugin. Set `card.publicUrl` to the public base URL used for discovery. This entry point reports port `0`, skips the HTTP bind and exposes the same discovery, JSON-RPC, SSE and optional REST routes through `ctx.a2aHttp.handle(req, res)`. Call it after authenticating and authorizing the request. The host owns the listener, active sockets and route lifetime. Stop routing before disposing the plugin. Optional gRPC keeps its own binding.
+For a host with an existing Express listener, call `await mount(ctx, config, router)` from `@amaster.ai/dsh-a2a` in place of `apply`. Pass a fresh Express router and set `card.publicUrl` to the public base URL used for discovery. The plugin registers its discovery, JSON-RPC, SSE and optional REST routes, skips the HTTP bind and reports port `0`. It owns its controllers and request handlers. Mount the router behind host authentication and authorization only after startup succeeds. The host owns the listener and active sockets. Stop routing and discard the router before disposing the plugin. Optional gRPC keeps its own binding.
 
 For task-scoped checks, `await ctx.a2aTasks.getContextId(taskId, tenant)` returns the stored context ID or `undefined` for an unknown task in that tenant. The default tenant is the empty string. The host must decide whether the caller can access that context.
 

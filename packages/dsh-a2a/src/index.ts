@@ -12,7 +12,6 @@
  * @module dsh-a2a
  */
 
-import type { RequestListener } from 'node:http';
 import { type Message, TaskState } from '@a2a-js/sdk';
 import { type ExtendedAgentCardProvider, ServerCallContext } from '@a2a-js/sdk/server';
 import type { Context } from '@deepseek-ai/cordis';
@@ -22,6 +21,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { TurnEndReason } from '@deepseek-ai/dsh-session';
 import type {} from '@deepseek-ai/dsh-user-approval/types';
 import Schema from '@deepseek-ai/schemastery';
+import type { Router } from 'express';
 import { A2aBridge } from './bridge.js';
 import { DshAgentExecutor } from './executor.js';
 import { INBOX_EXTENSION, NativeInbox } from './inbox.js';
@@ -73,7 +73,6 @@ export interface A2aWorkingTaskMessageContext {
 declare module '@deepseek-ai/cordis' {
   interface Context {
     a2aTasks: A2aTasks;
-    a2aHttp: { handle: RequestListener };
   }
   interface Events {
     /** Awaited for a message targeting a running task, before waiting for its prior execution. */
@@ -236,20 +235,21 @@ export interface A2aTasks {
 }
 
 export function apply(ctx: Context, config: A2aPluginConfig) {
-  return startPlugin(ctx, config, false);
+  return startPlugin(ctx, config);
 }
 
-export function applyEmbedded(ctx: Context, config: A2aPluginConfig) {
-  return startPlugin(ctx, config, true);
+/** Register the plugin's routes on a fresh, host-owned router without listening. */
+export function mount(ctx: Context, config: A2aPluginConfig, router: Router) {
+  return startPlugin(ctx, config, router);
 }
 
 function startPlugin(
   ctx: Context,
   config: A2aPluginConfig,
-  embedded: boolean,
+  router?: Router,
 ): Promise<{ port: number; grpcPort?: number }> | undefined {
   if (!config.enabled) return;
-  if (embedded && !config.card.publicUrl)
+  if (router && !config.card.publicUrl)
     throw new Error('[dsh-a2a] embedded HTTP requires card.publicUrl');
 
   // This cordis fork has no ready/dispose events: startup runs inside
@@ -326,7 +326,7 @@ function startPlugin(
 
     const executor = new DshAgentExecutor(bridge, (taskId) => store.suppress(taskId));
     const server = await startA2aServer({
-      embedded,
+      router,
       inbox,
       extensions: inbox
         ? [
@@ -367,8 +367,7 @@ function startPlugin(
     grpcPort = server.grpcPort;
     if (inbox) inbox.server = server;
 
-    if (embedded) ctx.provide('a2aHttp', { handle: server.handle });
-    else
+    if (!router)
       console.log(
         `[dsh-a2a] A2A endpoint: http://${config.host}:${server.port}${config.basePath}/ ` +
           `(agent card: /.well-known/agent-card.json)`,
