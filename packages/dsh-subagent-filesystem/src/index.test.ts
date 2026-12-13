@@ -5,10 +5,12 @@ import type FileSystem from '@deepseek-ai/dsh-fs';
 import { type FsTarget, FsTargetKey } from '@deepseek-ai/dsh-fs';
 import { createScope } from '@deepseek-ai/dsh-scope';
 import { SessionId } from '@deepseek-ai/dsh-session';
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted';
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import type SessionQuery from '@deepseek-ai/dsh-session-query';
 import type Subagents from '@deepseek-ai/dsh-subagent';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
-import * as NativeExecutor from '@deepseek-ai/dsh-tool-executor-native';
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native';
 import Tools from '@deepseek-ai/dsh-tools';
 import { afterEach, expect, it, vi } from 'vitest';
 import { apply, inject } from './index.js';
@@ -26,9 +28,11 @@ async function setup(
 ) {
   const ctx = new Context();
   contexts.push(ctx);
+  await ctx.plugin(PersistedSessionDataService);
+  await ctx.plugin(SessionProjectionRegistry);
   await ctx.plugin(SystemPrompt, { personaPrefix: 'Application rules' });
   await ctx.plugin(Tools);
-  await ctx.plugin(NativeExecutor);
+  await ctx.plugin(NativeToolRegistry);
   ctx.systemPrompt.section({ name: 'core', order: 0, text: 'Core instructions' });
   const target = (path: string): FsTarget => ({
     targetKey: FsTargetKey(`remote:${path}`),
@@ -94,7 +98,7 @@ async function setup(
     getProvider: vi.fn(() => ({
       name: 'spawn',
       inheritsParentContext: false,
-      prepareContinuable() {},
+      continuable: true,
     })),
     resolveMaxDepth: vi.fn(() => 2),
     startActivation: start,
@@ -392,4 +396,29 @@ it('contains activation cleanup failures as tool errors', async () => {
   h.dispose.mockRejectedValueOnce(new Error('cleanup failed'));
   expect((await h.delegate()).isError).toBe(true);
   expect(h.dispose).toHaveBeenCalledOnce();
+});
+
+it('accepts legacy prepareContinuable providers and rejects non-continuable or context-inheriting ones', async () => {
+  const h = await setup();
+  vi.mocked(h.ctx.subagents.getProvider).mockReturnValueOnce({
+    name: 'spawn',
+    inheritsParentContext: false,
+    prepareContinuable() {},
+  } as unknown as ReturnType<Subagents['getProvider']>);
+  expect((await h.delegate()).isError).toBe(false);
+  expect(h.start).toHaveBeenCalledOnce();
+
+  vi.mocked(h.ctx.subagents.getProvider).mockReturnValueOnce({
+    name: 'spawn',
+    inheritsParentContext: false,
+  } as unknown as ReturnType<Subagents['getProvider']>);
+  expect((await h.delegate()).isError).toBe(true);
+
+  vi.mocked(h.ctx.subagents.getProvider).mockReturnValueOnce({
+    name: 'spawn',
+    inheritsParentContext: true,
+    continuable: true,
+  } as unknown as ReturnType<Subagents['getProvider']>);
+  expect((await h.delegate()).isError).toBe(true);
+  expect(h.start).toHaveBeenCalledOnce();
 });

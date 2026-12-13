@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import { format } from 'node:util';
 import { integrationModel } from './ci-shared.mjs';
-import { capturedToObservations, evaluateSubagentTrace } from './langfuse-shared.mjs';
+import {
+  capturedToObservations,
+  createLiveSession,
+  evaluateSubagentTrace,
+} from './langfuse-shared.mjs';
 import { apply as applyMetadataBridge } from './metadata-context-bridge.mjs';
 
 function objectValue(value) {
@@ -69,7 +73,14 @@ export function evaluateMetadataTrace(observations, codeword) {
 export async function checkMetadataWire({ require, connection, captured }) {
   const { apply } = await import('../../../../packages/dsh-langfuse/lib/index.js');
   const { Context } = await import(require.resolve('@deepseek-ai/cordis'));
-  const { SessionStore } = await import(require.resolve('@deepseek-ai/dsh-session'));
+  const { SessionId } = await import(require.resolve('@deepseek-ai/dsh-session'));
+  const { SessionStore } = await import(require.resolve('@deepseek-ai/dsh-session-store'));
+  const { default: PersistedSessionDataService } = await import(
+    require.resolve('@deepseek-ai/dsh-session-data-persisted')
+  );
+  const { default: SessionProjectionRegistry } = await import(
+    require.resolve('@deepseek-ai/dsh-session-projection')
+  );
   const { createRequire } = await import('node:module');
   const toolRequire = createRequire(require.resolve('@deepseek-ai/dsh-tools'));
   const { default: SystemPrompt } = await import(
@@ -83,13 +94,15 @@ export async function checkMetadataWire({ require, connection, captured }) {
   const marker = 'ci-marker-metadata-sdk';
   try {
     new SessionStore(ctx);
+    await ctx.plugin(PersistedSessionDataService);
+    await ctx.plugin(SessionProjectionRegistry);
     await ctx.plugin(SystemPrompt);
     await ctx.plugin(ToolRuntime);
-    await ctx.plugin(await import(require.resolve('@deepseek-ai/dsh-tool-executor-native')));
+    await ctx.plugin(await import(require.resolve('@deepseek-ai/dsh-tool-registry-native')));
     await apply(ctx, { ...connection, enabled: true, traceName: 'dsh-turn', captureContent: true });
     await ctx.plugin({ name: 'metadata-context-fixture', apply: applyMetadataBridge });
-    const first = ctx.sessions.create();
-    const second = ctx.sessions.create();
+    const first = await createLiveSession(ctx, SessionId);
+    const second = await createLiveSession(ctx, SessionId);
     const streamFor = async (session) => {
       const stream = ctx.waterfall(
         'llm/stream',
@@ -140,8 +153,10 @@ export async function checkMetadataWire({ require, connection, captured }) {
         parameters: { path: { type: 'string', required: true } },
         output,
         execute: async () => {
-          const child = ctx.sessions.create(undefined, {
-            meta: { parentSession: first.id, origin: 'subagent', delegationDepth: 1 },
+          const child = await createLiveSession(ctx, SessionId, {
+            parentSession: first.id,
+            origin: 'subagent',
+            delegationDepth: 1,
           });
           const info = { id: child.id, runId: `run-${child.id}`, provider: 'spawn', local: true };
           ctx.emit('subagent/start', info);

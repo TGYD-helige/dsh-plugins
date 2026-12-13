@@ -12,7 +12,7 @@ export {
 } from './core/index.js';
 export const name = 'dsh-telemetry';
 export const inject = [] as string[];
-export const Config = Schema.object({
+export const Config: Schema<Partial<TelemetryPluginConfig>, TelemetryPluginConfig> = Schema.object({
   enabled: Schema.boolean().default(false),
   backend: Schema.union(['phoenix', 'langfuse']).default('phoenix'),
   endpoint: Schema.string().default(''),

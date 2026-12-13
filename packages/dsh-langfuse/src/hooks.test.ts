@@ -1,15 +1,27 @@
+import { randomUUID } from 'node:crypto';
 import { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-hook-protocol';
-import { SessionStore } from '@deepseek-ai/dsh-session';
+import { SessionId } from '@deepseek-ai/dsh-session';
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted';
+import { SessionStore } from '@deepseek-ai/dsh-session-store';
 import { expect, it, vi } from 'vitest';
 import { appendHookEvent, type HookInvoked } from './hooks.js';
 
+async function createSession(ctx: Context) {
+  new SessionStore(ctx);
+  new PersistedSessionDataService(ctx);
+  const data = await ctx.sessionData.create(SessionId(randomUUID()));
+  const session = ctx.sessions.prepare(data, { mode: 'create' });
+  ctx.sessions.enter(session);
+  ctx.sessions.announce(session);
+  return session;
+}
+
 it('appends custom dialect records through the real session publication seam', async () => {
   const ctx = new Context();
-  new SessionStore(ctx);
   const observed: Array<{ type: string; data: unknown }> = [];
   ctx.on('session/event', (_session, event) => observed.push(event));
-  const session = ctx.sessions.create();
+  const session = await createSession(ctx);
   const invoked: HookInvoked = {
     turn: 0,
     point: 'BeforeAgent',
@@ -41,14 +53,13 @@ it('appends custom dialect records through the real session publication seam', a
 
 it('rejects unsupported event names from JavaScript callers', async () => {
   const ctx = new Context();
-  new SessionStore(ctx);
   const observed: unknown[] = [];
   ctx.on('session/event', (_session, event) => observed.push(event));
   const error = vi.spyOn(console, 'error').mockImplementation(() => {});
   try {
     expect(
       Reflect.apply(appendHookEvent, undefined, [
-        ctx.sessions.create(),
+        await createSession(ctx),
         'unrelated/event',
         {
           turn: 0,
@@ -68,8 +79,7 @@ it('rejects unsupported event names from JavaScript callers', async () => {
 
 it('contains invalid data and session append failures without changing producer data', async () => {
   const ctx = new Context();
-  new SessionStore(ctx);
-  const session = ctx.sessions.create();
+  const session = await createSession(ctx);
   const error = vi.spyOn(console, 'error').mockImplementation(() => {});
   const invoked = { turn: 0, point: 'BeforeAgent', dialect: 'gemini', handlerId: 'hook' };
   try {
@@ -93,8 +103,7 @@ it('contains invalid data and session append failures without changing producer 
 
 it('rejects malformed optional tool and result fields without appending', async () => {
   const ctx = new Context();
-  new SessionStore(ctx);
-  const session = ctx.sessions.create();
+  const session = await createSession(ctx);
   session.append('turn/start', { turn: 0 });
   const error = vi.spyOn(console, 'error').mockImplementation(() => {});
   const identity = { turn: 0, point: 'AfterTool', handlerId: 'h' };
@@ -126,8 +135,7 @@ it('rejects malformed optional tool and result fields without appending', async 
 
 it('publishes custom hook results after their originating turn closes on DSH 0.2.1', async () => {
   const ctx = new Context();
-  new SessionStore(ctx);
-  const session = ctx.sessions.create();
+  const session = await createSession(ctx);
   const observed: Array<{ type: string; data: unknown }> = [];
   ctx.on('session/event', (_session, event) => observed.push(event));
   const identity = { turn: 0, point: 'BeforeAgent', handlerId: 'custom', invocationId: 'run-1' };

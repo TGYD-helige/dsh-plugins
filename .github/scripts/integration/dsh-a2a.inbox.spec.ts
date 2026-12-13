@@ -13,11 +13,12 @@ import AgentRegistry from '@deepseek-ai/dsh-agent';
 import AgentLoop from '@deepseek-ai/dsh-agent-loop';
 import LlmRuntime from '@deepseek-ai/dsh-llm';
 import { createUserMessage } from '@deepseek-ai/dsh-llm/message';
-import SessionStore from '@deepseek-ai/dsh-session';
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted';
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
+import SessionStore from '@deepseek-ai/dsh-session-store';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
-import * as NativeExecutor from '@deepseek-ai/dsh-tool-executor-native';
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native';
 import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { A2aBridge } from '../../../packages/dsh-a2a/src/bridge.js';
@@ -102,16 +103,17 @@ async function boot(
   for (const plugin of [
     LlmRuntime,
     SessionStore,
+    PersistedSessionDataService,
     SessionProjectionRegistry,
     SystemPrompt,
     ToolRuntime,
-    NativeExecutor,
+    NativeToolRegistry,
     AgentRegistry,
   ])
     await ctx.plugin(plugin);
   if (options.root)
     await ctx.plugin(JsonlSessionPersistence, { root: options.root, compression: 'none' });
-  await ctx.plugin(AgentLoop, { agents: [] });
+  await ctx.plugin(AgentLoop);
   if (options.langfuse || options.langfuseUrl)
     await ctx.plugin(
       Langfuse,
@@ -3069,10 +3071,11 @@ describe('graceful retention', () => {
     for (const plugin of [
       LlmRuntime,
       SessionStore,
+      PersistedSessionDataService,
       SessionProjectionRegistry,
       SystemPrompt,
       ToolRuntime,
-      NativeExecutor,
+      NativeToolRegistry,
       AgentRegistry,
     ])
       await ctx.plugin(plugin);
@@ -3080,7 +3083,7 @@ describe('graceful retention', () => {
       root: join(root, 'sessions'),
       compression: 'none',
     });
-    await ctx.plugin(AgentLoop, { agents: [] });
+    await ctx.plugin(AgentLoop);
     if (telemetry) await ctx.plugin(Langfuse, telemetry);
     const adapter = new MockAdapter(script);
     ctx.llm.registerAdapter(['mock'], adapter);
