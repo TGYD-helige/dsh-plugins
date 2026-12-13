@@ -37,6 +37,7 @@
 
 import strictAssert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { copyFileSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -931,7 +932,7 @@ async function scenarioMain({
 
   let hookPatch = '';
   if (hook) {
-    const version = envOr(process.env.DSH_CLI_VERSION, '0.2.2-rc.5');
+    const version = envOr(process.env.DSH_CLI_VERSION, '0.3.0-rc.1');
     run(
       dsh,
       [
@@ -1141,4 +1142,13 @@ ${modelPerformancePatch(dshHome)}
   }
 
   console.log(`\nSCENARIO_OK (${name}: ${state})`);
+}
+
+/** Create, enter, and announce an in-memory DSH session for SDK wire checks. */
+export async function createLiveSession(ctx, SessionId, meta) {
+  const data = await ctx.sessionData.create(SessionId(randomUUID()), meta);
+  const session = ctx.sessions.prepare(data, { mode: 'create' });
+  ctx.sessions.enter(session);
+  ctx.sessions.announce(session);
+  return session;
 }

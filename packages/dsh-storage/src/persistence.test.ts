@@ -2,8 +2,10 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Context } from '@deepseek-ai/cordis';
-import { SESSION_FORMAT_VERSION, Session } from '@deepseek-ai/dsh-session';
+import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session';
 import { SessionId } from '@deepseek-ai/dsh-session/types';
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted';
+import { Session } from '@deepseek-ai/dsh-session-store';
 import { expect, it, vi } from 'vitest';
 import { apply, withSessionSource } from './persistence.js';
 
@@ -13,16 +15,26 @@ it('loads a scoped database session once through native stat and open, keeping l
   try {
     await ctx.plugin({ apply }, { root, compression: 'none' as const }).await();
     const id = SessionId('child');
-    const session = Session.create(id, undefined, {
-      version: SESSION_FORMAT_VERSION,
-      id,
-      cwd: root,
-      createdAt: 1,
-      isSeeded: false,
-      delegationDepth: 1,
-      origin: 'subagent',
-      parentSession: SessionId('parent'),
-    });
+    const seedCtx = new Context();
+    let session: Session;
+    try {
+      new PersistedSessionDataService(seedCtx);
+      session = Session.fromData(
+        await seedCtx.sessionData.create({
+          version: SESSION_FORMAT_VERSION,
+          id,
+          cwd: root,
+          createdAt: 1,
+          isSeeded: false,
+          delegationDepth: 1,
+          origin: 'subagent',
+          parentSession: SessionId('parent'),
+        }),
+        { mode: 'create' },
+      );
+    } finally {
+      await seedCtx.fiber.dispose();
+    }
     session.append('turn/start', { turn: 1 });
     const load = vi.fn(async () => ({ header: session.header, events: session.snapshotEvents() }));
     const db = ctx.sessionPersistence;

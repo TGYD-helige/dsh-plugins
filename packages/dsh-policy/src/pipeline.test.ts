@@ -9,8 +9,10 @@
 
 import { Context } from '@deepseek-ai/cordis';
 import type { ToolCallId } from '@deepseek-ai/dsh-llm';
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted';
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
-import * as NativeExecutor from '@deepseek-ai/dsh-tool-executor-native';
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native';
 import ToolRuntime, { defineTool, type ToolExecutionResult } from '@deepseek-ai/dsh-tools';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { apply, type PolicyPluginConfig } from './index.js';
@@ -38,9 +40,11 @@ function registerBash(ctx: Context): void {
 
 async function setup(config?: PolicyPluginConfig): Promise<Context> {
   const ctx = new Context();
+  await ctx.plugin(PersistedSessionDataService);
+  await ctx.plugin(SessionProjectionRegistry);
   await ctx.plugin(SystemPrompt);
   await ctx.plugin(ToolRuntime);
-  await ctx.plugin(NativeExecutor);
+  await ctx.plugin(NativeToolRegistry);
   registerBash(ctx);
   if (config) apply(ctx, config);
   return ctx;

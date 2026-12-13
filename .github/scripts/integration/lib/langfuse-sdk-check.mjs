@@ -11,6 +11,7 @@ import { integrationModel } from './ci-shared.mjs';
 import { checkMetadataWire } from './langfuse-metadata-check.mjs';
 import {
   capturedToObservations,
+  createLiveSession,
   evaluateCancelHookTrace,
   evaluateReasoning,
   evaluateToolHookTrace,
@@ -370,10 +371,15 @@ try {
   const hookCodeword = 'ci-marker-tool-hooks-sdk-1';
   const markerFile = `${hookCodeword}.txt`;
   writeFileSync(join(hookWorkDir, markerFile), `${hookCodeword}-content\n`);
-  ctx = new Context();
-  const { SessionStore: HookSessionStore } = await import(
-    require.resolve('@deepseek-ai/dsh-session')
+  const { SessionId } = await import(require.resolve('@deepseek-ai/dsh-session'));
+  const { SessionStore } = await import(require.resolve('@deepseek-ai/dsh-session-store'));
+  const { default: PersistedSessionDataService } = await import(
+    require.resolve('@deepseek-ai/dsh-session-data-persisted')
   );
+  const { default: SessionProjectionRegistry } = await import(
+    require.resolve('@deepseek-ai/dsh-session-projection')
+  );
+  ctx = new Context();
   const toolRequire = createRequire(require.resolve('@deepseek-ai/dsh-tools'));
   const { default: SystemPrompt } = await import(
     toolRequire.resolve('@deepseek-ai/dsh-system-prompt')
@@ -381,13 +387,15 @@ try {
   const { default: ToolRuntime, defineTool } = await import(
     require.resolve('@deepseek-ai/dsh-tools')
   );
-  new HookSessionStore(ctx);
+  new SessionStore(ctx);
+  await ctx.plugin(PersistedSessionDataService);
+  await ctx.plugin(SessionProjectionRegistry);
   await ctx.plugin(SystemPrompt);
   await ctx.plugin(ToolRuntime);
-  await ctx.plugin(await import(require.resolve('@deepseek-ai/dsh-tool-executor-native')));
+  await ctx.plugin(await import(require.resolve('@deepseek-ai/dsh-tool-registry-native')));
   await apply(ctx, { ...connection, enabled: true, traceName: 'dsh-turn', captureContent: true });
   await ctx.plugin({ name: 'tool-hooks-fixture', apply: applyHookBridge });
-  const toolSession = ctx.sessions.create(undefined, { meta: { cwd: hookWorkDir } });
+  const toolSession = await createLiveSession(ctx, SessionId, { cwd: hookWorkDir });
   toolSession.append('turn/start', { turn: 0 });
   ctx.tools.register(
     defineTool({
@@ -470,11 +478,9 @@ try {
   // Exercise the CI cancellation producer and evaluator through real Session/SDK export.
   const cancelOffset = captured.length;
   ctx = new Context();
-  const { SessionStore: CancelSessionStore } = await import(
-    require.resolve('@deepseek-ai/dsh-session')
-  );
-  new CancelSessionStore(ctx);
-  const cancelSession = ctx.sessions.create();
+  new SessionStore(ctx);
+  await ctx.plugin(PersistedSessionDataService);
+  const cancelSession = await createLiveSession(ctx, SessionId);
   const cancelCodeword = 'ci-marker-cancel-hook-sdk-1';
   ctx.provide('agents', {
     get: () => ({
@@ -567,10 +573,10 @@ try {
   // Real session producer + SDK export, including results after their parent ended.
   const hookOffset = captured.length;
   ctx = new Context();
-  const { SessionStore } = await import(require.resolve('@deepseek-ai/dsh-session'));
   new SessionStore(ctx);
+  await ctx.plugin(PersistedSessionDataService);
   await apply(ctx, { ...connection, enabled: true, traceName: 'dsh-turn', captureContent: false });
-  const session = ctx.sessions.create();
+  const session = await createLiveSession(ctx, SessionId);
   session.append('turn/start', { turn: 0 });
   const identity = {
     turn: 0,
@@ -656,13 +662,14 @@ try {
   const idleOffset = captured.length;
   ctx = new Context();
   new SessionStore(ctx);
+  await ctx.plugin(PersistedSessionDataService);
   await apply(ctx, {
     ...connection,
     enabled: true,
     traceName: 'idle-turn-check',
     captureContent: false,
   });
-  const idleSession = ctx.sessions.create();
+  const idleSession = await createLiveSession(ctx, SessionId);
   for (let turn = 0; turn < 3; turn++) {
     idleSession.append('turn/start', { turn });
     idleSession.append('turn/end', { turn, reason: { kind: 'completed' } });

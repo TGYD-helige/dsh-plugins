@@ -60,7 +60,7 @@ function assertRole(value: unknown): asserts value is Role {
   }
 }
 
-declare module '@deepseek-ai/dsh-session' {
+declare module '@deepseek-ai/dsh-session/types' {
   interface SessionEventMap {
     'subagent-filesystem/role': Role;
   }
@@ -243,7 +243,13 @@ export function apply(ctx: Context, config: Config): void {
               async execute(args, exec) {
                 if (exec.agent !== agent) throw new Error('Role belongs to a different agent');
                 const provider = agent.ctx.get('subagents')!.getProvider('spawn');
-                if (!provider?.prepareContinuable || provider.inheritsParentContext)
+                const continuable = Boolean(
+                  provider &&
+                    (provider.continuable ||
+                      typeof (provider as { prepareContinuable?: unknown }).prepareContinuable ===
+                        'function'),
+                );
+                if (!continuable || provider?.inheritsParentContext)
                   throw new Error('Roles require the native in-process spawn provider');
                 const signal = AbortSignal.any([exec.signal, lifecycle.signal]);
                 signal.throwIfAborted();

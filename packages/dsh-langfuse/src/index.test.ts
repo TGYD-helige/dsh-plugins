@@ -8,7 +8,9 @@ import type {
   TokenUsage,
   ToolCallId,
 } from '@deepseek-ai/dsh-llm';
-import { type Session, type SessionEvent, SessionStore } from '@deepseek-ai/dsh-session';
+import { type Session, type SessionEvent, SessionId } from '@deepseek-ai/dsh-session';
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted';
+import { SessionStore } from '@deepseek-ai/dsh-session-store';
 import type {
   ToolDispatchExecution,
   ToolExecutionResult,
@@ -2644,7 +2646,11 @@ describe('dsh-langfuse plugin', () => {
     it('exports custom producer records written through a live Session', async () => {
       await setup();
       new SessionStore(ctx);
-      const session = ctx.sessions.create();
+      new PersistedSessionDataService(ctx);
+      const data = await ctx.sessionData.create(SessionId('live-hook-session'));
+      const session = ctx.sessions.prepare(data, { mode: 'create' });
+      ctx.sessions.enter(session);
+      ctx.sessions.announce(session);
       expect(
         appendHookEvent(session, 'hook/invoked', {
           turn: 0,
