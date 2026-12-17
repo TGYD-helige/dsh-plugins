@@ -308,34 +308,84 @@ export class SessionPreparer {
     // 1. Check local persistence first — warm/local hits never download from object storage.
     const localBefore = await persistence.stat(sessionId as any, { signal });
 
-    // Query scoped SQL for archive manifest + session row (fail closed if archive status is unknown).
-    const { archive, sessionRow, targetId, initialBackend } =
-      await this.deps.backendRouter.withBackend(scope, async (backend, resolvedTargetId) => {
-        if (!backend.readArchive) {
-          throw new Error('Storage backend does not support archive manifest reads');
+    // Helper to download, verify SHA-256 + byte length, and recheck the manifest before install.
+    const downloadAndRecheck = async (
+      archiveToRestore: SessionArchiveRecord,
+      recheckManifest: () => Promise<SessionArchiveRecord | null | undefined>,
+    ): Promise<Uint8Array> => {
+      if (!this.deps.persistenceRoot) {
+        throw new Error('persistenceRoot is required to install restored archive files locally');
+      }
+
+      const maxRetries = Math.max(0, options?.maxDownloadRetries ?? 1);
+      let bytes: Uint8Array | undefined;
+      let lastError: unknown;
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        signal?.throwIfAborted();
+        try {
+          bytes = await this.deps.destinationRouter.withDestination(
+            scope,
+            async (destination) => {
+              const object = await destination.transport.getObject({
+                key: archiveToRestore.objectKey,
+                versionId: archiveToRestore.objectVersion ?? undefined,
+                signal,
+              });
+              if (!object) {
+                throw new Error(
+                  `Committed archive object not found: '${archiveToRestore.objectKey}'`,
+                );
+              }
+              return object.body;
+            },
+            { expectedDestinationId: archiveToRestore.destinationId },
+          );
+          break;
+        } catch (error) {
+          lastError = error;
         }
-        const [foundArchive, foundSession] = await Promise.all([
-          backend.readArchive(archiveScope, sessionId),
-          backend.readSession?.(sessionId) ?? Promise.resolve(null),
-        ]);
-        return {
-          archive: foundArchive,
-          sessionRow: foundSession,
-          targetId: resolvedTargetId,
-          initialBackend: backend,
-        };
-      });
+      }
+      if (!bytes) {
+        throw lastError ?? new Error('Failed to download committed archive');
+      }
 
-    const sqlParent =
-      typeof sessionRow?.metadata?.['dsh-storage:parentSessionId'] === 'string'
-        ? (sessionRow.metadata['dsh-storage:parentSessionId'] as string)
-        : undefined;
-    const hasCommittedArchive = Boolean(archive && archive.revision > 0 && archive.objectKey);
-    if (hasCommittedArchive && archive?.destinationId) {
-      this.deps.sessionDestinations?.set(scopedKey, archive.destinationId);
-    }
+      const digest = sha256Hex(bytes);
+      if (digest !== archiveToRestore.sha256.toLowerCase()) {
+        throw new Error(
+          `Archive checksum mismatch for '${sessionId}': expected ${archiveToRestore.sha256}, got ${digest}`,
+        );
+      }
+      if (bytes.byteLength !== archiveToRestore.sizeBytes) {
+        throw new Error(
+          `Archive byte length mismatch for '${sessionId}': expected ${archiveToRestore.sizeBytes}, got ${bytes.byteLength}`,
+        );
+      }
 
-    if (localBefore) {
+      // Recheck manifest revision, target identity, and object digest right before installing
+      // so a late download or mid-GET database reroute never installs mismatched bytes.
+      this.assertLocalScopeOwnership(sessionId, scope);
+      const latestArchive = await recheckManifest();
+      if (
+        !latestArchive ||
+        latestArchive.revision !== archiveToRestore.revision ||
+        latestArchive.destinationId !== archiveToRestore.destinationId ||
+        latestArchive.objectKey !== archiveToRestore.objectKey ||
+        latestArchive.sha256 !== archiveToRestore.sha256 ||
+        latestArchive.sizeBytes !== archiveToRestore.sizeBytes
+      ) {
+        throw new Error(
+          `Archive manifest changed during restore for '${sessionId}' (expected revision ${archiveToRestore.revision})`,
+        );
+      }
+      return bytes;
+    };
+
+    const checkLocalReady = async (
+      archive: SessionArchiveRecord | null,
+      sqlParent: string | undefined,
+      hasCommittedArchive: boolean,
+    ): Promise<SharedPrepareOutcome | null> => {
+      if (!localBefore) return null;
       // In scoped mode, a pre-existing local file whose ownership is not yet proven in this process
       // must be proven either by host scope isolation (`localScopeVerified`) or by matching the
       // committed archive's SHA-256 for this scope.
@@ -391,84 +441,97 @@ export class SessionPreparer {
           verifiedAttachments: localAttachments,
         };
       }
+      return null;
+    };
+
+    // Query scoped SQL for archive manifest + session row (fail closed if archive status is unknown).
+    // Match write-side lease semantics: only split read & pre-install recheck into two short SQL
+    // leases when we have a stable database identity (fixed backend or dynamic lease with `targetId`);
+    // when a dynamic resolver omits `targetId`, keep the original lease until manifest recheck finishes.
+    const initialPhase = await this.deps.backendRouter.withBackend(
+      scope,
+      async (backend, resolvedTargetId) => {
+        if (!backend.readArchive) {
+          throw new Error('Storage backend does not support archive manifest reads');
+        }
+        const [foundArchive, foundSession] = await Promise.all([
+          backend.readArchive(archiveScope, sessionId),
+          backend.readSession?.(sessionId) ?? Promise.resolve(null),
+        ]);
+        const sqlParent =
+          typeof foundSession?.metadata?.['dsh-storage:parentSessionId'] === 'string'
+            ? (foundSession.metadata['dsh-storage:parentSessionId'] as string)
+            : undefined;
+        const hasCommittedArchive = Boolean(
+          foundArchive && foundArchive.revision > 0 && foundArchive.objectKey,
+        );
+        if (hasCommittedArchive && foundArchive?.destinationId) {
+          this.deps.sessionDestinations?.set(scopedKey, foundArchive.destinationId);
+        }
+
+        if (this.deps.backendRouter.isDynamic && !resolvedTargetId) {
+          const localOutcome = await checkLocalReady(foundArchive, sqlParent, hasCommittedArchive);
+          if (localOutcome) {
+            return {
+              archive: foundArchive,
+              sessionRow: foundSession,
+              sqlParent,
+              hasCommittedArchive,
+              targetId: resolvedTargetId,
+              localOutcome,
+              verifiedBytes: undefined as Uint8Array | undefined,
+            };
+          }
+          if (hasCommittedArchive && foundArchive) {
+            const verifiedBytes = await downloadAndRecheck(foundArchive, () =>
+              backend.readArchive!(archiveScope, sessionId),
+            );
+            return {
+              archive: foundArchive,
+              sessionRow: foundSession,
+              sqlParent,
+              hasCommittedArchive,
+              targetId: resolvedTargetId,
+              localOutcome: null as SharedPrepareOutcome | null,
+              verifiedBytes,
+            };
+          }
+        }
+
+        return {
+          archive: foundArchive,
+          sessionRow: foundSession,
+          sqlParent,
+          hasCommittedArchive,
+          targetId: resolvedTargetId,
+          localOutcome: null as SharedPrepareOutcome | null,
+          verifiedBytes: undefined as Uint8Array | undefined,
+        };
+      },
+    );
+
+    const { archive, sessionRow, sqlParent, hasCommittedArchive, targetId } = initialPhase;
+    if (initialPhase.localOutcome) {
+      return initialPhase.localOutcome;
+    }
+
+    if (initialPhase.verifiedBytes === undefined) {
+      const localOutcome = await checkLocalReady(archive, sqlParent, hasCommittedArchive);
+      if (localOutcome) return localOutcome;
     }
 
     // 2. Local miss (or stale local file) with a committed archive ->
     //    whole-file download, verify, pre-install recheck, backup-preserving install, reopen check.
     if (hasCommittedArchive && archive) {
-      if (!this.deps.persistenceRoot) {
-        throw new Error('persistenceRoot is required to install restored archive files locally');
-      }
-
-      const maxRetries = Math.max(0, options?.maxDownloadRetries ?? 1);
-      let bytes: Uint8Array | undefined;
-      let lastError: unknown;
-      for (let attempt = 0; attempt <= maxRetries; attempt++) {
-        signal?.throwIfAborted();
-        try {
-          bytes = await this.deps.destinationRouter.withDestination(
+      const bytes =
+        initialPhase.verifiedBytes ??
+        (await downloadAndRecheck(archive, () =>
+          this.deps.backendRouter.withBackend(
             scope,
-            async (destination) => {
-              const object = await destination.transport.getObject({
-                key: archive.objectKey,
-                versionId: archive.objectVersion ?? undefined,
-                signal,
-              });
-              if (!object) {
-                throw new Error(`Committed archive object not found: '${archive.objectKey}'`);
-              }
-              return object.body;
-            },
-            { expectedDestinationId: archive.destinationId },
-          );
-          break;
-        } catch (error) {
-          lastError = error;
-        }
-      }
-      if (!bytes) {
-        throw lastError ?? new Error('Failed to download committed archive');
-      }
-
-      const digest = sha256Hex(bytes);
-      if (digest !== archive.sha256.toLowerCase()) {
-        throw new Error(
-          `Archive checksum mismatch for '${sessionId}': expected ${archive.sha256}, got ${digest}`,
-        );
-      }
-      if (bytes.byteLength !== archive.sizeBytes) {
-        throw new Error(
-          `Archive byte length mismatch for '${sessionId}': expected ${archive.sizeBytes}, got ${bytes.byteLength}`,
-        );
-      }
-
-      // Recheck manifest revision, target identity, and object digest right before installing
-      // so a late download or mid-GET database reroute never installs mismatched bytes.
-      this.assertLocalScopeOwnership(sessionId, scope);
-      const latestArchive = await this.deps.backendRouter.withBackend(
-        scope,
-        async (backend) => {
-          if (this.deps.backendRouter.isDynamic && !targetId && backend !== initialBackend) {
-            throw new Error(
-              `Storage target changed during restore for '${sessionId}' without a stable targetId`,
-            );
-          }
-          return backend.readArchive?.(archiveScope, sessionId);
-        },
-        targetId ? { expectedTargetId: targetId } : undefined,
-      );
-      if (
-        !latestArchive ||
-        latestArchive.revision !== archive.revision ||
-        latestArchive.destinationId !== archive.destinationId ||
-        latestArchive.objectKey !== archive.objectKey ||
-        latestArchive.sha256 !== archive.sha256 ||
-        latestArchive.sizeBytes !== archive.sizeBytes
-      ) {
-        throw new Error(
-          `Archive manifest changed during restore for '${sessionId}' (expected revision ${archive.revision})`,
-        );
-      }
+            async (backend) => backend.readArchive?.(archiveScope, sessionId),
+            targetId ? { expectedTargetId: targetId } : undefined,
+          ),
+        ));
 
       const currentLocal = await persistence.stat(sessionId as any, { signal });
       if (!localBefore && currentLocal) {
@@ -521,6 +584,9 @@ export class SessionPreparer {
         );
       }
 
+      if (!this.deps.persistenceRoot) {
+        throw new Error('persistenceRoot is required to install restored archive files locally');
+      }
       const targetPath = resolveInstallPath(this.deps.persistenceRoot, archive.relativePath);
       const previousBackup =
         localBefore && currentLocal?.location?.path === targetPath

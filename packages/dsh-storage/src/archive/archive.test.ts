@@ -2393,6 +2393,19 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
     expect(res.status).toBe('committed');
     expect(h.backendA.archives.get(`scope-a\0${sessId}`)?.revision).toBe(1);
     expect(h.backendB.archives.get(`scope-a\0${sessId}`)).toBeUndefined();
+
+    // Cold restore also succeeds when a dynamic resolver omits targetId and returns fresh
+    // backend wrapper objects per lease (holding the original lease through manifest recheck).
+    h.state.activeDb = 'db-1';
+    const stat = await h.persistence.stat(sessId);
+    await unlink(stat!.location!.path);
+    const storageResolver = ctx.get('dshStorageResolver') as DshStorageResolverService;
+    (storageResolver.leaseBackend as any).mockImplementation(async () => ({
+      backend: { ...h.backendA },
+      release: vi.fn(),
+    }));
+    const restored = await h.service.prepareSession(sessId, { scope: 'scope-a' });
+    expect(restored.state).toBe('restored-from-archive');
   });
 
   it('retries coalesced prepareSession caller when second caller supplies localScopeVerified: true', async () => {
