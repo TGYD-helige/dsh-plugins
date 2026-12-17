@@ -1088,6 +1088,7 @@ async function backendOnlyLeg(dbProvider) {
       {
         turn: 1,
         step: 1,
+        stream: [],
         message: {
           id: 'sw-a1',
           role: 'assistant',
@@ -1119,6 +1120,7 @@ async function backendOnlyLeg(dbProvider) {
       {
         turn: 1,
         step: 1,
+        stream: [],
         message: {
           id: 'sw-tr-1',
           role: 'tool',
