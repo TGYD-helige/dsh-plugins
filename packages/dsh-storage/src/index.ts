@@ -558,12 +558,12 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       while (pendingArchiveTriggers.size > 0) {
         await Promise.allSettled([...pendingArchiveTriggers]);
       }
-      scheduleDirtyChildren();
       if (sessionPreparer) {
         await sessionPreparer
           .drain()
           .catch((error) => console.error('[dsh-storage] archive prepare drain error:', error));
       }
+      scheduleDirtyChildren();
       if (archiveWorker) {
         await archiveWorker
           .drain()
@@ -803,19 +803,39 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
         }
       }
       const existing = row && storedRows.find((storedRow) => storedRow.id === row?.id);
-      if (event?.type === 'assistant/message' && row && existing && Array.isArray(row.toolCalls)) {
-        row.toolCalls = row.toolCalls.map((call: any) => {
-          const previous = Array.isArray(existing.toolCalls)
-            ? existing.toolCalls.find((storedCall: any) => storedCall?.id === call?.id)
-            : undefined;
-          return previous && 'result' in previous
-            ? {
-                ...call,
-                result: previous.result,
-                ...(previous.error ? { error: previous.error } : {}),
-              }
-            : call;
-        });
+      if (event?.type === 'assistant/message' && row && existing) {
+        if (Array.isArray(row.toolCalls)) {
+          row.toolCalls = row.toolCalls.map((call: any) => {
+            const previous = Array.isArray(existing.toolCalls)
+              ? existing.toolCalls.find((storedCall: any) => storedCall?.id === call?.id)
+              : undefined;
+            return previous && 'result' in previous
+              ? {
+                  ...call,
+                  result: previous.result,
+                  ...(previous.error ? { error: previous.error } : {}),
+                }
+              : call;
+          });
+        }
+        const existingAttachments = Array.isArray(existing.metadata?.attachments)
+          ? (existing.metadata.attachments as TypedAttachmentRef[])
+          : [];
+        if (existingAttachments.length > 0) {
+          const currentAttachments = Array.isArray(row.metadata?.attachments)
+            ? (row.metadata.attachments as TypedAttachmentRef[])
+            : [];
+          const seen = new Set(currentAttachments.map((a) => `${a.kind}:${a.ref.attachmentId}`));
+          const mergedAttachments = [...currentAttachments];
+          for (const item of existingAttachments) {
+            const k = `${item.kind}:${item.ref.attachmentId}`;
+            if (!seen.has(k)) {
+              seen.add(k);
+              mergedAttachments.push(item);
+            }
+          }
+          row.metadata = { ...(row.metadata ?? {}), attachments: mergedAttachments };
+        }
       }
       if (!row && event?.type === 'tool/result') {
         console.error('[dsh-storage] no matching model tool call for result');
