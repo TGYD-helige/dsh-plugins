@@ -1061,6 +1061,92 @@ async function backendOnlyLeg(dbProvider) {
       backendClient.$transaction = origTransaction;
       await backend2.close();
     }
+
+    // Same-second model tool/result writeback serialization test:
+    // 1) A tool/result committed by connection 2 right before connection 1 locks & revalidates
+    //    the model row (within the same wall-clock second) MUST abort pruning with 0 deletions.
+    const toolRaceSid = 'archive-prune-tool-race-e2e';
+    await backend.upsertMessage({
+      id: 'tr-model-1',
+      sessionId: toolRaceSid,
+      historyId: null,
+      type: 'model',
+      content: 'calling tool',
+      toolCalls: [{ id: 'tr-call-1', name: 'exec', arguments: '{}' }],
+      metadata: { event: 'assistant/message', seq: 1 },
+      createdAt: t0,
+    });
+    await backend.archiveSession(toolRaceSid);
+    const trCommit = await backend.commitArchiveRevision({
+      scope: 'ci-scope',
+      sessionId: toolRaceSid,
+      expectedRevision: 0,
+      destinationId: 'ci-dest',
+      objectKey: 'sessions/ci-scope/archive-prune-tool-race-e2e/rev-1/session.v4.jsonl',
+      relativePath: 'session.v4.jsonl',
+      sha256: 'e'.repeat(64),
+      sizeBytes: 64,
+      coveredSeq: 1,
+      attachments: [],
+      provenance: 'native',
+    });
+    assert(trCommit.committed && trCommit.revision === 1, 'tool-race rev 1 commit failed');
+
+    const backendToolConn2 = new DatabaseBackend({ provider: dbProvider, url });
+    await backendToolConn2.init();
+    const origToolTx = backendClient.$transaction.bind(backendClient);
+    let injectedToolResult = false;
+    const mergeUnarchivedToolResultOnConn2 = async () => {
+      if (injectedToolResult) return;
+      injectedToolResult = true;
+      await backendToolConn2.upsertMessage({
+        id: 'tr-model-1',
+        sessionId: toolRaceSid,
+        historyId: null,
+        type: 'model',
+        content: 'calling tool',
+        toolCalls: [
+          { id: 'tr-call-1', name: 'exec', arguments: '{}', result: { out: 'late-unarchived' } },
+        ],
+        metadata: { event: 'assistant/message', seq: 1 },
+        createdAt: t0,
+      });
+    };
+    backendClient.$transaction = async (fn, ...rest) => {
+      if (dbProvider === 'sqlite') {
+        await mergeUnarchivedToolResultOnConn2();
+        return origToolTx(fn, ...rest);
+      }
+      return origToolTx(
+        async (tx) => {
+          await mergeUnarchivedToolResultOnConn2();
+          return fn(tx);
+        },
+        ...rest,
+      );
+    };
+    try {
+      const toolRaceRes = await backend.pruneArchivedMessages({
+        scope: 'ci-scope',
+        sessionId: toolRaceSid,
+        expectedRevision: 1,
+        coveredSeq: 1,
+        verifiedMessageEvents: [{ id: 'tr-model-1', seq: 1 }],
+        verifiedToolResultCallIds: [],
+      });
+      assert(
+        toolRaceRes.prunedCount === 0 && toolRaceRes.skippedReason === 'divergent-rows',
+        `expected divergent-rows on same-second tool writeback, got ${JSON.stringify(toolRaceRes)}`,
+      );
+      const trSurvivors = await prisma.aiMessage.findMany({ where: { sessionId: toolRaceSid } });
+      assert(
+        trSurvivors.length === 1,
+        `unarchived tool/result model row was deleted: ${trSurvivors.length} left`,
+      );
+    } finally {
+      backendClient.$transaction = origToolTx;
+      await backendToolConn2.close();
+    }
   }
 
   // 6. Real S3-compatible (RustFS / SeaweedFS) round-trip when DSH_S3_ENDPOINT is set.
@@ -1478,7 +1564,99 @@ async function backendOnlyLeg(dbProvider) {
         rowsAfterRecover.some((r) => r.id === 'sk-u2'),
       `unexpected SQL rows after SIGKILL recovery: ${JSON.stringify(rowsAfterRecover)}`,
     );
-    console.log(`${dbProvider} + S3 real SIGKILL crash-recovery E2E passed`);
+
+    // Loss window 1: SIGKILL BEFORE first upload -> wipe local state -> fresh process with
+    // expectedMinSeq detects a gap, SQL stays intact, no manifest committed.
+    const preUploadRoot = join(s3WorkDir, 'sigkill-preupload');
+    mkdirSync(preUploadRoot, { recursive: true });
+    const preUploadSessId = 'sess-s3-sigkill-preupload';
+    const preUploadEnv = {
+      ...childEnv,
+      DSH_SIGKILL_SESSIONS_ROOT: preUploadRoot,
+      DSH_SIGKILL_SESSION_ID: preUploadSessId,
+    };
+    const preUploadCrash = spawnSync(process.execPath, [scriptPath], {
+      env: { ...preUploadEnv, DSH_SIGKILL_PHASE: 'crash-before-first-upload' },
+      encoding: 'utf8',
+    });
+    assert(
+      preUploadCrash.signal === 'SIGKILL',
+      `expected pre-upload child to die via SIGKILL, got status=${preUploadCrash.status} signal=${preUploadCrash.signal} stderr=${preUploadCrash.stderr}`,
+    );
+    assert(
+      (await backend.readArchive('sigkill-scope', preUploadSessId)) === null,
+      'unexpected archive manifest committed before first upload',
+    );
+    const preUploadSqlRows = await prisma.aiMessage.findMany({
+      where: { sessionId: preUploadSessId },
+    });
+    assert(
+      preUploadSqlRows.length === 1,
+      `expected intact SQL row before first upload, got ${preUploadSqlRows.length}`,
+    );
+    rmSync(preUploadRoot, { recursive: true, force: true });
+    mkdirSync(preUploadRoot, { recursive: true });
+    const preUploadGap = spawnSync(process.execPath, [scriptPath], {
+      env: { ...preUploadEnv, DSH_SIGKILL_PHASE: 'prepare-gap', DSH_SIGKILL_EXPECTED_MIN_SEQ: '1' },
+      encoding: 'utf8',
+    });
+    assert(
+      preUploadGap.status === 0,
+      `pre-upload prepare-gap child failed (status=${preUploadGap.status}): ${preUploadGap.stderr}`,
+    );
+
+    // Loss window 2: SIGKILL DURING subsequent rev-2 transfer -> wipe local state -> fresh process
+    // with expectedMinSeq=2 detects a gap (does NOT silently fork from stale rev 1), rev 1 manifest
+    // and watermark stay unchanged, and unarchived SQL row stays intact.
+    const midTransferRoot = join(s3WorkDir, 'sigkill-midtransfer');
+    mkdirSync(midTransferRoot, { recursive: true });
+    const midTransferSessId = 'sess-s3-sigkill-midtransfer';
+    const midTransferEnv = {
+      ...childEnv,
+      DSH_SIGKILL_SESSIONS_ROOT: midTransferRoot,
+      DSH_SIGKILL_SESSION_ID: midTransferSessId,
+    };
+    const midTransferCrash = spawnSync(process.execPath, [scriptPath], {
+      env: { ...midTransferEnv, DSH_SIGKILL_PHASE: 'crash-during-transfer' },
+      encoding: 'utf8',
+    });
+    assert(
+      midTransferCrash.signal === 'SIGKILL',
+      `expected mid-transfer child to die via SIGKILL, got status=${midTransferCrash.status} signal=${midTransferCrash.signal} stderr=${midTransferCrash.stderr}`,
+    );
+    const manifestMidTransfer = await backend.readArchive('sigkill-scope', midTransferSessId);
+    assert(
+      manifestMidTransfer?.revision === 1 &&
+        manifestMidTransfer.coveredSeq === 1 &&
+        manifestMidTransfer.cleanupWatermark === 1,
+      `expected rev 1 manifest & watermark unchanged after mid-transfer SIGKILL, got ${JSON.stringify(manifestMidTransfer)}`,
+    );
+    const midTransferSqlIds = (
+      await prisma.aiMessage.findMany({
+        where: { sessionId: midTransferSessId },
+        select: { metadata: true },
+      })
+    ).map((r) => (typeof r.metadata === 'string' ? JSON.parse(r.metadata) : r.metadata)?.id);
+    assert(
+      midTransferSqlIds.includes('mt-u2'),
+      `expected unarchived turn 2 SQL row intact after mid-transfer SIGKILL, got ${JSON.stringify(midTransferSqlIds)}`,
+    );
+    rmSync(midTransferRoot, { recursive: true, force: true });
+    mkdirSync(midTransferRoot, { recursive: true });
+    const midTransferGap = spawnSync(process.execPath, [scriptPath], {
+      env: {
+        ...midTransferEnv,
+        DSH_SIGKILL_PHASE: 'prepare-gap',
+        DSH_SIGKILL_EXPECTED_MIN_SEQ: '2',
+      },
+      encoding: 'utf8',
+    });
+    assert(
+      midTransferGap.status === 0,
+      `mid-transfer prepare-gap child failed (status=${midTransferGap.status}): ${midTransferGap.stderr}`,
+    );
+
+    console.log(`${dbProvider} + S3 real SIGKILL crash-recovery (all 3 loss windows) E2E passed`);
   }
 
   await prisma.$disconnect();
@@ -1503,6 +1681,7 @@ async function runSigkillChildPhase(phase) {
   const { Session } = await importFromPkg('@deepseek-ai/dsh-session-store');
   const { apply } = await import(pkgUrl('lib/index.js').href);
   const { DatabaseBackend } = await import(pkgUrl('lib/backends/database.js').href);
+  const { S3ArchiveTransport } = await import(pkgUrl('lib/archive/s3-transport.js').href);
 
   const sessionsRoot = process.env.DSH_SIGKILL_SESSIONS_ROOT;
   const sessId = SessionId(process.env.DSH_SIGKILL_SESSION_ID);
@@ -1518,34 +1697,119 @@ async function runSigkillChildPhase(phase) {
     };
   }
 
+  const s3Transport = new S3ArchiveTransport({
+    endpoint: process.env.DSH_S3_ENDPOINT,
+    region: 'us-east-1',
+    bucket: process.env.DSH_SIGKILL_S3_BUCKET,
+    prefix: 'ci-sigkill/',
+    forcePathStyle: true,
+    accessKeyId: process.env.DSH_SIGKILL_S3_ACCESS_KEY_ID,
+    secretAccessKey: process.env.DSH_SIGKILL_S3_SECRET_ACCESS_KEY,
+  });
+  let killNextPut = phase === 'crash-before-first-upload';
+  const origPutObject = s3Transport.putObject.bind(s3Transport);
+  s3Transport.putObject = async (params) => {
+    if (killNextPut) {
+      process.kill(process.pid, 'SIGKILL');
+      return new Promise(() => {});
+    }
+    return origPutObject(params);
+  };
+
   const ctx = new Context();
-  if (phase === 'crash') new PersistedSessionDataService(ctx);
+  if (phase !== 'recover' && phase !== 'prepare-gap') new PersistedSessionDataService(ctx);
   await jsonl.apply(ctx, { root: sessionsRoot, compression: 'none' });
   ctx.provide('dshStorageResolver', {
     leaseBackend: async () => ({ backend: db, targetId: 'sigkill-db', release: () => {} }),
   });
+  ctx.provide('dshArchiveTransport', s3Transport);
   apply(ctx, {
     enabled: true,
     database: { enabled: false, provider: process.env.DSH_SIGKILL_DB_PROVIDER, url: '' },
     archive: {
       enabled: true,
-      provider: 's3',
+      provider: 'custom',
       persistenceRoot: sessionsRoot,
-      s3: {
-        endpoint: process.env.DSH_S3_ENDPOINT,
-        region: 'us-east-1',
-        bucket: process.env.DSH_SIGKILL_S3_BUCKET,
-        prefix: 'ci-sigkill/',
-        forcePathStyle: true,
-        accessKeyId: process.env.DSH_SIGKILL_S3_ACCESS_KEY_ID,
-        secretAccessKey: process.env.DSH_SIGKILL_S3_SECRET_ACCESS_KEY,
-      },
       triggers: { compaction: false },
       retention: { pruneArchivedMessages: true },
     },
   });
 
   const service = ctx.get('dshStorage');
+  if (phase === 'prepare-gap') {
+    const expectedMinSeq = Number(process.env.DSH_SIGKILL_EXPECTED_MIN_SEQ);
+    const prep = await service.prepareSession(sessId, {
+      scope: 'sigkill-scope',
+      expectedMinSeq,
+    });
+    assert(
+      prep.state === 'gap',
+      `expected gap for expectedMinSeq=${expectedMinSeq}, got ${JSON.stringify(prep)}`,
+    );
+    await ctx.fiber.dispose();
+    await db.close();
+    return;
+  }
+
+  if (phase === 'crash-before-first-upload' || phase === 'crash-during-transfer') {
+    const persistence = ctx.get('sessionPersistence');
+    const session = Session.fromData(
+      await ctx.sessionData.create({
+        version: SESSION_FORMAT_VERSION,
+        id: sessId,
+        cwd: sessionsRoot,
+        createdAt: 1700003100000,
+        isSeeded: false,
+        delegationDepth: 0,
+      }),
+      { mode: 'create' },
+    );
+    service.bindSession(session, 'sigkill-scope');
+    const emit = async (type, data, opts) => {
+      const ev = session.append(type, data, opts);
+      await ctx.events.parallel('session/event', session, ev);
+    };
+    await emit('turn/start', { turn: 1 });
+    await emit(
+      'user/message',
+      {
+        id: phase === 'crash-before-first-upload' ? 'pu-u1' : 'mt-u1',
+        role: 'user',
+        content: [{ type: 'text', text: 'turn 1' }],
+        source: { kind: 'user' },
+      },
+      { surfaceOp: 'append' },
+    );
+    await persistence.flush(sessId);
+    await ctx.events.parallel('session/flush', session);
+    if (phase === 'crash-before-first-upload') {
+      await service.requestSync(sessId, { scope: 'sigkill-scope', localScopeVerified: true });
+      return;
+    }
+    const rev1 = await service.requestSync(sessId, {
+      scope: 'sigkill-scope',
+      localScopeVerified: true,
+    });
+    assert(
+      rev1.status === 'committed' && rev1.revision === 1,
+      `expected rev 1, got ${JSON.stringify(rev1)}`,
+    );
+    await emit(
+      'user/message',
+      {
+        id: 'mt-u2',
+        role: 'user',
+        content: [{ type: 'text', text: 'turn 2 lost mid-transfer' }],
+        source: { kind: 'user' },
+      },
+      { surfaceOp: 'append' },
+    );
+    await persistence.flush(sessId);
+    await ctx.events.parallel('session/flush', session);
+    killNextPut = true;
+    await service.requestSync(sessId, { scope: 'sigkill-scope', localScopeVerified: true });
+    return;
+  }
   if (phase === 'crash') {
     const persistence = ctx.get('sessionPersistence');
     const session = Session.fromData(

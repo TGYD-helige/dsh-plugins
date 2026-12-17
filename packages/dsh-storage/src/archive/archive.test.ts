@@ -3050,5 +3050,27 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
       service.requestSync(sessId, { scope: 'scope-r', localScopeVerified: true }),
     ).rejects.toThrow(/target mismatch/i);
     expect(backend.pruneArchivedMessages).toHaveBeenCalledTimes(3);
+
+    // Deferred cleanup retry after checkpoint-missing pins the original targetId across drain():
+    // if the resolver switches to db-target-b before drain(), drain() rejects and NEVER prunes on B.
+    activeTargetId = 'db-target-a';
+    backend.archives.set(`scope-r\0${sessId}`, {
+      ...backend.archives.get(`scope-r\0${sessId}`)!,
+      cleanupWatermark: null,
+    });
+    backend.pruneArchivedMessages.mockResolvedValueOnce({
+      prunedCount: 0,
+      cleanupWatermark: null,
+      skippedReason: 'checkpoint-missing',
+    });
+    const skippedOnA = await service.requestSync(sessId, {
+      scope: 'scope-r',
+      localScopeVerified: true,
+    });
+    expect(skippedOnA).toEqual({ status: 'unchanged', revision: 1 });
+    const pruneCallsBeforeSwitch = backend.pruneArchivedMessages.mock.calls.length;
+    activeTargetId = 'db-target-b';
+    await expect(service.drainArchive()).rejects.toThrow(/target mismatch/i);
+    expect(backend.pruneArchivedMessages).toHaveBeenCalledTimes(pruneCallsBeforeSwitch);
   });
 });

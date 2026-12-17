@@ -1720,6 +1720,16 @@ describe('DatabaseBackend', () => {
       data: expect.objectContaining({ messageCount: 4 }),
     });
 
+    // 1b. Bounded activeRollupIds cache: evicts oldest entries once > 1024 sessions are cached.
+    for (let i = 0; i < 1030; i++) {
+      prisma.aiChatHistory.findMany.mockResolvedValueOnce([]);
+      prisma.aiChatHistory.create.mockResolvedValueOnce({ id: `evict-h-${i}` });
+      await backend.upsertSession({ ...sessionRow, sessionId: `evict-s-${i}` });
+    }
+    expect((backend as any).activeRollupIds.size).toBe(1024);
+    expect((backend as any).activeRollupIds.has('s1')).toBe(false);
+    expect((backend as any).activeRollupIds.has('evict-s-1029')).toBe(true);
+
     // 2. Interrupted archive after prior pruning: 100 lifetime messages, 10 surviving rows,
     //    interrupted mid-batch, restart projects 2 more messages into a fresh active rollup ->
     //    finalized history preserves 100 + 2 = 102 lifetime messages.

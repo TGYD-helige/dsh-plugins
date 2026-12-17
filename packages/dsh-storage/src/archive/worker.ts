@@ -62,6 +62,8 @@ export interface SyncSessionOptions {
   readonly reportOnDrain?: boolean;
   /** Internal: run bounded SQL pruning on an unchanged archive (e.g., after `archiveSession` rollover). */
   readonly forcePrune?: boolean;
+  /** Internal: pin database target identity across retries/coalescing so deferred cleanup never migrates databases. */
+  readonly expectedTargetId?: string;
 }
 
 interface SyncSlot {
@@ -73,6 +75,7 @@ interface SyncSlot {
   localScopeVerified: boolean;
   reportOnDrain: boolean;
   forcePrune: boolean;
+  expectedTargetId?: string;
   debounceTimer?: ReturnType<typeof setTimeout>;
   debounceResolvers: Array<{
     resolve: (outcome: SyncSessionOutcome) => void;
@@ -86,6 +89,8 @@ interface FailedSyncEntry {
   readonly localScopeVerified: boolean;
   readonly provenance: 'native' | 'sql-seed';
   readonly forcePrune: boolean;
+  readonly expectedTargetId?: string;
+  readonly pruneOnly?: boolean;
   error: unknown;
   unreported: boolean;
 }
@@ -134,18 +139,6 @@ export class SessionArchiveWorker {
    * Retried once per explicit `drain()` after transient outages and cleared on commit/unchanged.
    */
   private readonly failedSyncs = new Map<string, FailedSyncEntry>();
-  /**
-   * Bounded one-shot retry queue for cleanup deferred due to `checkpoint-missing` or
-   * `archive-in-progress`. Drained once per explicit `drain()` without spinning.
-   */
-  private readonly pendingPruneRetries = new Map<
-    string,
-    {
-      readonly scope: StorageScope | undefined;
-      readonly sessionId: string;
-      readonly localScopeVerified: boolean;
-    }
-  >();
   /** Shared session destination ownership map (`scopedSessionKey -> destinationId`). */
   private readonly sessionDestinations: Map<string, string>;
   /** Active coalesced drain promise so concurrent callers share the exact same result/error. */
@@ -209,6 +202,16 @@ export class SessionArchiveWorker {
     if (options?.localScopeVerified) slot.localScopeVerified = true;
     if (options?.reportOnDrain) slot.reportOnDrain = true;
     if (options?.forcePrune) slot.forcePrune = true;
+    if (options?.expectedTargetId) {
+      if (slot.expectedTargetId && slot.expectedTargetId !== options.expectedTargetId) {
+        return Promise.reject(
+          new Error(
+            `Database target mismatch for session '${sessionId}': expected '${slot.expectedTargetId}', got '${options.expectedTargetId}'`,
+          ),
+        );
+      }
+      slot.expectedTargetId = options.expectedTargetId;
+    }
 
     const promise = new Promise<SyncSessionOutcome>((resolvePromise, rejectPromise) => {
       slot.debounceResolvers.push({ resolve: resolvePromise, reject: rejectPromise });
@@ -221,6 +224,7 @@ export class SessionArchiveWorker {
         // Never bind the shared debounced timer to Caller 1's AbortSignal.
         void this.requestSync(sessionId, {
           scope,
+          expectedTargetId: slot.expectedTargetId,
           provenance,
           localScopeVerified: slot.localScopeVerified,
           reportOnDrain: slot.reportOnDrain,
@@ -285,6 +289,15 @@ export class SessionArchiveWorker {
     if (options?.localScopeVerified) slot.localScopeVerified = true;
     if (options?.reportOnDrain) slot.reportOnDrain = true;
     if (options?.forcePrune) slot.forcePrune = true;
+    if (options?.expectedTargetId) {
+      if (slot.expectedTargetId && slot.expectedTargetId !== options.expectedTargetId) {
+        releaseClaim();
+        throw new Error(
+          `Database target mismatch for session '${sessionId}': expected '${slot.expectedTargetId}', got '${options.expectedTargetId}'`,
+        );
+      }
+      slot.expectedTargetId = options.expectedTargetId;
+    }
 
     let run: Promise<SyncSessionOutcome>;
     if (slot.inFlight) {
@@ -321,33 +334,29 @@ export class SessionArchiveWorker {
         const failures: unknown[] = [];
         const seenFailureKeys = new Set<string>();
 
-        // Snapshot previously failed `reportOnDrain` syncs once per explicit drain so transient
-        // outages retry after recovery without spinning in a loop on persistent failures.
+        // Snapshot previously failed syncs and deferred cleanup retries once per explicit drain
+        // so transient outages and skipped cleanups retry cleanly without spinning.
         for (const [key, entry] of [...this.failedSyncs.entries()]) {
           const existingSlot = this.slots.get(key);
-          if (existingSlot?.inFlight || existingSlot?.debounceTimer) continue;
+          if (existingSlot?.inFlight || existingSlot?.debounceTimer) {
+            if (entry.pruneOnly) {
+              this.failedSyncs.delete(key);
+              existingSlot.forcePrune = true;
+              if (entry.expectedTargetId && !existingSlot.expectedTargetId) {
+                existingSlot.expectedTargetId = entry.expectedTargetId;
+              }
+              if (existingSlot.inFlight) existingSlot.rerun = true;
+            }
+            continue;
+          }
           this.failedSyncs.delete(key);
           void this.requestSync(entry.sessionId, {
             scope: entry.scope,
             localScopeVerified: entry.localScopeVerified,
             provenance: entry.provenance,
-            reportOnDrain: true,
+            reportOnDrain: !entry.pruneOnly,
             forcePrune: entry.forcePrune,
-          }).catch(() => {});
-        }
-        // Snapshot deferred cleanup retries once per explicit drain (bounded).
-        for (const [key, entry] of [...this.pendingPruneRetries.entries()]) {
-          this.pendingPruneRetries.delete(key);
-          const existingSlot = this.slots.get(key);
-          if (existingSlot?.inFlight || existingSlot?.debounceTimer) {
-            existingSlot.forcePrune = true;
-            if (existingSlot.inFlight) existingSlot.rerun = true;
-            continue;
-          }
-          void this.requestSync(entry.sessionId, {
-            scope: entry.scope,
-            localScopeVerified: entry.localScopeVerified,
-            forcePrune: true,
+            expectedTargetId: entry.expectedTargetId,
           }).catch(() => {});
         }
 
@@ -368,6 +377,7 @@ export class SessionArchiveWorker {
                 localScopeVerified: slot.localScopeVerified,
                 reportOnDrain: true,
                 forcePrune: slot.forcePrune,
+                expectedTargetId: slot.expectedTargetId,
               });
               if (waiters.length > 0) {
                 void promise.then(
@@ -483,6 +493,8 @@ export class SessionArchiveWorker {
           slot.pendingProvenance = 'native';
           const forcePrune = slot.forcePrune;
           slot.forcePrune = false;
+          const expectedTargetId = slot.expectedTargetId;
+          slot.expectedTargetId = undefined;
           try {
             const outcome = await this.executeOnce(
               sessionId,
@@ -490,12 +502,17 @@ export class SessionArchiveWorker {
               provenance,
               slot.localScopeVerified,
               forcePrune,
+              expectedTargetId,
             );
             if (outcome.status === 'committed' || outcome.status === 'unchanged') {
-              this.failedSyncs.delete(key);
+              const existingFailed = this.failedSyncs.get(key);
+              if (existingFailed && !existingFailed.pruneOnly) {
+                this.failedSyncs.delete(key);
+              }
             } else {
               if (provenance === 'sql-seed') slot.pendingProvenance = 'sql-seed';
               if (forcePrune) slot.forcePrune = true;
+              if (expectedTargetId) slot.expectedTargetId ??= expectedTargetId;
               if (slot.reportOnDrain) {
                 const detail =
                   outcome.status === 'blocked' ? `blocked (${outcome.reason})` : outcome.status;
@@ -505,6 +522,7 @@ export class SessionArchiveWorker {
                   localScopeVerified: slot.localScopeVerified,
                   provenance,
                   forcePrune,
+                  expectedTargetId,
                   error: new Error(`Archive sync did not commit for ${key}: ${detail}`),
                   unreported: true,
                 });
@@ -514,6 +532,7 @@ export class SessionArchiveWorker {
           } catch (error) {
             if (provenance === 'sql-seed') slot.pendingProvenance = 'sql-seed';
             if (forcePrune) slot.forcePrune = true;
+            if (expectedTargetId) slot.expectedTargetId ??= expectedTargetId;
             if (slot.reportOnDrain) {
               this.failedSyncs.set(key, {
                 scope,
@@ -521,6 +540,7 @@ export class SessionArchiveWorker {
                 localScopeVerified: slot.localScopeVerified,
                 provenance,
                 forcePrune,
+                expectedTargetId,
                 error,
                 unreported: true,
               });
@@ -549,6 +569,7 @@ export class SessionArchiveWorker {
     provenance: 'native' | 'sql-seed',
     localScopeVerified: boolean,
     forcePrune: boolean,
+    expectedTargetId?: string,
     signal?: AbortSignal,
   ): Promise<SyncSessionOutcome> {
     const persistence = this.deps.getPersistence();
@@ -677,6 +698,7 @@ export class SessionArchiveWorker {
       pruneOnBackend: (
         input: PruneArchivedMessagesInput,
       ) => Promise<PruneArchivedMessagesResult | undefined>,
+      pinnedTargetId: string | undefined,
     ): Promise<SyncSessionOutcome> => {
       const expectedRevision = existing?.revision ?? 0;
 
@@ -830,9 +852,23 @@ export class SessionArchiveWorker {
           pruneRes?.skippedReason === 'checkpoint-missing' ||
           pruneRes?.skippedReason === 'archive-in-progress'
         ) {
-          this.pendingPruneRetries.set(scopedKey, { scope, sessionId, localScopeVerified });
-        } else {
-          this.pendingPruneRetries.delete(scopedKey);
+          // Only queue cross-lease deferred cleanup retry when database identity can be pinned
+          // across leases (fixed backend or dynamic lease with a stable `targetId`).
+          if (!this.deps.backendRouter.isDynamic || pinnedTargetId) {
+            this.failedSyncs.set(scopedKey, {
+              scope,
+              sessionId,
+              localScopeVerified,
+              provenance: 'native',
+              forcePrune: true,
+              expectedTargetId: pinnedTargetId,
+              pruneOnly: true,
+              error: undefined,
+              unreported: false,
+            });
+          }
+        } else if (this.failedSyncs.get(scopedKey)?.pruneOnly) {
+          this.failedSyncs.delete(scopedKey);
         }
       };
 
@@ -897,11 +933,13 @@ export class SessionArchiveWorker {
             existing,
             (input) => backend.commitArchiveRevision!(input),
             (input) => backend.pruneArchivedMessages?.(input) ?? Promise.resolve(undefined),
+            undefined,
           );
           return { done: outcome };
         }
         return { existing, targetId };
       },
+      expectedTargetId ? { expectedTargetId } : undefined,
     );
 
     if ('done' in readPhase && readPhase.done !== undefined) {
@@ -930,6 +968,7 @@ export class SessionArchiveWorker {
           async (backend) => backend.pruneArchivedMessages?.(input),
           targetId ? { expectedTargetId: targetId } : undefined,
         ),
+      targetId,
     );
   }
 
