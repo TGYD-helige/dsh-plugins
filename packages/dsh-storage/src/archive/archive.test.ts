@@ -2724,5 +2724,98 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
     );
     expect(resThird[0].name).toBe('third.txt');
     expect(concTransport.putObject).toHaveBeenCalledTimes(1);
+
+    // 7. P2: Transient SQL outage leaving session Z's destination unknown must NOT let X's recovery
+    //    on dest-a clear Z's pending retry; once SQL recovers (Z -> dest-b), drain uploads to dest-b.
+    const sqlOutageBytes = new Uint8Array(Buffer.from('sql-outage-shared-bytes'));
+    const sqlOutageId = sha256(sqlOutageBytes);
+    const sqlOutageRef = {
+      attachmentId: sqlOutageId,
+      name: 'sql-outage.txt',
+      bytes: sqlOutageBytes.byteLength,
+    };
+    await writeFile(attStore.fileHostPath(sqlOutageRef)!, sqlOutageBytes);
+
+    const sessZId = SessionId('sess-z-sql-outage');
+    backendA.archives.set(`scope-a\0${sessZId}`, {
+      id: 'arch-z-1',
+      scope: 'scope-a',
+      sessionId: sessZId,
+      status: 'committed',
+      revision: 1,
+      destinationId: 'dest-b',
+      objectKey: 'dest-b/sessions/scope-a/sess-z-sql-outage/rev-1/sess.jsonl',
+      objectVersion: 'v1',
+      relativePath: 'sess.jsonl',
+      sha256: 'b'.repeat(64),
+      sizeBytes: 10,
+      coveredSeq: 0,
+      formatGeneration: 'current',
+      attachments: [],
+      provenance: 'native',
+      blockedReason: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+
+    // X fails uploading shared file to dest-a.
+    activeDest = 'dest-a';
+    failPutA = true;
+    ctx.emit(
+      'session/event',
+      sessX as any,
+      {
+        type: 'user/message',
+        seq: 1,
+        time: 500,
+        data: {
+          id: 'x-sql-1',
+          role: 'user',
+          content: [{ type: 'file', attachment: sqlOutageRef }],
+          source: { kind: 'user' },
+        },
+      } as any,
+    );
+    await expect(service.drainArchive()).rejects.toThrow(/transient outage on dest-a/i);
+
+    // Z references the same file while SQL readArchive is temporarily unavailable -> Z's target is unknown.
+    const origReadArchive = backendA.readArchive.getMockImplementation()!;
+    let failReadForZ = true;
+    backendA.readArchive.mockImplementation(async (scope, id) => {
+      if (failReadForZ && id === sessZId) {
+        throw new Error('transient SQL read outage');
+      }
+      return origReadArchive(scope, id);
+    });
+    const sessZ = { id: sessZId };
+    service.bindSession(sessZ, 'scope-a');
+    ctx.emit(
+      'session/event',
+      sessZ as any,
+      {
+        type: 'user/message',
+        seq: 1,
+        time: 501,
+        data: {
+          id: 'z-sql-1',
+          role: 'user',
+          content: [{ type: 'file', attachment: sqlOutageRef }],
+          source: { kind: 'user' },
+        },
+      } as any,
+    );
+
+    // X recovers on dest-a while Z's SQL lookup still fails -> X commits to A, Z's retry MUST be retained.
+    failPutA = false;
+    await expect(service.drainArchive()).rejects.toThrow(/transient SQL read outage/i);
+    expect([...transportA.objects.keys()].some((k) => k.includes(sqlOutageId))).toBe(true);
+    expect([...transportB.objects.keys()].some((k) => k.includes(sqlOutageId))).toBe(false);
+
+    // SQL recovers and resolver switches to dest-b -> drain retries Z and uploads to dest-b!
+    failReadForZ = false;
+    backendA.readArchive.mockImplementation(origReadArchive);
+    activeDest = 'dest-b';
+    await service.drainArchive();
+    expect([...transportB.objects.keys()].some((k) => k.includes(sqlOutageId))).toBe(true);
   });
 });

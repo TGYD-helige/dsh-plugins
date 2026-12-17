@@ -341,7 +341,7 @@ export class AttachmentSyncManager {
       const entryDest = this.sessionDestinations.get(
         scopedSessionKey(entry.scope, entry.sessionId),
       );
-      if (!entryDest || entryDest === destinationId) {
+      if (entryDest === destinationId) {
         this.failedUploads.delete(fKey);
       }
     }
