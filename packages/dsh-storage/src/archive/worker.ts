@@ -21,7 +21,7 @@ import type {
   SessionPersistenceSnapshot,
 } from '@deepseek-ai/dsh-session-persistence';
 import { type BackendRouter, scopedSessionKey } from '../backend-router.js';
-import type { StorageScope } from '../types.js';
+import type { ArchivedAttachmentEntry, StorageScope } from '../types.js';
 import {
   type AttachmentSyncManager,
   extractAttachmentRefsFromEvent,
@@ -79,6 +79,31 @@ function revisionsEqual(
     return Boolean((a as any).equals(b));
   }
   return String(a) === String(b);
+}
+
+function attachmentsManifestEqual(
+  a: readonly ArchivedAttachmentEntry[],
+  b: readonly ArchivedAttachmentEntry[],
+): boolean {
+  if (a.length !== b.length) return false;
+  const sortKey = (item: ArchivedAttachmentEntry) => `${item.kind}:${item.attachmentId}`;
+  const left = [...a].sort((x, y) => sortKey(x).localeCompare(sortKey(y)));
+  const right = [...b].sort((x, y) => sortKey(x).localeCompare(sortKey(y)));
+  for (let i = 0; i < left.length; i++) {
+    const l = left[i];
+    const r = right[i];
+    if (
+      l.kind !== r.kind ||
+      l.attachmentId !== r.attachmentId ||
+      l.objectKey !== r.objectKey ||
+      (l.objectVersion ?? null) !== (r.objectVersion ?? null) ||
+      l.sha256 !== r.sha256 ||
+      l.sizeBytes !== r.sizeBytes
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export class SessionArchiveWorker {
@@ -153,6 +178,19 @@ export class SessionArchiveWorker {
     }
     const pendingWaiters = slot.debounceResolvers.splice(0);
     if (options?.provenance === 'sql-seed') slot.pendingProvenance = 'sql-seed';
+
+    // Reject cross-scope access synchronously before any async work when a local session file
+    // is already claimed by another scope.
+    if (scope !== undefined && this.deps.localOwners) {
+      const owner = this.deps.localOwners.get(sessionId);
+      if (owner !== undefined && owner !== scope) {
+        return Promise.reject(
+          new Error(
+            `Local session '${sessionId}' belongs to a different storage scope; refusing cross-scope sync`,
+          ),
+        );
+      }
+    }
 
     let run: Promise<SyncSessionOutcome>;
     if (slot.inFlight) {
@@ -402,7 +440,8 @@ export class SessionArchiveWorker {
             },
           );
 
-          // Skip redundant uploads when the file digest, path, and destination are unchanged.
+          // Skip redundant uploads only when the file digest, path, destination, AND every
+          // verified attachment identity/key/version/digest are unchanged.
           if (
             existing &&
             existing.status === 'committed' &&
@@ -410,7 +449,7 @@ export class SessionArchiveWorker {
             existing.relativePath === relativePath &&
             existing.destinationId === destination.destinationId &&
             existing.coveredSeq >= coveredSeq &&
-            existing.attachments.length === syncedAttachments.length
+            attachmentsManifestEqual(existing.attachments, syncedAttachments)
           ) {
             return {
               status: 'unchanged',

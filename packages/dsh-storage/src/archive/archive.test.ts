@@ -1085,4 +1085,129 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
     await ctx5.parallel('session/flush', liveSess as any);
     await expect(service5.drainArchive()).rejects.toThrow(/conflict/i);
   });
+
+  it('blocks concurrent cross-scope prepare, isolates per-caller isKnownNewSession, republishes repaired attachment versions, surfaces attachment-only drain failures, and runs archive triggers despite SQL failures', async () => {
+    const persistenceRoot = join(tempRoot, 'edge', 'sessions');
+    const attachmentRoot = join(tempRoot, 'edge', 'att');
+    const { mkdir } = await import('node:fs/promises');
+    await jsonl.apply(ctx, { root: persistenceRoot, compression: 'none' });
+    const persistence = ctx.get('sessionPersistence')!;
+    const attStore = createDiskAttachmentStore(attachmentRoot);
+
+    const fileBytes = new Uint8Array(Buffer.from('attachment-repair-test'));
+    const fileId = sha256(fileBytes);
+    const fileRef = { attachmentId: fileId, name: 'r.txt', bytes: fileBytes.byteLength };
+    await mkdir(join(attachmentRoot, 'attachments', 'v1', 'files'), { recursive: true });
+    await writeFile(attStore.fileHostPath(fileRef)!, fileBytes);
+
+    const backend = createArchiveMemoryBackend('edges');
+    const transport = createMemoryTransport();
+
+    ctx.provide('attachments' as any, attStore);
+    ctx.provide('dshStorageResolver', {
+      leaseBackend: vi.fn(async () => ({ backend, release: vi.fn() })),
+    } satisfies DshStorageResolverService);
+    ctx.provide('dshArchiveTransport', transport);
+
+    apply(ctx, {
+      enabled: true,
+      database: { enabled: false, provider: 'sqlite', url: '' },
+      archive: {
+        enabled: true,
+        provider: 'custom',
+        persistenceRoot,
+        triggers: { turnDebounceMs: 60_000, compaction: true },
+      },
+    });
+
+    const service = ctx.get('dshStorage')!;
+
+    // 1. Concurrent prepare with { isKnownNewSession: true } vs {} must evaluate per caller.
+    const [rKnown, rUnknown] = await Promise.all([
+      service.prepareSession('empty-race', { scope: 'scope-a', isKnownNewSession: true }),
+      service.prepareSession('empty-race', { scope: 'scope-a' }),
+    ]);
+    expect(rKnown).toEqual({ state: 'new-session' });
+    expect(rUnknown.state).toBe('gap');
+
+    // 2. Concurrent first prepares for scopes A and B on the same session ID must reject the second scope.
+    const raceResults = await Promise.allSettled([
+      service.prepareSession('cross-race', { scope: 'scope-a', isKnownNewSession: true }),
+      service.prepareSession('cross-race', { scope: 'scope-b', isKnownNewSession: true }),
+    ]);
+    expect(raceResults.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    expect(raceResults.filter((r) => r.status === 'rejected')).toHaveLength(1);
+
+    // 3. Repairing a missing attachment version advances manifest revision (never returns `unchanged`).
+    const repairId = SessionId('sess-repair-att');
+    const built = await buildNativeSession(repairId, tempRoot, (session) => {
+      session.append(
+        'user/message',
+        {
+          id: 'u1' as any,
+          role: 'user',
+          content: [{ type: 'file', attachment: fileRef }],
+          source: { kind: 'user' },
+        } as any,
+        { surfaceOp: 'append' },
+      );
+    });
+    const h = await persistence.create(built.header);
+    await h.append(built.events);
+    await h.flush();
+    await h.close();
+
+    const s1 = await service.requestSync(repairId, { scope: 'scope-a' });
+    expect(s1.status).toBe('committed');
+    const rev1Entry = backend.archives.get(`scope-a\0${repairId}`)!.attachments[0];
+    expect(rev1Entry.objectVersion).toBeTruthy();
+
+    // Delete the attachment object from remote storage -> next sync repairs it with a new objectVersion
+    // and MUST publish revision 2 instead of returning `unchanged`.
+    transport.objects.delete(rev1Entry.objectKey);
+    const s2 = await service.requestSync(repairId, { scope: 'scope-a' });
+    expect(s2.status).toBe('committed');
+    if (s2.status === 'committed') expect(s2.revision).toBe(2);
+    const rev2Entry = backend.archives.get(`scope-a\0${repairId}`)!.attachments[0];
+    expect(rev2Entry.objectVersion).not.toBe(rev1Entry.objectVersion);
+
+    // 4. SQL write failure on turn/end must NOT block archive trigger, and immediate drainArchive()
+    //    observes the scheduled job right after emit.
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    backend.upsertEvent.mockRejectedValueOnce(new Error('transient SQL failure'));
+    const live = { id: repairId };
+    service.bindSession(live, 'scope-a');
+    ctx.emit('session/event', live as any, { type: 'turn/end', seq: 5, time: 1, data: {} } as any);
+    // Call drainArchive immediately without waiting for SQL queue first.
+    await service.drainArchive();
+    expect(backend.readArchive).toHaveBeenCalled();
+
+    // 5. Event-driven attachment PUT failure stays non-throwing on emit, but surfaces in drainArchive().
+    const failingFileBytes = new Uint8Array(Buffer.from('fail-att-put'));
+    const failingFileId = sha256(failingFileBytes);
+    const failingRef = {
+      attachmentId: failingFileId,
+      name: 'fail.txt',
+      bytes: failingFileBytes.byteLength,
+    };
+    await writeFile(attStore.fileHostPath(failingRef)!, failingFileBytes);
+    transport.putObject.mockRejectedValueOnce(new Error('attachment S3 outage'));
+
+    ctx.emit(
+      'session/event',
+      live as any,
+      {
+        type: 'user/message',
+        seq: 6,
+        time: 2,
+        data: {
+          id: 'u-fail',
+          role: 'user',
+          content: [{ type: 'file', attachment: failingRef }],
+          source: { kind: 'user' },
+        },
+      } as any,
+    );
+    await expect(service.drainArchive()).rejects.toThrow(/attachment S3 outage/i);
+  });
 });

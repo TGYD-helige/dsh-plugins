@@ -626,7 +626,13 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
     },
     drainArchive(): Promise<void> {
       if (!archiveWorker) return Promise.resolve();
-      return archiveWorker.drain();
+      return (async () => {
+        // Wait for any already-queued rollover/mirror tasks before draining archive jobs.
+        if (pending.size > 0) {
+          await Promise.allSettled([...pending]);
+        }
+        await archiveWorker.drain();
+      })();
     },
     async ensureLocalAttachment(
       sessionId: string,
@@ -881,9 +887,9 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       });
     } else {
       toolBatches.delete(scopedKey);
-      enqueue(scopedKey, async () => {
-        await mirrorEvent(scope, scopedKey, session, event, snapshot);
-        if (!archiveWorker) return;
+      // Schedule archive triggers independently of best-effort SQL mirroring so a SQL
+      // write failure never blocks native backup, and drainArchive() observes the job immediately.
+      if (archiveWorker) {
         if (snapshot && archiveTriggers.compaction) {
           void archiveWorker
             .requestSync(sessionId, { scope })
@@ -893,7 +899,8 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
             .scheduleDebouncedSync(sessionId, archiveTriggers.turnDebounceMs, { scope })
             .catch((error) => console.error('[dsh-storage] archive sync error:', error));
         }
-      });
+      }
+      enqueue(scopedKey, () => mirrorEvent(scope, scopedKey, session, event, snapshot));
     }
   });
 

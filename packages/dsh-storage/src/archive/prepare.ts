@@ -56,6 +56,11 @@ export interface PrepareSessionOptions {
    * Absent best-effort SQL mirror rows alone cannot prove a new session.
    */
   readonly isKnownNewSession?: boolean;
+  /**
+   * Set true when the host isolates `SessionPersistence` roots per scope so an existing
+   * local file on restart is already proven to belong to `scope`.
+   */
+  readonly localScopeVerified?: boolean;
   /** Optional SQL seed loader invoked only when confirmed never archived and locally absent. */
   readonly loadUnarchivedSqlSeed?: () => Promise<SqlReconstructionCandidate | undefined>;
   /** Number of retries for transient archive download failures (default 1). */
@@ -74,6 +79,7 @@ interface SharedPrepareOutcome {
   readonly result: PrepareSessionResult;
   readonly verifiedParent?: string;
   readonly maxSeq: number;
+  readonly absentEverywhere?: boolean;
 }
 
 function revisionsEqual(
@@ -135,6 +141,8 @@ function verifyTranscriptMatchesSeed(
 export class SessionPreparer {
   /** Coalesce concurrent preparations per `(scope, sessionId)` while validating caller expectations individually. */
   private readonly inFlight = new Map<string, Promise<SharedPrepareOutcome>>();
+  /** Synchronous in-flight scope guard per `sessionId` to prevent concurrent cross-scope races on a shared local store. */
+  private readonly activeScopeBySessionId = new Map<string, StorageScope>();
 
   constructor(
     private readonly deps: {
@@ -151,11 +159,34 @@ export class SessionPreparer {
     sessionId: string,
     options?: PrepareSessionOptions,
   ): Promise<PrepareSessionResult> {
-    const key = scopedSessionKey(options?.scope, sessionId);
+    const scope = options?.scope;
+    // Synchronous cross-scope ownership check BEFORE any await.
+    if (scope !== undefined) {
+      const existingOwner = this.deps.localOwners?.get(sessionId);
+      if (existingOwner !== undefined && existingOwner !== scope) {
+        throw new Error(
+          `Local session '${sessionId}' belongs to a different storage scope; refusing cross-scope reuse`,
+        );
+      }
+      const inFlightScope = this.activeScopeBySessionId.get(sessionId);
+      if (inFlightScope !== undefined && inFlightScope !== scope) {
+        throw new Error(
+          `Local session '${sessionId}' is currently being prepared for a different storage scope`,
+        );
+      }
+    }
+
+    const key = scopedSessionKey(scope, sessionId);
     let shared = this.inFlight.get(key);
     if (!shared) {
+      if (scope !== undefined) {
+        this.activeScopeBySessionId.set(sessionId, scope);
+      }
       const work = this.runPrepare(sessionId, options).finally(() => {
         if (this.inFlight.get(key) === work) this.inFlight.delete(key);
+        if (scope !== undefined && this.activeScopeBySessionId.get(sessionId) === scope) {
+          this.activeScopeBySessionId.delete(sessionId);
+        }
       });
       this.inFlight.set(key, work);
       shared = work;
@@ -163,11 +194,28 @@ export class SessionPreparer {
 
     const outcome = await shared;
 
+    // Validate caller-specific new-session attestation independently for every caller.
+    let result = outcome.result;
+    let verifiedParent = outcome.verifiedParent;
+    if (outcome.absentEverywhere) {
+      if (options?.isKnownNewSession === true) {
+        if (scope !== undefined) this.deps.localOwners?.set(sessionId, scope);
+        result = { state: 'new-session' };
+        verifiedParent = options.expectedParentSessionId;
+      } else {
+        result = {
+          state: 'gap',
+          reason:
+            'Session continuity cannot be established without a committed archive, verified SQL seed, or host new-session attestation',
+        };
+      }
+    }
+
     // Validate caller-specific parent ownership independently for every caller (even coalesced ones).
-    if (options?.expectedParentSessionId !== undefined && outcome.result.state !== 'gap') {
-      if (outcome.verifiedParent !== options.expectedParentSessionId) {
+    if (options?.expectedParentSessionId !== undefined && result.state !== 'gap') {
+      if (verifiedParent !== options.expectedParentSessionId) {
         throw new Error(
-          `Child session '${sessionId}' parent mismatch: expected '${options.expectedParentSessionId}', got '${outcome.verifiedParent ?? 'none'}'`,
+          `Child session '${sessionId}' parent mismatch: expected '${options.expectedParentSessionId}', got '${verifiedParent ?? 'none'}'`,
         );
       }
     }
@@ -175,7 +223,7 @@ export class SessionPreparer {
     // Validate caller-specific trusted write boundary independently for every caller.
     if (
       options?.expectedMinSeq !== undefined &&
-      outcome.result.state !== 'gap' &&
+      result.state !== 'gap' &&
       outcome.maxSeq < options.expectedMinSeq
     ) {
       return {
@@ -184,7 +232,7 @@ export class SessionPreparer {
       };
     }
 
-    return outcome.result;
+    return result;
   }
 
   private assertLocalScopeOwnership(sessionId: string, scope: StorageScope | undefined): void {
@@ -239,6 +287,28 @@ export class SessionPreparer {
     const hasCommittedArchive = Boolean(archive && archive.revision > 0 && archive.objectKey);
 
     if (localBefore) {
+      // In scoped mode, a pre-existing local file whose ownership is not yet proven in this process
+      // must be proven either by host scope isolation (`localScopeVerified`) or by matching the
+      // committed archive's SHA-256 for this scope.
+      if (
+        scope !== undefined &&
+        this.deps.localOwners &&
+        this.deps.localOwners.get(sessionId) !== scope &&
+        !options?.localScopeVerified
+      ) {
+        let proven = false;
+        if (hasCommittedArchive && archive && localBefore.location?.path) {
+          const localBytes = new Uint8Array(await readFile(localBefore.location.path));
+          if (sha256Hex(localBytes) === archive.sha256.toLowerCase()) {
+            proven = true;
+          }
+        }
+        if (!proven) {
+          throw new Error(
+            `Local session '${sessionId}' ownership for scope '${scope}' is unproven; refusing reuse on shared store`,
+          );
+        }
+      }
       if (scope !== undefined) this.deps.localOwners?.set(sessionId, scope);
       const localHandle = await persistence.open(sessionId as any, 'read', { signal });
       let localMaxSeq = -1;
@@ -334,7 +404,8 @@ export class SessionPreparer {
 
       const currentLocal = await persistence.stat(sessionId as any, { signal });
       if (!localBefore && currentLocal) {
-        // A live writer materialized locally while we were downloading: reuse local, never overwrite.
+        // A live writer materialized locally while we were downloading: preserve it, never overwrite,
+        // but reject as a gap if it falls behind the committed archive's coveredSeq.
         const handle = await persistence.open(sessionId as any, 'read', { signal });
         let currentMaxSeq = -1;
         let currentParent: string | undefined;
@@ -351,6 +422,17 @@ export class SessionPreparer {
         } finally {
           await handle.close();
         }
+        if (currentMaxSeq < archive.coveredSeq) {
+          return {
+            result: {
+              state: 'gap',
+              reason: `Concurrent local session '${sessionId}' (seq ${currentMaxSeq}) is behind committed archive (seq ${archive.coveredSeq})`,
+            },
+            verifiedParent: currentParent ?? sqlParent,
+            maxSeq: currentMaxSeq,
+          };
+        }
+        if (scope !== undefined) this.deps.localOwners?.set(sessionId, scope);
         return {
           result: { state: 'local-ready', archive },
           verifiedParent: currentParent ?? sqlParent,
@@ -465,15 +547,43 @@ export class SessionPreparer {
       // Lazy-load `../persistence.js` so SQL-only installations without optional persistence peers
       // never fail when importing `@amaster.ai/dsh-storage`.
       const { withSessionSource } = await import('../persistence.js');
+      let seedLoadedByUs = false;
       await withSessionSource(
         sessionId as any,
-        async () => ({ header: candidate.header, events: candidate.events }),
+        async () => {
+          seedLoadedByUs = true;
+          return { header: candidate.header, events: candidate.events };
+        },
         () => persistence.stat(sessionId as any, { signal }),
       );
 
-      // Reopen and verify transcript fidelity; quarantine (remove) failed imports so retries
-      // never treat a broken seed as `local-ready`.
+      // If `importMissing` returned an existing file created by a concurrent writer without
+      // invoking our loader, never unlink the writer's file.
+      if (!seedLoadedByUs) {
+        return {
+          result: {
+            state: 'gap',
+            reason: `Concurrent local session '${sessionId}' appeared during SQL reconstruction`,
+          },
+          verifiedParent: sqlParent,
+          maxSeq: -1,
+        };
+      }
+
+      // Reopen and verify transcript fidelity; quarantine (remove) ONLY artifacts proven to be
+      // created by this import with an unchanged revision.
       const importedStat = await persistence.stat(sessionId as any, { signal });
+      const safeRemoveOurImport = async () => {
+        if (!importedStat?.location?.path) return;
+        const latest = await persistence.stat(sessionId as any, { signal }).catch(() => undefined);
+        if (
+          latest?.location?.path === importedStat.location.path &&
+          revisionsEqual(importedStat.revision, latest.revision)
+        ) {
+          await unlink(importedStat.location.path).catch(() => {});
+        }
+      };
+
       let seedMaxSeq = -1;
       let seedParent: string | undefined;
       try {
@@ -486,9 +596,7 @@ export class SessionPreparer {
           const read = await verifyHandle.read(0, undefined, { signal });
           const mismatch = verifyTranscriptMatchesSeed(read.events, candidate.events);
           if (mismatch) {
-            if (importedStat?.location?.path) {
-              await unlink(importedStat.location.path).catch(() => {});
-            }
+            await safeRemoveOurImport();
             return {
               result: { state: 'gap', reason: mismatch },
               verifiedParent: seedParent ?? sqlParent,
@@ -503,9 +611,7 @@ export class SessionPreparer {
           await verifyHandle.close();
         }
       } catch (error) {
-        if (importedStat?.location?.path) {
-          await unlink(importedStat.location.path).catch(() => {});
-        }
+        await safeRemoveOurImport();
         throw error;
       }
 
@@ -518,13 +624,18 @@ export class SessionPreparer {
       };
     }
 
-    // Absent best-effort SQL mirror rows alone cannot prove a new session; require explicit host attestation.
-    if (options?.isKnownNewSession === true && !sessionRow) {
-      if (scope !== undefined) this.deps.localOwners?.set(sessionId, scope);
+    // Absent best-effort SQL mirror rows alone cannot prove a new session;
+    // return `absentEverywhere: true` so each caller's own `isKnownNewSession` is checked individually.
+    if (!sessionRow) {
       return {
-        result: { state: 'new-session' },
-        verifiedParent: options.expectedParentSessionId,
+        result: {
+          state: 'gap',
+          reason:
+            'Session continuity cannot be established without a committed archive, verified SQL seed, or host new-session attestation',
+        },
+        verifiedParent: sqlParent,
         maxSeq: -1,
+        absentEverywhere: true,
       };
     }
 

@@ -211,6 +211,8 @@ export class AttachmentSyncManager {
   private readonly authorizedBySession = new Map<string, Set<string>>();
   /** In-flight event-driven background uploads tracked for drain. */
   private readonly pendingUploads = new Set<Promise<void>>();
+  /** Upload failures captured from event-driven uploads and surfaced on explicit drain. */
+  private readonly pendingUploadErrors: unknown[] = [];
 
   constructor(
     private readonly getAttachments: () => NativeAttachmentStoreLike | undefined,
@@ -270,6 +272,7 @@ export class AttachmentSyncManager {
       )
       .catch((error) => {
         console.error('[dsh-storage] attachment upload error:', error);
+        this.pendingUploadErrors.push(error);
       });
     this.pendingUploads.add(job);
     void job.finally(() => this.pendingUploads.delete(job));
@@ -290,11 +293,15 @@ export class AttachmentSyncManager {
     this.authorizedBySession.delete(this.sessionKey(scope, sessionId));
   }
 
-  /** Wait for all queued event-driven attachment uploads to settle. */
+  /** Wait for all queued event-driven attachment uploads to settle and surface any failures. */
   async drainUploads(): Promise<void> {
     while (this.pendingUploads.size > 0) {
       await Promise.allSettled([...this.pendingUploads]);
     }
+    if (this.pendingUploadErrors.length === 0) return;
+    const errors = this.pendingUploadErrors.splice(0);
+    if (errors.length === 1) throw errors[0];
+    throw new AggregateError(errors, `Attachment upload drain failed with ${errors.length} errors`);
   }
 
   /**
