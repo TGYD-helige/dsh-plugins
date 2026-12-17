@@ -1079,11 +1079,15 @@ async function backendOnlyLeg(dbProvider) {
       },
       { surfaceOp: 'append' },
     );
+    await appendAndEmit(p1, session1, 'step/start', { turn: 1, step: 1 });
+    const toolArgs = JSON.stringify({ path: 'report.txt' });
     await appendAndEmit(
       p1,
       session1,
       'assistant/message',
       {
+        turn: 1,
+        step: 1,
         message: {
           id: 'sw-a1',
           role: 'assistant',
@@ -1092,7 +1096,7 @@ async function backendOnlyLeg(dbProvider) {
               type: 'tool-call',
               id: 'sw-call-1',
               name: 'read_file',
-              arguments: JSON.stringify({ path: 'report.txt' }),
+              arguments: toolArgs,
             },
           ],
           source: { kind: 'model', model: 'deepseek-v4-flash' },
@@ -1101,11 +1105,20 @@ async function backendOnlyLeg(dbProvider) {
       },
       { surfaceOp: 'append' },
     );
+    await appendAndEmit(p1, session1, 'tool/call', {
+      turn: 1,
+      step: 1,
+      callId: 'sw-call-1',
+      name: 'read_file',
+      arguments: toolArgs,
+    });
     await appendAndEmit(
       p1,
       session1,
       'tool/result',
       {
+        turn: 1,
+        step: 1,
         message: {
           id: 'sw-tr-1',
           role: 'tool',
@@ -1116,12 +1129,13 @@ async function backendOnlyLeg(dbProvider) {
       },
       { surfaceOp: 'append' },
     );
+    await appendAndEmit(p1, session1, 'step/end', { turn: 1, step: 1 });
     await appendAndEmit(p1, session1, 'compaction/start', { compactionId: 'sw-cmp-1', turn: 1 });
     await appendAndEmit(p1, session1, 'compaction/summary', {
       compactionId: 'sw-cmp-1',
       turn: 1,
-      shadowedRange: { start: 1, end: 3 },
-      shadowedSeqs: [1, 2, 3],
+      shadowedRange: { start: 1, end: 5 },
+      shadowedSeqs: [1, 3, 5],
       summary: 'summary with tool output',
     });
     await appendAndEmit(p1, session1, 'compaction/end', { compactionId: 'sw-cmp-1', turn: 1 });
