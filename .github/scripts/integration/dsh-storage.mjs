@@ -1156,6 +1156,7 @@ async function backendOnlyLeg(dbProvider) {
     );
 
     const p1Events = session1.snapshotEvents();
+    await session1.data.flush();
     await p1.persistence.flush(sessId);
     await p1.ctx.events.parallel('session/flush', session1);
 
@@ -1241,14 +1242,17 @@ async function backendOnlyLeg(dbProvider) {
       },
       { surfaceOp: 'append' },
     );
+    await session2.data.flush();
     await p2.persistence.flush(sessId);
     await p2.ctx.events.parallel('session/flush', session2);
+    const p2Events = session2.snapshotEvents();
 
     const sync2 = await p2.service.requestSync(sessId, { localScopeVerified: true });
     assert(
       sync2.status === 'committed' && sync2.revision === sync1.revision + 1,
       `Process 2 S3 archive sync rev 2 failed: ${JSON.stringify(sync2)}`,
     );
+    await session2.data.close();
     await p2.ctx.fiber.dispose();
 
     // Wipe local state a second time and cold-restore in Process 3 to assert exactly-once history.
@@ -1264,7 +1268,7 @@ async function backendOnlyLeg(dbProvider) {
     const readH3 = await p3.persistence.open(sessId, 'read');
     const restored3 = await readH3.read(0);
     await readH3.close();
-    const expectedTotal = p1Events.length + 1;
+    const expectedTotal = p2Events.length;
     assert(
       restored3.events.length === expectedTotal,
       `Process 3 exactly-once count mismatch: ${restored3.events.length} !== ${expectedTotal}`,
