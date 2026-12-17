@@ -311,14 +311,11 @@ export class AttachmentSyncManager {
       this.pinnedDestinations.set(key, resolvedDestinationId);
     }
     const existingFailure = this.failedUploads.get(key);
-    const ownerSessionId =
-      existingFailure && existingPin && existingPin !== resolvedDestinationId
-        ? existingFailure.sessionId
-        : sessionId;
+    const keepExistingOwner = Boolean(existingFailure && existingFailure.sessionId !== sessionId);
     this.failedUploads.set(key, {
       scope,
-      sessionId: ownerSessionId,
-      item,
+      sessionId: keepExistingOwner ? existingFailure!.sessionId : sessionId,
+      item: keepExistingOwner ? existingFailure!.item : item,
       error,
       unreported: true,
     });
@@ -407,10 +404,8 @@ export class AttachmentSyncManager {
         );
       } catch (error) {
         console.error('[dsh-storage] attachment upload error:', error);
-        const failureDest =
-          this.sessionDestinations.get(sessionDestKey) ??
-          resolvedSessionDest ??
-          pinnedAttachmentDest;
+        // Never apply another session's `pinnedAttachmentDest` to unpinned sibling items.
+        const failureDest = this.sessionDestinations.get(sessionDestKey) ?? resolvedSessionDest;
         for (let i = 0; i < items.length; i++) {
           this.rememberUploadFailure(keys[i], scope, sessionId, items[i], error, failureDest);
         }
