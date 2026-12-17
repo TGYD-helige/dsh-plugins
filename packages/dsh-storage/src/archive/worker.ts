@@ -337,9 +337,13 @@ export class SessionArchiveWorker {
         }
         // Snapshot deferred cleanup retries once per explicit drain (bounded).
         for (const [key, entry] of [...this.pendingPruneRetries.entries()]) {
-          const existingSlot = this.slots.get(key);
-          if (existingSlot?.inFlight || existingSlot?.debounceTimer) continue;
           this.pendingPruneRetries.delete(key);
+          const existingSlot = this.slots.get(key);
+          if (existingSlot?.inFlight || existingSlot?.debounceTimer) {
+            existingSlot.forcePrune = true;
+            if (existingSlot.inFlight) existingSlot.rerun = true;
+            continue;
+          }
           void this.requestSync(entry.sessionId, {
             scope: entry.scope,
             localScopeVerified: entry.localScopeVerified,
@@ -747,6 +751,7 @@ export class SessionArchiveWorker {
               return {
                 unchanged: true as const,
                 revision: existing.revision,
+                shouldPrune: false,
               };
             }
             const remoteVerified = await verifyStoredObjectChecksum(destination.transport, {
@@ -760,6 +765,7 @@ export class SessionArchiveWorker {
               return {
                 unchanged: true as const,
                 revision: existing.revision,
+                shouldPrune: true,
               };
             }
           }
@@ -809,7 +815,17 @@ export class SessionArchiveWorker {
         expectedDestinationId ? { expectedDestinationId } : undefined,
       );
 
-      const handlePruneResult = (pruneRes: PruneArchivedMessagesResult | undefined) => {
+      const runPrune = async (targetRevision: number, targetCoveredSeq: number) => {
+        const pruneRes = await pruneOnBackend({
+          scope: archiveScope,
+          sessionId,
+          expectedRevision: targetRevision,
+          coveredSeq: targetCoveredSeq,
+          pruneActiveBeforeCheckpoint: latestCompactionCheckpoint,
+          verifiedMessageEvents,
+          verifiedToolResultCallIds,
+          verifiedCompactionCheckpoints,
+        });
         if (
           pruneRes?.skippedReason === 'checkpoint-missing' ||
           pruneRes?.skippedReason === 'archive-in-progress'
@@ -821,24 +837,8 @@ export class SessionArchiveWorker {
       };
 
       if (uploadPhase.unchanged) {
-        if (
-          this.deps.pruneArchivedMessages &&
-          existing &&
-          (forcePrune ||
-            existing.cleanupWatermark == null ||
-            existing.cleanupWatermark < existing.coveredSeq)
-        ) {
-          const pruneRes = await pruneOnBackend({
-            scope: archiveScope,
-            sessionId,
-            expectedRevision: existing.revision,
-            coveredSeq: existing.coveredSeq,
-            pruneActiveBeforeCheckpoint: latestCompactionCheckpoint,
-            verifiedMessageEvents,
-            verifiedToolResultCallIds,
-            verifiedCompactionCheckpoints,
-          });
-          handlePruneResult(pruneRes);
+        if (uploadPhase.shouldPrune && existing) {
+          await runPrune(existing.revision, existing.coveredSeq);
         }
         return { status: 'unchanged', revision: uploadPhase.revision };
       }
@@ -866,17 +866,7 @@ export class SessionArchiveWorker {
       this.deps.localOwnership?.confirm(sessionId, scope);
       this.deps.pendingSqlSeedProvenance?.delete(scopedKey);
       if (this.deps.pruneArchivedMessages) {
-        const pruneRes = await pruneOnBackend({
-          scope: archiveScope,
-          sessionId,
-          expectedRevision: commit.revision,
-          coveredSeq,
-          pruneActiveBeforeCheckpoint: latestCompactionCheckpoint,
-          verifiedMessageEvents,
-          verifiedToolResultCallIds,
-          verifiedCompactionCheckpoints,
-        });
-        handlePruneResult(pruneRes);
+        await runPrune(commit.revision, coveredSeq);
       }
       return {
         status: 'committed',

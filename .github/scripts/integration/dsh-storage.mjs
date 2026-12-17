@@ -40,6 +40,10 @@ const dshHome = process.env.DSH_HOME ?? join(workDir, 'dsh-home');
 const dsh = process.env.DSH_CLI ?? 'dsh';
 
 const provider = process.env.DSH_PROVIDER || 'sqlite';
+if (process.env.DSH_SIGKILL_PHASE) {
+  await runSigkillChildPhase(process.env.DSH_SIGKILL_PHASE);
+  process.exit(0);
+}
 if (process.env.DSH_DB_URL) {
   await backendOnlyLeg(provider);
   process.exit(0);
@@ -1405,118 +1409,20 @@ async function backendOnlyLeg(dbProvider) {
     const sigkillSessionsRoot = join(s3WorkDir, 'sigkill-sessions');
     mkdirSync(sigkillSessionsRoot, { recursive: true });
     const sigkillSessId = 'sess-s3-sigkill-e2e';
+    const scriptPath = fileURLToPath(import.meta.url);
     const childEnv = {
       ...process.env,
       DSH_SIGKILL_DB_PROVIDER: dbProvider,
       DSH_SIGKILL_DB_URL: url,
       DSH_SIGKILL_SESSIONS_ROOT: sigkillSessionsRoot,
       DSH_SIGKILL_SESSION_ID: sigkillSessId,
-      DSH_SIGKILL_PKG_DIR: fileURLToPath(pkgUrl('.')),
       DSH_SIGKILL_S3_BUCKET: s3Bucket,
       DSH_SIGKILL_S3_ACCESS_KEY_ID: s3AccessKeyId,
       DSH_SIGKILL_S3_SECRET_ACCESS_KEY: s3SecretAccessKey,
     };
 
-    const crashChildScript = `
-      import { createRequire } from 'node:module';
-      import { join } from 'node:path';
-      import { pathToFileURL } from 'node:url';
-      const pkgDir = process.env.DSH_SIGKILL_PKG_DIR;
-      const pkgRequire = createRequire(join(pkgDir, 'package.json'));
-      const importFromPkg = (spec) => import(pathToFileURL(pkgRequire.resolve(spec)).href);
-      const { Context } = await importFromPkg('@deepseek-ai/cordis');
-      const { SESSION_FORMAT_VERSION } = await importFromPkg('@deepseek-ai/dsh-session');
-      const { SessionId } = await importFromPkg('@deepseek-ai/dsh-session/types');
-      const PersistedSessionDataService = (await importFromPkg('@deepseek-ai/dsh-session-data-persisted')).default;
-      const jsonl = await importFromPkg('@deepseek-ai/dsh-session-persistence-jsonl');
-      const { Session } = await importFromPkg('@deepseek-ai/dsh-session-store');
-      const { apply, DatabaseBackend } = await import(pathToFileURL(join(pkgDir, 'lib/index.js')).href);
-
-      const sessionsRoot = process.env.DSH_SIGKILL_SESSIONS_ROOT;
-      const sessId = SessionId(process.env.DSH_SIGKILL_SESSION_ID);
-      const db = new DatabaseBackend({
-        provider: process.env.DSH_SIGKILL_DB_PROVIDER,
-        url: process.env.DSH_SIGKILL_DB_URL,
-      });
-      await db.init();
-      db.pruneArchivedMessages = async () => {
-        process.kill(process.pid, 'SIGKILL');
-        return new Promise(() => {});
-      };
-
-      const ctx = new Context();
-      new PersistedSessionDataService(ctx);
-      await jsonl.apply(ctx, { root: sessionsRoot, compression: 'none' });
-      ctx.provide('dshStorageResolver', {
-        leaseBackend: async () => ({ backend: db, targetId: 'sigkill-db', release: () => {} }),
-      });
-      apply(ctx, {
-        enabled: true,
-        database: { enabled: false, provider: process.env.DSH_SIGKILL_DB_PROVIDER, url: '' },
-        archive: {
-          enabled: true,
-          provider: 's3',
-          persistenceRoot: sessionsRoot,
-          s3: {
-            endpoint: process.env.DSH_S3_ENDPOINT,
-            region: 'us-east-1',
-            bucket: process.env.DSH_SIGKILL_S3_BUCKET,
-            prefix: 'ci-sigkill/',
-            forcePathStyle: true,
-            accessKeyId: process.env.DSH_SIGKILL_S3_ACCESS_KEY_ID,
-            secretAccessKey: process.env.DSH_SIGKILL_S3_SECRET_ACCESS_KEY,
-          },
-          retention: { pruneArchivedMessages: true },
-        },
-      });
-      const service = ctx.get('dshStorage');
-      const persistence = ctx.get('sessionPersistence');
-      const session = Session.fromData(
-        await ctx.sessionData.create({
-          version: SESSION_FORMAT_VERSION,
-          id: sessId,
-          cwd: sessionsRoot,
-          createdAt: 1700003000000,
-          isSeeded: false,
-          delegationDepth: 0,
-        }),
-        { mode: 'create' },
-      );
-      service.bindSession(session, 'sigkill-scope');
-      const emit = async (type, data, opts) => {
-        const ev = session.append(type, data, opts);
-        await ctx.events.parallel('session/event', session, ev);
-      };
-      await emit('turn/start', { turn: 1 });
-      await emit('user/message', {
-        id: 'sk-u1',
-        role: 'user',
-        content: [{ type: 'text', text: 'before sigkill' }],
-        source: { kind: 'user' },
-      }, { surfaceOp: 'append' });
-      await emit('compaction/start', { compactionId: 'sk-cmp-1', turn: 1 });
-      await emit('compaction/summary', {
-        compactionId: 'sk-cmp-1',
-        turn: 1,
-        shadowedRange: { start: 1, end: 1 },
-        shadowedSeqs: [1],
-        summary: 'sigkill summary',
-      });
-      await emit('compaction/end', { compactionId: 'sk-cmp-1', turn: 1 });
-      await emit('turn/end', { turn: 1 });
-      await emit('user/message', {
-        id: 'sk-u2',
-        role: 'user',
-        content: [{ type: 'text', text: 'after compaction' }],
-        source: { kind: 'user' },
-      }, { surfaceOp: 'append' });
-      await persistence.flush(sessId);
-      await ctx.events.parallel('session/flush', session);
-      await service.requestSync(sessId, { scope: 'sigkill-scope', localScopeVerified: true });
-    `;
-
-    const crashRun = spawnSync(process.execPath, ['--input-type=module', '-e', crashChildScript], {
-      env: childEnv,
+    const crashRun = spawnSync(process.execPath, [scriptPath], {
+      env: { ...childEnv, DSH_SIGKILL_PHASE: 'crash' },
       encoding: 'utf8',
     });
     assert(
@@ -1542,66 +1448,10 @@ async function backendOnlyLeg(dbProvider) {
       `expected pre-prune SQL rows intact after SIGKILL, got ${JSON.stringify(rowsAfterKill)}`,
     );
 
-    const recoverChildScript = `
-      import { createRequire } from 'node:module';
-      import { join } from 'node:path';
-      import { pathToFileURL } from 'node:url';
-      const pkgDir = process.env.DSH_SIGKILL_PKG_DIR;
-      const pkgRequire = createRequire(join(pkgDir, 'package.json'));
-      const importFromPkg = (spec) => import(pathToFileURL(pkgRequire.resolve(spec)).href);
-      const { Context } = await importFromPkg('@deepseek-ai/cordis');
-      const { SessionId } = await importFromPkg('@deepseek-ai/dsh-session/types');
-      const jsonl = await importFromPkg('@deepseek-ai/dsh-session-persistence-jsonl');
-      const { apply, DatabaseBackend } = await import(pathToFileURL(join(pkgDir, 'lib/index.js')).href);
-
-      const sessionsRoot = process.env.DSH_SIGKILL_SESSIONS_ROOT;
-      const sessId = SessionId(process.env.DSH_SIGKILL_SESSION_ID);
-      const db = new DatabaseBackend({
-        provider: process.env.DSH_SIGKILL_DB_PROVIDER,
-        url: process.env.DSH_SIGKILL_DB_URL,
-      });
-      await db.init();
-      const ctx = new Context();
-      await jsonl.apply(ctx, { root: sessionsRoot, compression: 'none' });
-      ctx.provide('dshStorageResolver', {
-        leaseBackend: async () => ({ backend: db, targetId: 'sigkill-db', release: () => {} }),
-      });
-      apply(ctx, {
-        enabled: true,
-        database: { enabled: false, provider: process.env.DSH_SIGKILL_DB_PROVIDER, url: '' },
-        archive: {
-          enabled: true,
-          provider: 's3',
-          persistenceRoot: sessionsRoot,
-          s3: {
-            endpoint: process.env.DSH_S3_ENDPOINT,
-            region: 'us-east-1',
-            bucket: process.env.DSH_SIGKILL_S3_BUCKET,
-            prefix: 'ci-sigkill/',
-            forcePathStyle: true,
-            accessKeyId: process.env.DSH_SIGKILL_S3_ACCESS_KEY_ID,
-            secretAccessKey: process.env.DSH_SIGKILL_S3_SECRET_ACCESS_KEY,
-          },
-          retention: { pruneArchivedMessages: true },
-        },
-      });
-      const service = ctx.get('dshStorage');
-      const outcome = await service.requestSync(sessId, {
-        scope: 'sigkill-scope',
-        localScopeVerified: true,
-      });
-      if (outcome.status !== 'unchanged' || outcome.revision !== 1) {
-        throw new Error('expected unchanged rev 1 recovery, got ' + JSON.stringify(outcome));
-      }
-      await ctx.fiber.dispose();
-      await db.close();
-    `;
-
-    const recoverRun = spawnSync(
-      process.execPath,
-      ['--input-type=module', '-e', recoverChildScript],
-      { env: childEnv, encoding: 'utf8' },
-    );
+    const recoverRun = spawnSync(process.execPath, [scriptPath], {
+      env: { ...childEnv, DSH_SIGKILL_PHASE: 'recover' },
+      encoding: 'utf8',
+    });
     assert(
       recoverRun.status === 0,
       `recovery child failed (status=${recoverRun.status}): ${recoverRun.stderr}`,
@@ -1635,4 +1485,130 @@ async function backendOnlyLeg(dbProvider) {
   await backend.close();
 
   console.log(`SCENARIO_OK ${dbProvider} (backend-only leg)`);
+}
+
+async function runSigkillChildPhase(phase) {
+  const { createRequire } = await import('node:module');
+  const { pathToFileURL } = await import('node:url');
+  const pkgUrl = (rel) => new URL(`../../../packages/dsh-storage/${rel}`, import.meta.url);
+  const pkgRequire = createRequire(pkgUrl('package.json'));
+  const importFromPkg = (spec) => import(pathToFileURL(pkgRequire.resolve(spec)).href);
+  const { Context } = await importFromPkg('@deepseek-ai/cordis');
+  const { SESSION_FORMAT_VERSION } = await importFromPkg('@deepseek-ai/dsh-session');
+  const { SessionId } = await importFromPkg('@deepseek-ai/dsh-session/types');
+  const PersistedSessionDataService = (
+    await importFromPkg('@deepseek-ai/dsh-session-data-persisted')
+  ).default;
+  const jsonl = await importFromPkg('@deepseek-ai/dsh-session-persistence-jsonl');
+  const { Session } = await importFromPkg('@deepseek-ai/dsh-session-store');
+  const { apply } = await import(pkgUrl('lib/index.js').href);
+  const { DatabaseBackend } = await import(pkgUrl('lib/backends/database.js').href);
+
+  const sessionsRoot = process.env.DSH_SIGKILL_SESSIONS_ROOT;
+  const sessId = SessionId(process.env.DSH_SIGKILL_SESSION_ID);
+  const db = new DatabaseBackend({
+    provider: process.env.DSH_SIGKILL_DB_PROVIDER,
+    url: process.env.DSH_SIGKILL_DB_URL,
+  });
+  await db.init();
+  if (phase === 'crash') {
+    db.pruneArchivedMessages = async () => {
+      process.kill(process.pid, 'SIGKILL');
+      return new Promise(() => {});
+    };
+  }
+
+  const ctx = new Context();
+  if (phase === 'crash') new PersistedSessionDataService(ctx);
+  await jsonl.apply(ctx, { root: sessionsRoot, compression: 'none' });
+  ctx.provide('dshStorageResolver', {
+    leaseBackend: async () => ({ backend: db, targetId: 'sigkill-db', release: () => {} }),
+  });
+  apply(ctx, {
+    enabled: true,
+    database: { enabled: false, provider: process.env.DSH_SIGKILL_DB_PROVIDER, url: '' },
+    archive: {
+      enabled: true,
+      provider: 's3',
+      persistenceRoot: sessionsRoot,
+      s3: {
+        endpoint: process.env.DSH_S3_ENDPOINT,
+        region: 'us-east-1',
+        bucket: process.env.DSH_SIGKILL_S3_BUCKET,
+        prefix: 'ci-sigkill/',
+        forcePathStyle: true,
+        accessKeyId: process.env.DSH_SIGKILL_S3_ACCESS_KEY_ID,
+        secretAccessKey: process.env.DSH_SIGKILL_S3_SECRET_ACCESS_KEY,
+      },
+      triggers: { compaction: false },
+      retention: { pruneArchivedMessages: true },
+    },
+  });
+
+  const service = ctx.get('dshStorage');
+  if (phase === 'crash') {
+    const persistence = ctx.get('sessionPersistence');
+    const session = Session.fromData(
+      await ctx.sessionData.create({
+        version: SESSION_FORMAT_VERSION,
+        id: sessId,
+        cwd: sessionsRoot,
+        createdAt: 1700003000000,
+        isSeeded: false,
+        delegationDepth: 0,
+      }),
+      { mode: 'create' },
+    );
+    service.bindSession(session, 'sigkill-scope');
+    const emit = async (type, data, opts) => {
+      const ev = session.append(type, data, opts);
+      await ctx.events.parallel('session/event', session, ev);
+    };
+    await emit('turn/start', { turn: 1 });
+    await emit(
+      'user/message',
+      {
+        id: 'sk-u1',
+        role: 'user',
+        content: [{ type: 'text', text: 'before sigkill' }],
+        source: { kind: 'user' },
+      },
+      { surfaceOp: 'append' },
+    );
+    await emit('compaction/start', { compactionId: 'sk-cmp-1', turn: 1 });
+    await emit('compaction/summary', {
+      compactionId: 'sk-cmp-1',
+      turn: 1,
+      shadowedRange: { start: 1, end: 1 },
+      shadowedSeqs: [1],
+      summary: 'sigkill summary',
+    });
+    await emit('compaction/end', { compactionId: 'sk-cmp-1', turn: 1 });
+    await emit('turn/end', { turn: 1 });
+    await emit(
+      'user/message',
+      {
+        id: 'sk-u2',
+        role: 'user',
+        content: [{ type: 'text', text: 'after compaction' }],
+        source: { kind: 'user' },
+      },
+      { surfaceOp: 'append' },
+    );
+    await persistence.flush(sessId);
+    await ctx.events.parallel('session/flush', session);
+    await service.requestSync(sessId, { scope: 'sigkill-scope', localScopeVerified: true });
+    return;
+  }
+
+  const outcome = await service.requestSync(sessId, {
+    scope: 'sigkill-scope',
+    localScopeVerified: true,
+  });
+  assert(
+    outcome.status === 'unchanged' && outcome.revision === 1,
+    `expected unchanged rev 1 recovery, got ${JSON.stringify(outcome)}`,
+  );
+  await ctx.fiber.dispose();
+  await db.close();
 }

@@ -1361,7 +1361,8 @@ describe('DatabaseBackend', () => {
     prisma.aiMessage.findMany
       .mockResolvedValueOnce([{ id: 'cp1', metadata: { id: 'cp1', seq: 6 } }]) // checkpoint lookup
       .mockResolvedValueOnce(scanPage) // pass 1 validation
-      .mockResolvedValueOnce(scanPage); // pass 2 streaming delete
+      .mockResolvedValueOnce(scanPage) // pass 2 streaming delete
+      .mockResolvedValueOnce([scanPage[1]]); // in-tx fresh model re-verification
     prisma.aiChatHistory.findFirst.mockResolvedValueOnce({ id: 'hist-legacy', metadata: {} });
     prisma.aiMessage.deleteMany
       .mockResolvedValueOnce({ count: 1 })
@@ -1556,6 +1557,99 @@ describe('DatabaseBackend', () => {
       skippedReason: 'revision-mismatch',
     });
     expect(prisma.aiMessage.deleteMany).not.toHaveBeenCalled();
+
+    // 9. Same-second tool/result merge into a model row between scan and batch tx (identical updatedAt) ->
+    //    in-tx re-verification detects the unverified tool result and aborts before deleteMany.
+    prisma.aiMessage.deleteMany.mockClear();
+    prisma.dshSessionArchive.updateMany.mockClear();
+    const sameSec = new Date(1700000010000);
+    const cleanModelRow = {
+      id: 'm-same-sec',
+      historyId: 'hist-1',
+      type: 'model',
+      metadata: { id: 'm-same-sec', seq: 3 },
+      toolCalls: [{ id: 'call-late', name: 'exec' }],
+      updatedAt: sameSec,
+    };
+    const mutatedModelRow = {
+      ...cleanModelRow,
+      toolCalls: [{ id: 'call-late', name: 'exec', result: { out: 'unarchived' } }],
+    };
+    prisma.dshSessionArchive.findUnique.mockResolvedValueOnce({
+      revision: 2,
+      status: 'committed',
+      objectKey: 'k2',
+      coveredSeq: 15,
+      cleanupWatermark: null,
+    });
+    prisma.aiMessage.findMany
+      .mockResolvedValueOnce([cleanModelRow]) // pass 1
+      .mockResolvedValueOnce([cleanModelRow]) // pass 2
+      .mockResolvedValueOnce([mutatedModelRow]); // in-tx fresh re-check
+    prisma.dshSessionArchive.updateMany.mockResolvedValueOnce({ count: 1 });
+    const sameSecRes = await backend.pruneArchivedMessages({
+      scope: 'scope-a',
+      sessionId: 's1',
+      expectedRevision: 2,
+      coveredSeq: 15,
+      verifiedMessageEvents: [{ id: 'm-same-sec', seq: 3 }],
+      verifiedToolResultCallIds: [],
+    });
+    expect(sameSecRes).toEqual({
+      prunedCount: 0,
+      cleanupWatermark: null,
+      skippedReason: 'divergent-rows',
+    });
+    expect(prisma.aiMessage.deleteMany).not.toHaveBeenCalled();
+
+    // 10. After archiveSession moves a compacted session's utility_compressor into historyId != null,
+    //     no active pre-compaction rows exist -> prune advances cleanupWatermark instead of looping
+    //     on checkpoint-missing.
+    prisma.aiMessage.deleteMany.mockClear();
+    prisma.dshSessionArchive.updateMany.mockClear();
+    const rolledOverPage = [
+      {
+        id: 'm-rolled',
+        historyId: 'hist-rolled',
+        type: 'user',
+        metadata: { id: 'm-rolled', seq: 1 },
+      },
+      {
+        id: 'cp-rolled',
+        historyId: 'hist-rolled',
+        type: 'utility_compressor',
+        metadata: { id: 'cp-rolled', seq: 4 },
+      },
+    ];
+    prisma.dshSessionArchive.findUnique.mockResolvedValueOnce({
+      revision: 2,
+      status: 'committed',
+      objectKey: 'k2',
+      coveredSeq: 6,
+      cleanupWatermark: null,
+    });
+    prisma.aiMessage.findMany
+      .mockResolvedValueOnce([]) // no active utility_compressor left after rollover
+      .mockResolvedValueOnce(rolledOverPage) // pass 1
+      .mockResolvedValueOnce(rolledOverPage); // pass 2
+    prisma.aiChatHistory.findFirst.mockResolvedValueOnce({
+      id: 'hist-rolled',
+      metadata: { 'dsh-storage:archived-history': true },
+    });
+    prisma.aiMessage.deleteMany.mockResolvedValueOnce({ count: 2 });
+    prisma.dshSessionArchive.updateMany
+      .mockResolvedValueOnce({ count: 1 }) // batch lock
+      .mockResolvedValueOnce({ count: 1 }); // watermark advance
+    const rolledRes = await backend.pruneArchivedMessages({
+      scope: 'scope-a',
+      sessionId: 's1',
+      expectedRevision: 2,
+      coveredSeq: 6,
+      pruneActiveBeforeCheckpoint: { compactionId: 'cp-rolled', seq: 4 },
+      verifiedMessageEvents: [{ id: 'm-rolled', seq: 1 }],
+      verifiedCompactionCheckpoints: [{ compactionId: 'cp-rolled', seq: 4 }],
+    });
+    expect(rolledRes).toEqual({ prunedCount: 2, cleanupWatermark: 6 });
   });
 
   it('paginates past >50 archived histories using cursor pagination even when IDs and timestamps sort oppositely', async () => {

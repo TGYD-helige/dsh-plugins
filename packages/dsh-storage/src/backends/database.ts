@@ -512,19 +512,8 @@ export class DatabaseBackend implements StorageBackend {
       const expected = stats._count._all as number;
       // A previous batch may have attached messages already. Resume that marked
       // history before considering a newer active rollup or an empty finalization.
-      const interrupted = await tx.aiMessage.findFirst({
-        where: { sessionId, historyId: { not: null }, deletedAt: null },
-        orderBy: [{ updatedAt: 'desc' }, { id: 'desc' }],
-        select: { historyId: true },
-      });
-      if (interrupted?.historyId) {
-        const candidate = await tx.aiChatHistory.findFirst({
-          where: { id: interrupted.historyId },
-          select: { metadata: true },
-        });
-        if (metadataOf(candidate?.metadata)[ARCHIVE_IN_PROGRESS] === true)
-          return { expected, historyId: interrupted.historyId };
-      }
+      const interruptedHistoryId = await this.findInProgressHistoryId(tx, sessionId);
+      if (interruptedHistoryId) return { expected, historyId: interruptedHistoryId };
       if (expected === 0) return { expected, historyId: null };
 
       // Active rollups have no attached messages and are not marked archived.
@@ -934,6 +923,55 @@ export class DatabaseBackend implements StorageBackend {
     };
   }
 
+  private async findInProgressHistoryId(tx: any, sessionId: string): Promise<string | null> {
+    const latestLinked = await tx.aiMessage.findFirst({
+      where: { sessionId, historyId: { not: null }, deletedAt: null },
+      orderBy: [{ updatedAt: 'desc' }, { id: 'desc' }],
+      select: { historyId: true },
+    });
+    if (!latestLinked?.historyId) return null;
+    const candidate = await tx.aiChatHistory.findFirst({
+      where: { id: latestLinked.historyId },
+      select: { metadata: true },
+    });
+    return metadataOf(candidate?.metadata)[ARCHIVE_IN_PROGRESS] === true
+      ? (latestLinked.historyId as string)
+      : null;
+  }
+
+  private async forEachMessagePage(
+    client: any,
+    sessionId: string,
+    batchSize: number,
+    onPage: (page: any[]) => Promise<boolean> | boolean,
+  ): Promise<void> {
+    let cursorId: string | undefined;
+    while (true) {
+      const page =
+        (await client.aiMessage.findMany({
+          where: {
+            sessionId,
+            deletedAt: null,
+            ...(cursorId ? { id: { gt: cursorId } } : {}),
+          },
+          select: {
+            id: true,
+            historyId: true,
+            type: true,
+            metadata: true,
+            toolCalls: true,
+            updatedAt: true,
+          },
+          orderBy: { id: 'asc' },
+          take: batchSize,
+        })) ?? [];
+      if (page.length === 0) break;
+      cursorId = page.at(-1).id as string;
+      const keepGoing = await onPage(page);
+      if (!keepGoing || page.length < batchSize) break;
+    }
+  }
+
   private classifyPruneRow(
     row: any,
     ctx: {
@@ -946,23 +984,29 @@ export class DatabaseBackend implements StorageBackend {
     },
   ):
     | { kind: 'skip' }
+    | { kind: 'missing-checkpoint' }
     | { kind: 'divergent' }
     | {
         kind: 'candidate';
-        candidate: { id: string; historyId: string | null; updatedAt: Date | null };
+        candidate: { id: string; historyId: string | null; type: string; updatedAt: Date | null };
       } {
     const meta = metadataOf(row.metadata);
     const seq = meta.seq;
     if (typeof seq !== 'number' || !Number.isSafeInteger(seq)) return { kind: 'skip' };
     if (seq > ctx.committedCoveredSeq) return { kind: 'skip' };
 
-    const eligible =
-      row.historyId !== null ||
-      (ctx.hasVerifiedCheckpoint &&
-        ctx.pruneActiveBeforeCheckpoint !== null &&
-        row.type !== 'utility_compressor' &&
-        seq < ctx.pruneActiveBeforeCheckpoint.seq);
-    if (!eligible) return { kind: 'skip' };
+    if (row.historyId === null) {
+      if (
+        row.type === 'utility_compressor' ||
+        ctx.pruneActiveBeforeCheckpoint === null ||
+        seq >= ctx.pruneActiveBeforeCheckpoint.seq
+      ) {
+        return { kind: 'skip' };
+      }
+      if (!ctx.hasVerifiedCheckpoint) {
+        return { kind: 'missing-checkpoint' };
+      }
+    }
 
     if (row.type === 'utility_compressor') {
       const cpId = typeof meta.id === 'string' && meta.id ? meta.id : row.id;
@@ -994,6 +1038,7 @@ export class DatabaseBackend implements StorageBackend {
       candidate: {
         id: row.id as string,
         historyId: (row.historyId as string | null) ?? null,
+        type: String(row.type ?? ''),
         updatedAt: row.updatedAt instanceof Date ? row.updatedAt : null,
       },
     };
@@ -1011,39 +1056,23 @@ export class DatabaseBackend implements StorageBackend {
       verifiedToolCalls: Set<string>;
       verifiedCheckpoints: Map<string, number>;
     },
-  ): Promise<{ ok: boolean; hasCandidates: boolean }> {
-    let cursorId: string | undefined;
+  ): Promise<{ ok: boolean; hasCandidates: boolean; skippedActiveForMissingCheckpoint: boolean }> {
+    let ok = true;
     let hasCandidates = false;
-    while (true) {
-      const page =
-        (await client.aiMessage.findMany({
-          where: {
-            sessionId: ctx.sessionId,
-            deletedAt: null,
-            ...(cursorId ? { id: { gt: cursorId } } : {}),
-          },
-          select: {
-            id: true,
-            historyId: true,
-            type: true,
-            metadata: true,
-            toolCalls: true,
-            updatedAt: true,
-          },
-          orderBy: { id: 'asc' },
-          take: ctx.batchSize,
-        })) ?? [];
-      if (page.length === 0) break;
-      cursorId = page.at(-1).id as string;
-
+    let skippedActiveForMissingCheckpoint = false;
+    await this.forEachMessagePage(client, ctx.sessionId, ctx.batchSize, (page) => {
       for (const row of page) {
         const verdict = this.classifyPruneRow(row, ctx);
-        if (verdict.kind === 'divergent') return { ok: false, hasCandidates: false };
+        if (verdict.kind === 'divergent') {
+          ok = false;
+          return false;
+        }
+        if (verdict.kind === 'missing-checkpoint') skippedActiveForMissingCheckpoint = true;
         if (verdict.kind === 'candidate') hasCandidates = true;
       }
-      if (page.length < ctx.batchSize) break;
-    }
-    return { ok: true, hasCandidates };
+      return true;
+    });
+    return { ok, hasCandidates, skippedActiveForMissingCheckpoint };
   }
 
   private async executePruneBatch(
@@ -1053,9 +1082,19 @@ export class DatabaseBackend implements StorageBackend {
       sessionId: string;
       expectedRevision: number;
       committedCoveredSeq: number;
+      hasVerifiedCheckpoint: boolean;
+      pruneActiveBeforeCheckpoint: VerifiedCompactionCheckpoint | null;
+      verifiedById: Map<string, number>;
+      verifiedToolCalls: Set<string>;
+      verifiedCheckpoints: Map<string, number>;
       archiveRow: { objectKey: string };
     },
-    toDelete: ReadonlyArray<{ id: string; historyId: string | null; updatedAt: Date | null }>,
+    toDelete: ReadonlyArray<{
+      id: string;
+      historyId: string | null;
+      type: string;
+      updatedAt: Date | null;
+    }>,
     markedHistories: Set<string>,
     inProgressHistories: Set<string>,
   ): Promise<
@@ -1109,6 +1148,44 @@ export class DatabaseBackend implements StorageBackend {
         };
       }
 
+      // Re-verify model rows inside the transaction so same-second tool/result merges on
+      // 1-second-precision Timestamp(0) columns (MySQL/PostgreSQL) cannot slip past updatedAt.
+      const modelRows = toDelete.filter((r) => r.type === 'model');
+      if (modelRows.length > 0) {
+        const freshModels =
+          (await tx.aiMessage.findMany({
+            where: { id: { in: modelRows.map((r) => r.id) }, deletedAt: null },
+            select: {
+              id: true,
+              historyId: true,
+              type: true,
+              metadata: true,
+              toolCalls: true,
+              updatedAt: true,
+            },
+          })) ?? [];
+        const freshById = new Map(freshModels.map((r: any) => [r.id as string, r]));
+        for (const candidate of modelRows) {
+          const fresh = freshById.get(candidate.id) as any;
+          if (!fresh || fresh.historyId !== candidate.historyId) {
+            return {
+              aborted: false as const,
+              count: 0,
+              skippedInProgress: false,
+              concurrentMutation: true,
+            };
+          }
+          if (this.classifyPruneRow(fresh, ctx).kind === 'divergent') {
+            return {
+              aborted: false as const,
+              count: 0,
+              skippedInProgress: false,
+              concurrentMutation: true,
+            };
+          }
+        }
+      }
+
       let skippedInProgress = false;
       let sessionArchiveInProgress = false;
       const activeRows = toDelete.filter((r) => r.historyId === null);
@@ -1118,21 +1195,8 @@ export class DatabaseBackend implements StorageBackend {
         });
         if (activeRollup && metadataOf(activeRollup.metadata)[ARCHIVE_IN_PROGRESS] === true) {
           sessionArchiveInProgress = true;
-        } else {
-          const latestLinked = await tx.aiMessage.findFirst({
-            where: { sessionId: ctx.sessionId, historyId: { not: null }, deletedAt: null },
-            orderBy: [{ updatedAt: 'desc' }, { id: 'desc' }],
-            select: { historyId: true },
-          });
-          if (latestLinked?.historyId) {
-            const linkedHist = await tx.aiChatHistory.findFirst({
-              where: { id: latestLinked.historyId },
-              select: { metadata: true },
-            });
-            if (linkedHist && metadataOf(linkedHist.metadata)[ARCHIVE_IN_PROGRESS] === true) {
-              sessionArchiveInProgress = true;
-            }
-          }
+        } else if (await this.findInProgressHistoryId(tx, ctx.sessionId)) {
+          sessionArchiveInProgress = true;
         }
       }
 
@@ -1236,41 +1300,28 @@ export class DatabaseBackend implements StorageBackend {
     const inProgressHistories = new Set<string>();
     let skippedInProgress = false;
     let concurrentMutation = false;
+    let skippedActiveForMissingCheckpoint = validation.skippedActiveForMissingCheckpoint;
+    let earlyReturn: PruneArchivedMessagesResult | null = null;
 
     if (validation.hasCandidates) {
-      let cursorId: string | undefined;
-      while (true) {
-        const page =
-          (await client.aiMessage.findMany({
-            where: {
-              sessionId: check.sessionId,
-              deletedAt: null,
-              ...(cursorId ? { id: { gt: cursorId } } : {}),
-            },
-            select: {
-              id: true,
-              historyId: true,
-              type: true,
-              metadata: true,
-              toolCalls: true,
-              updatedAt: true,
-            },
-            orderBy: { id: 'asc' },
-            take: check.batchSize,
-          })) ?? [];
-        if (page.length === 0) break;
-        cursorId = page.at(-1).id as string;
-
-        const batch: Array<{ id: string; historyId: string | null; updatedAt: Date | null }> = [];
+      await this.forEachMessagePage(client, check.sessionId, check.batchSize, async (page) => {
+        const batch: Array<{
+          id: string;
+          historyId: string | null;
+          type: string;
+          updatedAt: Date | null;
+        }> = [];
         for (const row of page) {
           const verdict = this.classifyPruneRow(row, check);
           if (verdict.kind === 'divergent') {
-            return {
+            earlyReturn = {
               prunedCount,
               cleanupWatermark: check.archiveRow.cleanupWatermark,
               skippedReason: 'divergent-rows',
             };
+            return false;
           }
+          if (verdict.kind === 'missing-checkpoint') skippedActiveForMissingCheckpoint = true;
           if (verdict.kind === 'candidate') batch.push(verdict.candidate);
         }
 
@@ -1283,25 +1334,23 @@ export class DatabaseBackend implements StorageBackend {
             inProgressHistories,
           );
           if (batchResult.aborted) {
-            return {
+            earlyReturn = {
               prunedCount,
               cleanupWatermark: batchResult.watermark,
               skippedReason: 'revision-mismatch',
             };
+            return false;
           }
           prunedCount += batchResult.count;
           if (batchResult.skippedInProgress) skippedInProgress = true;
           if (batchResult.concurrentMutation) concurrentMutation = true;
         }
-        if (page.length < check.batchSize) break;
-      }
+        return true;
+      });
     }
+    if (earlyReturn) return earlyReturn;
 
-    if (
-      (check.pruneActiveBeforeCheckpoint !== null && !check.hasVerifiedCheckpoint) ||
-      skippedInProgress ||
-      concurrentMutation
-    ) {
+    if (skippedActiveForMissingCheckpoint || skippedInProgress || concurrentMutation) {
       return {
         prunedCount,
         cleanupWatermark: check.archiveRow.cleanupWatermark,
