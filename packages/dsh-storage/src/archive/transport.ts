@@ -6,6 +6,7 @@
  * job payloads, or logs.
  */
 
+import { createHash } from 'node:crypto';
 import { normalizeScope } from '../backend-router.js';
 import type { StorageScope } from '../types.js';
 
@@ -20,6 +21,8 @@ export interface PutObjectParams {
 export interface PutObjectResult {
   readonly versionId?: string;
   readonly etag?: string;
+  /** Backend-validated hex SHA-256 checksum, when enforced by the storage backend (e.g. S3 ChecksumSHA256). */
+  readonly sha256?: string;
 }
 
 export interface GetObjectParams {
@@ -45,6 +48,8 @@ export interface HeadObjectResult {
   readonly sizeBytes?: number;
   readonly versionId?: string;
   readonly etag?: string;
+  /** Backend-validated hex SHA-256 checksum, when supported by the storage backend. */
+  readonly sha256?: string;
 }
 
 /** Unified whole-file transport contract shared by built-in S3 and host-injected relays. */
@@ -102,6 +107,59 @@ export function joinObjectKey(prefix: string | undefined, ...segments: string[])
     .map((part) => part.replace(/^\/+|\/+$/g, ''))
     .filter((part) => part.length > 0);
   return parts.join('/');
+}
+
+/**
+ * Verify that an object stored in `transport` matches `expectedSha256` and `expectedSizeBytes`.
+ * Trusts a backend-validated `sha256` when returned by `putObject` or `headObject`; otherwise
+ * performs a full whole-file `getObject` readback and hashes the bytes locally.
+ */
+export async function verifyStoredObjectChecksum(
+  transport: ObjectStorageTransport,
+  params: {
+    readonly key: string;
+    readonly versionId?: string;
+    readonly expectedSha256: string;
+    readonly expectedSizeBytes: number;
+    readonly putSha256?: string;
+    readonly signal?: AbortSignal;
+  },
+): Promise<{ readonly verified: boolean; readonly versionId?: string }> {
+  const expected = params.expectedSha256.toLowerCase();
+  if (params.putSha256 && params.putSha256.toLowerCase() === expected) {
+    return { verified: true, versionId: params.versionId };
+  }
+
+  const head = await transport.headObject({
+    key: params.key,
+    versionId: params.versionId,
+    signal: params.signal,
+  });
+  if (!head.exists) return { verified: false };
+  if (head.sizeBytes !== undefined && head.sizeBytes !== params.expectedSizeBytes) {
+    return { verified: false };
+  }
+  if (head.sha256) {
+    return {
+      verified: head.sha256.toLowerCase() === expected,
+      versionId: head.versionId ?? params.versionId,
+    };
+  }
+
+  // No backend-validated checksum available: perform a full whole-file readback and hash locally.
+  const readback = await transport.getObject({
+    key: params.key,
+    versionId: head.versionId ?? params.versionId,
+    signal: params.signal,
+  });
+  if (!readback || readback.body.byteLength !== params.expectedSizeBytes) {
+    return { verified: false };
+  }
+  const actual = createHash('sha256').update(readback.body).digest('hex');
+  return {
+    verified: actual === expected,
+    versionId: readback.versionId ?? head.versionId ?? params.versionId,
+  };
 }
 
 /**

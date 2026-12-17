@@ -55,6 +55,15 @@ function isNotFoundError(error: any): boolean {
   return status === 404 || name === 'NoSuchKey' || name === 'NotFound';
 }
 
+function base64ToHex(value: unknown): string | undefined {
+  if (typeof value !== 'string' || !value) return undefined;
+  return Buffer.from(value, 'base64').toString('hex');
+}
+
+function hexToBase64(value: string): string {
+  return Buffer.from(value, 'hex').toString('base64');
+}
+
 export class S3ArchiveTransport implements ObjectStorageTransport {
   private clientPromise: Promise<{ client: any; sdk: any }> | undefined;
 
@@ -102,15 +111,22 @@ export class S3ArchiveTransport implements ObjectStorageTransport {
       Key: params.key,
       Body: params.body,
       ...(params.contentType ? { ContentType: params.contentType } : {}),
-      ...(params.sha256 ? { Metadata: { sha256: params.sha256 } } : {}),
+      ...(params.sha256
+        ? {
+            ChecksumAlgorithm: 'SHA256',
+            ChecksumSHA256: hexToBase64(params.sha256),
+          }
+        : {}),
     });
     const response = await client.send(
       command,
       params.signal ? { abortSignal: params.signal } : undefined,
     );
+    const validatedSha256 = base64ToHex(response?.ChecksumSHA256);
     return {
       ...(typeof response?.VersionId === 'string' ? { versionId: response.VersionId } : {}),
       ...(typeof response?.ETag === 'string' ? { etag: response.ETag } : {}),
+      ...(validatedSha256 ? { sha256: validatedSha256 } : {}),
     };
   }
 
@@ -144,6 +160,7 @@ export class S3ArchiveTransport implements ObjectStorageTransport {
     const command = new sdk.HeadObjectCommand({
       Bucket: this.config.bucket,
       Key: params.key,
+      ChecksumMode: 'ENABLED',
       ...(params.versionId ? { VersionId: params.versionId } : {}),
     });
     try {
@@ -151,6 +168,7 @@ export class S3ArchiveTransport implements ObjectStorageTransport {
         command,
         params.signal ? { abortSignal: params.signal } : undefined,
       );
+      const validatedSha256 = base64ToHex(response?.ChecksumSHA256);
       return {
         exists: true,
         ...(typeof response?.ContentLength === 'number'
@@ -158,6 +176,7 @@ export class S3ArchiveTransport implements ObjectStorageTransport {
           : {}),
         ...(typeof response?.VersionId === 'string' ? { versionId: response.VersionId } : {}),
         ...(typeof response?.ETag === 'string' ? { etag: response.ETag } : {}),
+        ...(validatedSha256 ? { sha256: validatedSha256 } : {}),
       };
     } catch (error) {
       if (isNotFoundError(error)) return { exists: false };

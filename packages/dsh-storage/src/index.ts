@@ -328,6 +328,8 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
   let attachmentSync: AttachmentSyncManager | undefined;
   let archiveWorker: SessionArchiveWorker | undefined;
   let sessionPreparer: SessionPreparer | undefined;
+  const localSessionOwners = new Map<string, StorageScope>();
+  const pendingSqlSeedProvenance = new Set<string>();
 
   const archiveTriggers = {
     compaction: config.archive?.triggers?.compaction ?? true,
@@ -389,6 +391,8 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       get persistenceRoot() {
         return resolveRoot();
       },
+      localOwners: localSessionOwners,
+      pendingSqlSeedProvenance,
     });
     sessionPreparer = new SessionPreparer({
       backendRouter: router,
@@ -397,6 +401,8 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       get persistenceRoot() {
         return resolveRoot();
       },
+      localOwners: localSessionOwners,
+      pendingSqlSeedProvenance,
     });
   }
 
@@ -528,6 +534,8 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       }
       sessions.clear();
       toolCallMessages.clear();
+      localSessionOwners.clear();
+      pendingSqlSeedProvenance.clear();
       await destinationRouter?.close();
       await router.shutdown();
     };

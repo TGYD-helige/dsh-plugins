@@ -28,7 +28,11 @@ import {
   sha256Hex,
   type TypedAttachmentRef,
 } from './attachments.js';
-import { type ArchiveDestinationRouter, joinObjectKey } from './transport.js';
+import {
+  type ArchiveDestinationRouter,
+  joinObjectKey,
+  verifyStoredObjectChecksum,
+} from './transport.js';
 
 export type SyncSessionOutcome =
   | { readonly status: 'committed'; readonly revision: number; readonly objectKey: string }
@@ -88,6 +92,8 @@ export class SessionArchiveWorker {
       readonly attachmentSync: AttachmentSyncManager;
       readonly getPersistence: () => SessionPersistence | undefined;
       readonly persistenceRoot?: string;
+      readonly localOwners?: Map<string, StorageScope>;
+      readonly pendingSqlSeedProvenance?: Set<string>;
     },
   ) {}
 
@@ -172,24 +178,48 @@ export class SessionArchiveWorker {
 
   /** Flush every debounced and in-flight sync job (plus event-driven attachment uploads) and report any failures. */
   async drain(): Promise<void> {
-    const tasks: Promise<unknown>[] = [];
+    const syncTasks: Array<{ key: string; promise: Promise<SyncSessionOutcome> }> = [];
     for (const [key, slot] of [...this.slots.entries()]) {
       if (slot.debounceTimer) {
         clearTimeout(slot.debounceTimer);
         slot.debounceTimer = undefined;
         // Parse back (scope, sessionId) from key for immediate execution.
         const { scope, sessionId } = parseScopedKey(key);
-        tasks.push(this.requestSync(sessionId, { scope }));
+        syncTasks.push({ key, promise: this.requestSync(sessionId, { scope }) });
       } else if (slot.inFlight) {
-        tasks.push(slot.inFlight);
+        syncTasks.push({ key, promise: slot.inFlight });
       }
     }
-    tasks.push(this.deps.attachmentSync.drainUploads());
-    if (tasks.length === 0) return;
-    const results = await Promise.allSettled(tasks);
-    const failures = results
-      .filter((r): r is PromiseRejectedResult => r.status === 'rejected')
-      .map((r) => r.reason);
+
+    const [syncResults, uploadResult] = await Promise.all([
+      Promise.allSettled(syncTasks.map((t) => t.promise)),
+      this.deps.attachmentSync.drainUploads().then(
+        () => ({ status: 'fulfilled' as const }),
+        (reason) => ({ status: 'rejected' as const, reason }),
+      ),
+    ]);
+
+    const failures: unknown[] = [];
+    for (let i = 0; i < syncResults.length; i++) {
+      const result = syncResults[i];
+      if (result.status === 'rejected') {
+        failures.push(result.reason);
+      } else if (
+        result.value.status === 'blocked' ||
+        result.value.status === 'conflict' ||
+        result.value.status === 'missing-source'
+      ) {
+        const detail =
+          result.value.status === 'blocked'
+            ? `blocked (${result.value.reason})`
+            : result.value.status;
+        failures.push(new Error(`Archive sync did not commit for ${syncTasks[i].key}: ${detail}`));
+      }
+    }
+    if (uploadResult.status === 'rejected') {
+      failures.push(uploadResult.reason);
+    }
+
     if (failures.length === 1) throw failures[0];
     if (failures.length > 1) {
       throw new AggregateError(failures, `Archive drain failed with ${failures.length} errors`);
@@ -246,6 +276,22 @@ export class SessionArchiveWorker {
     }
 
     const archiveScope = this.archiveScopeOf(scope);
+    const scopedKey = scopedSessionKey(scope, sessionId);
+
+    // Reject cross-scope access when a local session file is already owned by another scope.
+    if (scope !== undefined && this.deps.localOwners) {
+      const owner = this.deps.localOwners.get(sessionId);
+      if (owner !== undefined && owner !== scope) {
+        throw new Error(
+          `Local session '${sessionId}' belongs to a different storage scope; refusing cross-scope sync`,
+        );
+      }
+    }
+
+    const effectiveProvenance: 'native' | 'sql-seed' =
+      provenance === 'sql-seed' || this.deps.pendingSqlSeedProvenance?.has(scopedKey)
+        ? 'sql-seed'
+        : 'native';
 
     // Flush native writers before reading physical artifacts.
     await persistence.flush();
@@ -341,12 +387,19 @@ export class SessionArchiveWorker {
       return this.deps.destinationRouter.withDestination(
         scope,
         async (destination) => {
-          // Verify and sync referenced attachments before marking the archive recoverable.
+          // Reuse verified manifest attachment entries from the same destination before
+          // requiring local bytes (supports continuation after ephemeral local cache wipe).
           const syncedAttachments = await this.deps.attachmentSync.syncReferences(
             scope,
             attachmentRefs,
             destination,
-            signal,
+            {
+              existingManifestAttachments:
+                existing && existing.destinationId === destination.destinationId
+                  ? existing.attachments
+                  : undefined,
+              signal,
+            },
           );
 
           // Skip redundant uploads when the file digest, path, and destination are unchanged.
@@ -383,17 +436,19 @@ export class SessionArchiveWorker {
             signal,
           });
 
-          // Verify the uploaded object is readable/present before publishing its manifest revision.
-          const head = await destination.transport.headObject({
+          // Require backend-validated SHA-256 or full readback checksum verification before CAS.
+          const verified = await verifyStoredObjectChecksum(destination.transport, {
             key: candidateKey,
             versionId: put.versionId,
+            expectedSha256: sha256,
+            expectedSizeBytes: bytes.byteLength,
+            putSha256: put.sha256,
             signal,
           });
-          if (
-            !head.exists ||
-            (head.sizeBytes !== undefined && head.sizeBytes !== bytes.byteLength)
-          ) {
-            throw new Error(`Uploaded archive object failed verification: '${candidateKey}'`);
+          if (!verified.verified) {
+            throw new Error(
+              `Uploaded archive object failed checksum verification: '${candidateKey}'`,
+            );
           }
 
           const commit = await backend.commitArchiveRevision!({
@@ -402,20 +457,22 @@ export class SessionArchiveWorker {
             expectedRevision,
             destinationId: destination.destinationId,
             objectKey: candidateKey,
-            objectVersion: put.versionId,
+            objectVersion: verified.versionId ?? put.versionId,
             relativePath,
             sha256,
             sizeBytes: bytes.byteLength,
             coveredSeq,
             formatGeneration: stableSnapshot.formatStatus ?? 'current',
             attachments: syncedAttachments,
-            provenance,
+            provenance: effectiveProvenance,
           });
 
           if (!commit.committed) {
             return { status: 'conflict' } satisfies SyncSessionOutcome;
           }
 
+          if (scope !== undefined) this.deps.localOwners?.set(sessionId, scope);
+          this.deps.pendingSqlSeedProvenance?.delete(scopedKey);
           return {
             status: 'committed',
             revision: commit.revision,

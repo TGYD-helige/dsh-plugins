@@ -27,19 +27,26 @@ function sha256(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
-function createMemoryTransport() {
+function createMemoryTransport(options?: { returnServerSha256?: boolean }) {
   const objects = new Map<string, { body: Uint8Array; versionId: string; sha256?: string }>();
   let versionCounter = 0;
+  const returnServerSha256 = options?.returnServerSha256 ?? true;
   const transport = {
     objects,
     putObject: vi.fn(async (params: any) => {
       const versionId = `v${++versionCounter}`;
+      const body = new Uint8Array(params.body);
+      const actualSha = sha256(body);
       objects.set(params.key, {
-        body: new Uint8Array(params.body),
+        body,
         versionId,
-        sha256: params.sha256,
+        sha256: actualSha,
       });
-      return { versionId, etag: `"${versionId}"` };
+      return {
+        versionId,
+        etag: `"${versionId}"`,
+        ...(returnServerSha256 ? { sha256: actualSha } : {}),
+      };
     }),
     getObject: vi.fn(async (params: any) => {
       // Whole-file only contract: callers must never pass Range.
@@ -54,7 +61,12 @@ function createMemoryTransport() {
       const entry = objects.get(params.key);
       if (!entry) return { exists: false };
       if (params.versionId && entry.versionId !== params.versionId) return { exists: false };
-      return { exists: true, sizeBytes: entry.body.byteLength, versionId: entry.versionId };
+      return {
+        exists: true,
+        sizeBytes: entry.body.byteLength,
+        versionId: entry.versionId,
+        ...(returnServerSha256 && entry.sha256 ? { sha256: entry.sha256 } : {}),
+      };
     }),
     close: vi.fn(async () => {}),
   } satisfies ObjectStorageTransport & {
@@ -618,8 +630,11 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
 
     const service = ctx.get('dshStorage')!;
 
-    // 1. Proven new session (no local file, no archive, no SQL row).
-    expect(await service.prepareSession('brand-new', { scope: 'scope-a' })).toEqual({
+    // 1. Absent SQL rows alone cannot prove a new session; explicit host attestation is required.
+    expect((await service.prepareSession('brand-new', { scope: 'scope-a' })).state).toBe('gap');
+    expect(
+      await service.prepareSession('brand-new', { scope: 'scope-a', isKnownNewSession: true }),
+    ).toEqual({
       state: 'new-session',
     });
 
@@ -662,6 +677,11 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
     });
     expect(reconstructed).toEqual({ state: 'reconstructed-from-sql' });
     expect(await persistence.stat(seedId)).toBeDefined();
+
+    // First sync after SQL reconstruction preserves `sql-seed` provenance automatically.
+    const firstSeedSync = await service.requestSync(seedId, { scope: 'scope-a' });
+    expect(firstSeedSync.status).toBe('committed');
+    expect(backend.archives.get(`scope-a\0${seedId}`)?.provenance).toBe('sql-seed');
   });
 
   it('refuses replacing a committed archive with a shorter log, rejects corrupt downloads without leaving files, and enforces child parent ownership', async () => {
@@ -729,7 +749,9 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
     ).rejects.toThrow(/checksum|size/i);
     expect(await persistence.stat(sessionId)).toBeUndefined();
 
-    // Verify expectedParentSessionId mismatch fails closed.
+    // Restore valid bytes and archive metadata before verifying expectedParentSessionId mismatch fails closed.
+    transport.objects.set(existing.objectKey, storedObj);
+    backend.archives.set('scope-a\0sess-guard', existing);
     backend.sessions.set(sessionId, {
       sessionId,
       metadata: { 'dsh-storage:parentSessionId': 'real-parent' },
@@ -830,5 +852,237 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
       sessionId,
     );
     expect(projected?.metadata?.attachments).toEqual([{ kind: 'file', ref: fileRef }]);
+  });
+
+  it('survives full local directory wipe + restart, reuses manifest attachments on continuation sync, and enforces continuity, scope, checksum, and drain guards', async () => {
+    const persistenceRoot = join(tempRoot, 'ephemeral', 'sessions');
+    const attachmentRoot = join(tempRoot, 'ephemeral', 'att');
+    const { mkdir } = await import('node:fs/promises');
+
+    const imgBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 9, 8, 7, 6]);
+    const imgId = sha256(imgBytes);
+    const imgRef = {
+      attachmentId: imgId,
+      mediaType: 'image/png',
+      bytes: imgBytes.byteLength,
+      width: 2,
+      height: 2,
+      name: 'old.png',
+    };
+
+    const backend = createArchiveMemoryBackend('ephemeral-restart');
+    // Transport without server-side checksums forces full readback SHA-256 verification.
+    const transport = createMemoryTransport({ returnServerSha256: false });
+
+    // --- Worker 1: create session with attachment, sync rev 1 ---
+    const ctx1 = new Context();
+    onTestFinished(() => ctx1.fiber.dispose());
+    await jsonl.apply(ctx1, { root: persistenceRoot, compression: 'zstd' });
+    const attStore1 = createDiskAttachmentStore(attachmentRoot);
+    await mkdir(join(attachmentRoot, 'attachments', 'v1', 'images'), { recursive: true });
+    await writeFile(attStore1.imageHostPath(imgRef)!, imgBytes);
+
+    ctx1.provide('attachments' as any, attStore1);
+    ctx1.provide('dshStorageResolver', {
+      leaseBackend: vi.fn(async () => ({ backend, release: vi.fn() })),
+    } satisfies DshStorageResolverService);
+    ctx1.provide('dshArchiveTransport', transport);
+    apply(ctx1, {
+      enabled: true,
+      database: { enabled: false, provider: 'sqlite', url: '' },
+      archive: { enabled: true, provider: 'custom', persistenceRoot },
+    });
+
+    const sessionId = SessionId('sess-ephemeral');
+    const built = await buildNativeSession(sessionId, tempRoot, (session) => {
+      session.append(
+        'user/message',
+        {
+          id: 'u1' as any,
+          role: 'user',
+          content: [{ type: 'image', attachment: imgRef }],
+          source: { kind: 'user' },
+        } as any,
+        { surfaceOp: 'append' },
+      );
+    });
+    const h1 = await ctx1.get('sessionPersistence')!.create(built.header);
+    await h1.append(built.events);
+    await h1.flush();
+    await h1.close();
+
+    const sync1 = await ctx1.get('dshStorage')!.requestSync(sessionId, { scope: 'scope-a' });
+    expect(sync1.status).toBe('committed');
+
+    // Cross-scope sync on the same local session file fails closed.
+    await expect(
+      ctx1.get('dshStorage')!.requestSync(sessionId, { scope: 'scope-b' }),
+    ).rejects.toThrow(/different storage scope/i);
+
+    await ctx1.fiber.dispose();
+
+    // --- Wipe ENTIRE ephemeral local directory (both sessions and attachments) ---
+    await rm(join(tempRoot, 'ephemeral'), { recursive: true, force: true });
+
+    // --- Worker 2: fresh Context, cold prepare, continue writing WITHOUT fetching old attachment ---
+    const ctx2 = new Context();
+    onTestFinished(() => ctx2.fiber.dispose());
+    await jsonl.apply(ctx2, { root: persistenceRoot, compression: 'zstd' });
+    const attStore2 = createDiskAttachmentStore(attachmentRoot);
+    ctx2.provide('attachments' as any, attStore2);
+    ctx2.provide('dshStorageResolver', {
+      leaseBackend: vi.fn(async () => ({ backend, release: vi.fn() })),
+    } satisfies DshStorageResolverService);
+    ctx2.provide('dshArchiveTransport', transport);
+    apply(ctx2, {
+      enabled: true,
+      database: { enabled: false, provider: 'sqlite', url: '' },
+      archive: { enabled: true, provider: 'custom', persistenceRoot },
+    });
+
+    const service2 = ctx2.get('dshStorage')!;
+
+    // Continuity guard: if host trusted boundary is seq 5 while archive only covers seq 0 -> gap.
+    const behindGap = await service2.prepareSession(sessionId, {
+      scope: 'scope-a',
+      expectedMinSeq: 5,
+    });
+    expect(behindGap.state).toBe('gap');
+
+    // Concurrent prepare with wrong expectedParentSessionId rejects that caller even on warm root.
+    await expect(
+      service2.prepareSession(sessionId, {
+        scope: 'scope-a',
+        expectedParentSessionId: 'nonexistent-parent',
+      }),
+    ).rejects.toThrow(/parent mismatch/i);
+
+    // Continue appending seq 1 while historical attachment `imgId` is still absent locally.
+    const h2 = await ctx2.get('sessionPersistence')!.open(sessionId, 'write');
+    await h2.append([
+      {
+        type: 'user/message',
+        seq: 1,
+        time: 1700000000500,
+        surfaceOp: 'append',
+        data: {
+          id: 'u2' as any,
+          role: 'user',
+          content: [{ type: 'text', text: 'continued after wipe' }],
+          source: { kind: 'user' },
+        },
+      } as any,
+    ]);
+    await h2.flush();
+    await h2.close();
+
+    // Revision 2 succeeds by reusing verified manifest entry for historical `imgId` without local file!
+    const sync2 = await service2.requestSync(sessionId, { scope: 'scope-a' });
+    expect(sync2.status).toBe('committed');
+    if (sync2.status === 'committed') expect(sync2.revision).toBe(2);
+
+    // Wipe again and verify cold restore brings back both seq 0 and seq 1 cleanly.
+    await rm(join(tempRoot, 'ephemeral'), { recursive: true, force: true });
+    const ctx3 = new Context();
+    onTestFinished(() => ctx3.fiber.dispose());
+    await jsonl.apply(ctx3, { root: persistenceRoot, compression: 'zstd' });
+    ctx3.provide('dshStorageResolver', {
+      leaseBackend: vi.fn(async () => ({ backend, release: vi.fn() })),
+    } satisfies DshStorageResolverService);
+    ctx3.provide('dshArchiveTransport', transport);
+    apply(ctx3, {
+      enabled: true,
+      database: { enabled: false, provider: 'sqlite', url: '' },
+      archive: { enabled: true, provider: 'custom', persistenceRoot },
+    });
+
+    const restored2 = await ctx3.get('dshStorage')!.prepareSession(sessionId, {
+      scope: 'scope-a',
+      expectedMinSeq: 1,
+    });
+    expect(restored2.state).toBe('restored-from-archive');
+
+    const h3 = await ctx3.get('sessionPersistence')!.open(sessionId, 'read');
+    try {
+      const read = await h3.read(0, undefined);
+      expect(read.events.map((e) => e.seq)).toEqual([0, 1]);
+    } finally {
+      await h3.close();
+    }
+
+    // Same-size corrupted upload detected via full readback before CAS.
+    const corruptTransport = createMemoryTransport({ returnServerSha256: false });
+    const origCorruptPut = corruptTransport.putObject.getMockImplementation()!;
+    corruptTransport.putObject.mockImplementation(async (params: any) => {
+      if (params.key.startsWith('sessions/')) {
+        const flipped = new Uint8Array(params.body);
+        flipped[0] ^= 0xff;
+        corruptTransport.objects.set(params.key, {
+          body: flipped,
+          versionId: 'v-bad',
+        });
+        return { versionId: 'v-bad', etag: '"v-bad"' };
+      }
+      return origCorruptPut(params);
+    });
+    await mkdir(join(attachmentRoot, 'attachments', 'v1', 'images'), { recursive: true });
+    await writeFile(attStore1.imageHostPath(imgRef)!, imgBytes);
+    const ctx4 = new Context();
+    onTestFinished(() => ctx4.fiber.dispose());
+    await jsonl.apply(ctx4, { root: persistenceRoot, compression: 'zstd' });
+    const backend4 = createArchiveMemoryBackend('corrupt-put');
+    ctx4.provide('attachments' as any, attStore1);
+    ctx4.provide('dshStorageResolver', {
+      leaseBackend: vi.fn(async () => ({ backend: backend4, release: vi.fn() })),
+    } satisfies DshStorageResolverService);
+    ctx4.provide('dshArchiveTransport', corruptTransport);
+    apply(ctx4, {
+      enabled: true,
+      database: { enabled: false, provider: 'sqlite', url: '' },
+      archive: {
+        enabled: true,
+        provider: 'custom',
+        persistenceRoot,
+        triggers: { turnDebounceMs: 60_000 },
+      },
+    });
+    // Triggering drainArchive on a CAS conflict must surface the failure.
+    const service4 = ctx4.get('dshStorage')!;
+    await expect(service4.requestSync(sessionId, { scope: 'scope-a' })).rejects.toThrow(
+      /checksum verification/i,
+    );
+    expect(backend4.archives.size).toBe(0);
+
+    // Queued debounced sync hitting a CAS conflict must reject `drainArchive()`.
+    const backend5 = createArchiveMemoryBackend('drain-conflict');
+    backend5.commitArchiveRevision.mockResolvedValue({ committed: false, reason: 'conflict' });
+    const ctx5 = new Context();
+    onTestFinished(() => ctx5.fiber.dispose());
+    await jsonl.apply(ctx5, { root: persistenceRoot, compression: 'zstd' });
+    ctx5.provide('attachments' as any, attStore1);
+    ctx5.provide('dshStorageResolver', {
+      leaseBackend: vi.fn(async () => ({ backend: backend5, release: vi.fn() })),
+    } satisfies DshStorageResolverService);
+    ctx5.provide('dshArchiveTransport', transport);
+    apply(ctx5, {
+      enabled: true,
+      database: { enabled: false, provider: 'sqlite', url: '' },
+      archive: {
+        enabled: true,
+        provider: 'custom',
+        persistenceRoot,
+        triggers: { turnDebounceMs: 60_000 },
+      },
+    });
+    const service5 = ctx5.get('dshStorage')!;
+    const liveSess = { id: sessionId };
+    service5.bindSession(liveSess, 'scope-a');
+    ctx5.emit(
+      'session/event',
+      liveSess as any,
+      { type: 'turn/end', seq: 2, time: 1, data: {} } as any,
+    );
+    await ctx5.parallel('session/flush', liveSess as any);
+    await expect(service5.drainArchive()).rejects.toThrow(/conflict/i);
   });
 });

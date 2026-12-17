@@ -17,6 +17,7 @@ import {
   type ArchiveDestination,
   type ArchiveDestinationRouter,
   joinObjectKey,
+  verifyStoredObjectChecksum,
 } from './transport.js';
 
 export interface ImageAttachmentRefLike {
@@ -298,18 +299,25 @@ export class AttachmentSyncManager {
 
   /**
    * Sync and verify every referenced attachment under the authorized `scope` and `destination`.
-   * Fails if any referenced attachment is missing locally (and remotely) or fails digest checks.
+   * Reuses verified entries from `existingManifestAttachments` (for the same destination) before
+   * requiring local bytes, so historical attachments absent after an ephemeral restart do not
+   * block subsequent syncs. Verifies remote checksums (backend-validated or full readback)
+   * before reuse or publication.
    */
   async syncReferences(
     scope: StorageScope | undefined,
     refs: readonly TypedAttachmentRef[],
     destination: ArchiveDestination,
-    signal?: AbortSignal,
+    options?: {
+      readonly existingManifestAttachments?: readonly ArchivedAttachmentEntry[];
+      readonly signal?: AbortSignal;
+    },
   ): Promise<ArchivedAttachmentEntry[]> {
     if (refs.length === 0) return [];
-    const attachments = this.getAttachments();
-    if (!attachments) {
-      throw new Error('Native AttachmentStore is required to sync referenced attachments');
+    const signal = options?.signal;
+    const manifestByKey = new Map<string, ArchivedAttachmentEntry>();
+    for (const entry of options?.existingManifestAttachments ?? []) {
+      manifestByKey.set(`${entry.kind}:${entry.attachmentId}`, entry);
     }
 
     const entries: ArchivedAttachmentEntry[] = [];
@@ -323,18 +331,30 @@ export class AttachmentSyncManager {
       seen.add(seenKey);
 
       const cacheKey = this.dedupKey(scope, destination.destinationId, item.kind, id);
-      const cached = this.uploaded.get(cacheKey);
-      if (cached) {
-        const head = await destination.transport.headObject({
-          key: cached.objectKey,
-          versionId: cached.objectVersion,
+      const reusable = this.uploaded.get(cacheKey) ?? manifestByKey.get(seenKey);
+      if (reusable) {
+        const check = await verifyStoredObjectChecksum(destination.transport, {
+          key: reusable.objectKey,
+          versionId: reusable.objectVersion,
+          expectedSha256: reusable.sha256,
+          expectedSizeBytes: reusable.sizeBytes,
           signal,
         });
-        if (head.exists && (head.sizeBytes === undefined || head.sizeBytes === cached.sizeBytes)) {
-          entries.push(cached);
+        if (check.verified) {
+          const verifiedEntry: ArchivedAttachmentEntry = {
+            ...reusable,
+            ...(check.versionId ? { objectVersion: check.versionId } : {}),
+          };
+          this.rememberUploaded(cacheKey, verifiedEntry);
+          entries.push(verifiedEntry);
           continue;
         }
         this.uploaded.delete(cacheKey);
+      }
+
+      const attachments = this.getAttachments();
+      if (!attachments) {
+        throw new Error('Native AttachmentStore is required to sync referenced attachments');
       }
 
       const objectKey = joinObjectKey(
@@ -357,13 +377,16 @@ export class AttachmentSyncManager {
         throw new Error(`Attachment SHA-256 mismatch for '${id}'`);
       }
 
-      // Deduplicate in object storage by scoped content-addressed key + verified size before uploading.
-      const existingHead = await destination.transport.headObject({ key: objectKey, signal });
-      let objectVersion = existingHead.versionId;
-      const remoteMatches =
-        existingHead.exists &&
-        (existingHead.sizeBytes === undefined || existingHead.sizeBytes === bytes.byteLength);
-      if (!remoteMatches) {
+      // Deduplicate only if the remote object passes full checksum verification.
+      const existingCheck = await verifyStoredObjectChecksum(destination.transport, {
+        key: objectKey,
+        expectedSha256: digest,
+        expectedSizeBytes: bytes.byteLength,
+        signal,
+      });
+
+      let objectVersion = existingCheck.versionId;
+      if (!existingCheck.verified) {
         const put = await destination.transport.putObject({
           key: objectKey,
           body: bytes,
@@ -371,7 +394,18 @@ export class AttachmentSyncManager {
           sha256: digest,
           signal,
         });
-        objectVersion = put.versionId;
+        const uploadedCheck = await verifyStoredObjectChecksum(destination.transport, {
+          key: objectKey,
+          versionId: put.versionId,
+          expectedSha256: digest,
+          expectedSizeBytes: bytes.byteLength,
+          putSha256: put.sha256,
+          signal,
+        });
+        if (!uploadedCheck.verified) {
+          throw new Error(`Uploaded attachment failed checksum verification: '${objectKey}'`);
+        }
+        objectVersion = uploadedCheck.versionId ?? put.versionId;
       }
 
       const entry: ArchivedAttachmentEntry = {

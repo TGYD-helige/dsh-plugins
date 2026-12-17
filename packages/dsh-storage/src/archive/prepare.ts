@@ -2,26 +2,31 @@
  * Cold session preparation and verified whole-file restoration before a writer opens.
  *
  * Implements the Section 4 state table from Issue #136:
- * - Valid live or local session -> reuse locally with zero downloads.
- * - Local miss with committed archive -> whole-file download, SHA-256 verification,
- *   atomic installation (only if no live writer appeared), and native DSH reopen check.
- * - Proven new session -> allow native creation.
- * - Confirmed never archived with SQL history -> allow initial reconstruction via
- *   `withSessionSource` ONLY when complete, uncompacted, and verified against trusted records.
- * - Unknown archive status or transient download failure -> brief retry, then retryable error.
- * - Confirmed gap -> preserve readable data and refuse writes/pruning.
+ * - Valid live or local session -> reuse locally with zero downloads (only when it
+ *   belongs to the same scope and meets both archive and trusted write continuity).
+ * - Local miss (or stale local file) with committed archive -> whole-file download,
+ *   SHA-256 verification, pre-install revision/manifest recheck, backup-preserving
+ *   atomic installation, and native DSH reopen verification.
+ * - Proven new session -> requires explicit host attestation (`isKnownNewSession`),
+ *   never inferred from absent best-effort SQL mirror rows alone.
+ * - Confirmed never archived with SQL history -> dynamically loads `../persistence.js`
+ *   and allows initial reconstruction via `withSessionSource` ONLY when complete,
+ *   uncompacted, and verified event-by-event on reopen (quarantining failed imports
+ *   and recording `sql-seed` provenance for the first sync).
  */
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
-import { unlink } from 'node:fs/promises';
+import { readFile, unlink } from 'node:fs/promises';
 import { isAbsolute, relative, resolve } from 'node:path';
 import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session';
-import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence';
+import type {
+  SessionPersistence,
+  SessionPersistenceSnapshot,
+} from '@deepseek-ai/dsh-session-persistence';
 import { type BackendRouter, scopedSessionKey } from '../backend-router.js';
-import { withSessionSource } from '../persistence.js';
 import type { SessionArchiveRecord, StorageScope } from '../types.js';
-import { atomicWriteFile, sha256Hex } from './attachments.js';
+import { atomicWriteFile, extractAttachmentRefsFromEvent, sha256Hex } from './attachments.js';
 import type { ArchiveDestinationRouter } from './transport.js';
 
 export interface SqlReconstructionCandidate {
@@ -40,6 +45,17 @@ export interface PrepareSessionOptions {
   readonly scope?: StorageScope;
   /** Optional parent session ID to verify child ownership before restoring/continuing. */
   readonly expectedParentSessionId?: string;
+  /**
+   * Trusted write boundary supplied by the host (highest acknowledged event seq).
+   * If neither local nor archived data reaches `expectedMinSeq`, preparation returns
+   * `{ state: 'gap' }` rather than resuming with silent data loss.
+   */
+  readonly expectedMinSeq?: number;
+  /**
+   * Explicit host attestation that this session is brand new with no prior acknowledged writes.
+   * Absent best-effort SQL mirror rows alone cannot prove a new session.
+   */
+  readonly isKnownNewSession?: boolean;
   /** Optional SQL seed loader invoked only when confirmed never archived and locally absent. */
   readonly loadUnarchivedSqlSeed?: () => Promise<SqlReconstructionCandidate | undefined>;
   /** Number of retries for transient archive download failures (default 1). */
@@ -54,6 +70,23 @@ export type PrepareSessionResult =
   | { readonly state: 'reconstructed-from-sql' }
   | { readonly state: 'gap'; readonly reason: string };
 
+interface SharedPrepareOutcome {
+  readonly result: PrepareSessionResult;
+  readonly verifiedParent?: string;
+  readonly maxSeq: number;
+}
+
+function revisionsEqual(
+  a: SessionPersistenceSnapshot['revision'],
+  b: SessionPersistenceSnapshot['revision'],
+): boolean {
+  if (a === b) return true;
+  if (a && b && typeof (a as any).equals === 'function') {
+    return Boolean((a as any).equals(b));
+  }
+  return String(a) === String(b);
+}
+
 /** Resolve an archive relative path strictly inside `persistenceRoot`, rejecting traversal. */
 function resolveInstallPath(persistenceRoot: string, relativePath: string): string {
   const absRoot = resolve(persistenceRoot);
@@ -65,9 +98,43 @@ function resolveInstallPath(persistenceRoot: string, relativePath: string): stri
   return target;
 }
 
+function eventFingerprint(event: any): string {
+  const type = String(event?.type ?? '');
+  const seq = Number(event?.seq ?? -1);
+  const msgId =
+    type === 'user/message'
+      ? event?.data?.id
+      : type === 'assistant/message'
+        ? event?.data?.message?.id
+        : type === 'tool/result'
+          ? (event?.data?.message?.toolCallId ?? event?.data?.message?.source?.callId)
+          : undefined;
+  const attachmentIds = extractAttachmentRefsFromEvent(event)
+    .map((r) => `${r.kind}:${r.ref.attachmentId}`)
+    .join(',');
+  return `${seq}|${type}|${msgId ?? ''}|${attachmentIds}`;
+}
+
+function verifyTranscriptMatchesSeed(
+  reopened: readonly SessionEvent[],
+  expected: readonly SessionEvent[],
+): string | null {
+  if (reopened.length !== expected.length) {
+    return `Reconstructed event count mismatch: expected ${expected.length}, got ${reopened.length}`;
+  }
+  for (let i = 0; i < expected.length; i++) {
+    const actualFp = eventFingerprint(reopened[i]);
+    const expectedFp = eventFingerprint(expected[i]);
+    if (actualFp !== expectedFp) {
+      return `Reconstructed transcript mismatch at index ${i}: expected '${expectedFp}', got '${actualFp}'`;
+    }
+  }
+  return null;
+}
+
 export class SessionPreparer {
-  /** Coalesce concurrent preparations per `(scope, sessionId)`. */
-  private readonly inFlight = new Map<string, Promise<PrepareSessionResult>>();
+  /** Coalesce concurrent preparations per `(scope, sessionId)` while validating caller expectations individually. */
+  private readonly inFlight = new Map<string, Promise<SharedPrepareOutcome>>();
 
   constructor(
     private readonly deps: {
@@ -75,28 +142,65 @@ export class SessionPreparer {
       readonly destinationRouter: ArchiveDestinationRouter;
       readonly getPersistence: () => SessionPersistence | undefined;
       readonly persistenceRoot?: string;
+      readonly localOwners?: Map<string, StorageScope>;
+      readonly pendingSqlSeedProvenance?: Set<string>;
     },
   ) {}
 
-  prepareSession(
+  async prepareSession(
     sessionId: string,
     options?: PrepareSessionOptions,
   ): Promise<PrepareSessionResult> {
     const key = scopedSessionKey(options?.scope, sessionId);
-    const existing = this.inFlight.get(key);
-    if (existing) return existing;
+    let shared = this.inFlight.get(key);
+    if (!shared) {
+      const work = this.runPrepare(sessionId, options).finally(() => {
+        if (this.inFlight.get(key) === work) this.inFlight.delete(key);
+      });
+      this.inFlight.set(key, work);
+      shared = work;
+    }
 
-    const work = this.runPrepare(sessionId, options).finally(() => {
-      if (this.inFlight.get(key) === work) this.inFlight.delete(key);
-    });
-    this.inFlight.set(key, work);
-    return work;
+    const outcome = await shared;
+
+    // Validate caller-specific parent ownership independently for every caller (even coalesced ones).
+    if (options?.expectedParentSessionId !== undefined && outcome.result.state !== 'gap') {
+      if (outcome.verifiedParent !== options.expectedParentSessionId) {
+        throw new Error(
+          `Child session '${sessionId}' parent mismatch: expected '${options.expectedParentSessionId}', got '${outcome.verifiedParent ?? 'none'}'`,
+        );
+      }
+    }
+
+    // Validate caller-specific trusted write boundary independently for every caller.
+    if (
+      options?.expectedMinSeq !== undefined &&
+      outcome.result.state !== 'gap' &&
+      outcome.maxSeq < options.expectedMinSeq
+    ) {
+      return {
+        state: 'gap',
+        reason: `Prepared session '${sessionId}' reaches seq ${outcome.maxSeq}, behind trusted boundary seq ${options.expectedMinSeq}`,
+      };
+    }
+
+    return outcome.result;
+  }
+
+  private assertLocalScopeOwnership(sessionId: string, scope: StorageScope | undefined): void {
+    if (scope === undefined || !this.deps.localOwners) return;
+    const owner = this.deps.localOwners.get(sessionId);
+    if (owner !== undefined && owner !== scope) {
+      throw new Error(
+        `Local session '${sessionId}' belongs to a different storage scope; refusing cross-scope reuse`,
+      );
+    }
   }
 
   private async runPrepare(
     sessionId: string,
     options?: PrepareSessionOptions,
-  ): Promise<PrepareSessionResult> {
+  ): Promise<SharedPrepareOutcome> {
     const persistence = this.deps.getPersistence();
     if (!persistence) {
       throw new Error('SessionPersistence service is not available');
@@ -104,8 +208,11 @@ export class SessionPreparer {
 
     const scope = options?.scope;
     const archiveScope = scope ?? '';
+    const scopedKey = scopedSessionKey(scope, sessionId);
     const signal = options?.signal;
     signal?.throwIfAborted();
+
+    this.assertLocalScopeOwnership(sessionId, scope);
 
     // 1. Check local persistence first — warm/local hits never download from object storage.
     const localBefore = await persistence.stat(sessionId as any, { signal });
@@ -125,48 +232,47 @@ export class SessionPreparer {
       },
     );
 
-    // Verify child-parent ownership if caller specified an expected parent session.
-    if (options?.expectedParentSessionId !== undefined) {
-      const storedParent = sessionRow?.metadata?.['dsh-storage:parentSessionId'];
-      const localParent = (localBefore?.header as any)?.parentSession;
-      if (
-        (typeof storedParent === 'string' && storedParent !== options.expectedParentSessionId) ||
-        (typeof localParent === 'string' && localParent !== options.expectedParentSessionId)
-      ) {
-        throw new Error(
-          `Child session '${sessionId}' parent mismatch: expected '${options.expectedParentSessionId}'`,
-        );
-      }
-    }
-
+    const sqlParent =
+      typeof sessionRow?.metadata?.['dsh-storage:parentSessionId'] === 'string'
+        ? (sessionRow.metadata['dsh-storage:parentSessionId'] as string)
+        : undefined;
     const hasCommittedArchive = Boolean(archive && archive.revision > 0 && archive.objectKey);
 
     if (localBefore) {
-      // If a committed archive exists, check whether the local file is stale (behind archive.coveredSeq).
-      let localStale = false;
-      if (hasCommittedArchive && archive) {
-        const localHandle = await persistence.open(sessionId as any, 'read', { signal });
-        try {
-          const read = await localHandle.read(0, undefined, { signal });
-          const localMaxSeq = read.events.reduce(
-            (max, ev) => (typeof ev.seq === 'number' && ev.seq > max ? ev.seq : max),
-            -1,
-          );
-          if (localMaxSeq < archive.coveredSeq) {
-            localStale = true;
-          }
-        } finally {
-          await localHandle.close();
-        }
+      if (scope !== undefined) this.deps.localOwners?.set(sessionId, scope);
+      const localHandle = await persistence.open(sessionId as any, 'read', { signal });
+      let localMaxSeq = -1;
+      let localParent: string | undefined;
+      try {
+        localParent =
+          typeof (localHandle.header as any)?.parentSession === 'string'
+            ? ((localHandle.header as any).parentSession as string)
+            : undefined;
+        const read = await localHandle.read(0, undefined, { signal });
+        localMaxSeq = read.events.reduce(
+          (max, ev) => (typeof ev.seq === 'number' && ev.seq > max ? ev.seq : max),
+          -1,
+        );
+      } finally {
+        await localHandle.close();
       }
-      if (!localStale) {
-        // Valid, up-to-date local session exists: reuse it and never overwrite newer local state.
-        return { state: 'local-ready', archive };
+
+      const verifiedParent = localParent ?? sqlParent;
+      const isStaleBehindArchive = Boolean(
+        hasCommittedArchive && archive && localMaxSeq < archive.coveredSeq,
+      );
+
+      if (!isStaleBehindArchive) {
+        return {
+          result: { state: 'local-ready', archive },
+          verifiedParent,
+          maxSeq: localMaxSeq,
+        };
       }
     }
 
-    // 2. Local miss (or stale cached local file) with a committed archive ->
-    //    whole-file download, verify, atomic install, reopen & seq check.
+    // 2. Local miss (or stale local file) with a committed archive ->
+    //    whole-file download, verify, pre-install recheck, backup-preserving install, reopen check.
     if (hasCommittedArchive && archive) {
       if (!this.deps.persistenceRoot) {
         throw new Error('persistenceRoot is required to install restored archive files locally');
@@ -214,24 +320,74 @@ export class SessionPreparer {
         );
       }
 
-      // Recheck right before installation when recovering a local miss so a late download
-      // never overwrites a live writer that started concurrently.
-      if (!localBefore) {
-        const racedLocal = await persistence.stat(sessionId as any, { signal });
-        if (racedLocal) {
-          return { state: 'local-ready', archive };
+      // Recheck manifest revision and local state right before installing so a late download
+      // never overwrites a live writer or a newer revision.
+      this.assertLocalScopeOwnership(sessionId, scope);
+      const latestArchive = await this.deps.backendRouter.withBackend(scope, async (backend) =>
+        backend.readArchive?.(archiveScope, sessionId),
+      );
+      if (!latestArchive || latestArchive.revision !== archive.revision) {
+        throw new Error(
+          `Archive manifest revision changed during restore for '${sessionId}' (expected ${archive.revision})`,
+        );
+      }
+
+      const currentLocal = await persistence.stat(sessionId as any, { signal });
+      if (!localBefore && currentLocal) {
+        // A live writer materialized locally while we were downloading: reuse local, never overwrite.
+        const handle = await persistence.open(sessionId as any, 'read', { signal });
+        let currentMaxSeq = -1;
+        let currentParent: string | undefined;
+        try {
+          currentParent =
+            typeof (handle.header as any)?.parentSession === 'string'
+              ? ((handle.header as any).parentSession as string)
+              : undefined;
+          const read = await handle.read(0, undefined, { signal });
+          currentMaxSeq = read.events.reduce(
+            (max, ev) => (typeof ev.seq === 'number' && ev.seq > max ? ev.seq : max),
+            -1,
+          );
+        } finally {
+          await handle.close();
         }
+        return {
+          result: { state: 'local-ready', archive },
+          verifiedParent: currentParent ?? sqlParent,
+          maxSeq: currentMaxSeq,
+        };
+      }
+      if (
+        localBefore &&
+        (!currentLocal ||
+          !revisionsEqual(localBefore.revision, currentLocal.revision) ||
+          localBefore.sizeBytes !== currentLocal.sizeBytes)
+      ) {
+        throw new Error(
+          `Local session '${sessionId}' changed during archive download; aborting replacement`,
+        );
       }
 
       const targetPath = resolveInstallPath(this.deps.persistenceRoot, archive.relativePath);
+      const previousBackup =
+        localBefore && currentLocal?.location?.path === targetPath
+          ? new Uint8Array(await readFile(targetPath))
+          : undefined;
+
       await atomicWriteFile(targetPath, bytes);
 
-      // Reopen through DSH to verify the installed artifact, events, coveredSeq, and parent ownership.
+      // Reopen through DSH to verify the installed artifact, events, and coveredSeq.
+      let restoredMaxSeq = -1;
+      let restoredParent: string | undefined;
       try {
         const handle = await persistence.open(sessionId as any, 'read', { signal });
         try {
+          restoredParent =
+            typeof (handle.header as any)?.parentSession === 'string'
+              ? ((handle.header as any).parentSession as string)
+              : undefined;
           const read = await handle.read(0, undefined, { signal });
-          const restoredMaxSeq = read.events.reduce(
+          restoredMaxSeq = read.events.reduce(
             (max, ev) => (typeof ev.seq === 'number' && ev.seq > max ? ev.seq : max),
             -1,
           );
@@ -240,85 +396,146 @@ export class SessionPreparer {
               `Restored archive log for '${sessionId}' only reaches seq ${restoredMaxSeq}, expected >= ${archive.coveredSeq}`,
             );
           }
-          if (
-            options?.expectedParentSessionId !== undefined &&
-            (handle.header as any)?.parentSession !== options.expectedParentSessionId
-          ) {
-            throw new Error(
-              `Restored child session '${sessionId}' parent mismatch: expected '${options.expectedParentSessionId}'`,
-            );
-          }
         } finally {
           await handle.close();
         }
       } catch (error) {
-        // Never leave an unverified or corrupt file on disk after failed reopen check.
-        await unlink(targetPath).catch(() => {});
+        // Restore prior local file if one existed; otherwise unlink the unverified file.
+        if (previousBackup) {
+          await atomicWriteFile(targetPath, previousBackup).catch(() => {});
+        } else {
+          await unlink(targetPath).catch(() => {});
+        }
         throw error;
       }
 
-      return { state: 'restored-from-archive', archive };
+      if (scope !== undefined) this.deps.localOwners?.set(sessionId, scope);
+      return {
+        result: { state: 'restored-from-archive', archive },
+        verifiedParent: restoredParent ?? sqlParent,
+        maxSeq: restoredMaxSeq,
+      };
     }
 
     if (archive && archive.status === 'blocked') {
       return {
-        state: 'gap',
-        reason: archive.blockedReason ?? 'Session archive is in blocked state',
+        result: {
+          state: 'gap',
+          reason: archive.blockedReason ?? 'Session archive is in blocked state',
+        },
+        verifiedParent: sqlParent,
+        maxSeq: -1,
       };
     }
 
     // 3. Confirmed never archived (`archive === null`) and local miss.
-    if (!sessionRow && !options?.loadUnarchivedSqlSeed) {
-      return { state: 'new-session' };
-    }
-
-    if (!options?.loadUnarchivedSqlSeed) {
-      return {
-        state: 'gap',
-        reason:
-          'SQL history exists without an archive and no verified SQL reconstruction loader was supplied',
-      };
-    }
-
-    const candidate = await options.loadUnarchivedSqlSeed();
-    if (!candidate) {
-      return sessionRow
-        ? {
-            state: 'gap',
-            reason: 'SQL session row exists but reconstruction returned no complete log',
-          }
-        : { state: 'new-session' };
-    }
-
-    if (!candidate.verifiedComplete) {
-      return {
-        state: 'gap',
-        reason:
-          candidate.gapReason ??
-          'SQL projection is incomplete or compacted; refusing reconstruction',
-      };
-    }
-
-    // Reconstruct through native dsh-storage/persistence + withSessionSource and verify via reopen.
-    await withSessionSource(
-      sessionId as any,
-      async () => ({ header: candidate.header, events: candidate.events }),
-      () => persistence.stat(sessionId as any, { signal }),
-    );
-
-    const verifyHandle = await persistence.open(sessionId as any, 'read', { signal });
-    try {
-      const read = await verifyHandle.read(0, undefined, { signal });
-      if (read.events.length !== candidate.events.length) {
+    if (options?.loadUnarchivedSqlSeed) {
+      const candidate = await options.loadUnarchivedSqlSeed();
+      if (!candidate) {
+        if (options.isKnownNewSession && !sessionRow) {
+          return { result: { state: 'new-session' }, verifiedParent: sqlParent, maxSeq: -1 };
+        }
         return {
-          state: 'gap',
-          reason: `Reconstructed event count mismatch: expected ${candidate.events.length}, got ${read.events.length}`,
+          result: {
+            state: 'gap',
+            reason:
+              'Confirmed unarchived session has no verified SQL seed and no new-session attestation',
+          },
+          verifiedParent: sqlParent,
+          maxSeq: -1,
         };
       }
-    } finally {
-      await verifyHandle.close();
+
+      if (!candidate.verifiedComplete) {
+        return {
+          result: {
+            state: 'gap',
+            reason:
+              candidate.gapReason ??
+              'SQL projection is incomplete or compacted; refusing reconstruction',
+          },
+          verifiedParent:
+            typeof (candidate.header as any)?.parentSession === 'string'
+              ? ((candidate.header as any).parentSession as string)
+              : sqlParent,
+          maxSeq: -1,
+        };
+      }
+
+      // Lazy-load `../persistence.js` so SQL-only installations without optional persistence peers
+      // never fail when importing `@amaster.ai/dsh-storage`.
+      const { withSessionSource } = await import('../persistence.js');
+      await withSessionSource(
+        sessionId as any,
+        async () => ({ header: candidate.header, events: candidate.events }),
+        () => persistence.stat(sessionId as any, { signal }),
+      );
+
+      // Reopen and verify transcript fidelity; quarantine (remove) failed imports so retries
+      // never treat a broken seed as `local-ready`.
+      const importedStat = await persistence.stat(sessionId as any, { signal });
+      let seedMaxSeq = -1;
+      let seedParent: string | undefined;
+      try {
+        const verifyHandle = await persistence.open(sessionId as any, 'read', { signal });
+        try {
+          seedParent =
+            typeof (verifyHandle.header as any)?.parentSession === 'string'
+              ? ((verifyHandle.header as any).parentSession as string)
+              : undefined;
+          const read = await verifyHandle.read(0, undefined, { signal });
+          const mismatch = verifyTranscriptMatchesSeed(read.events, candidate.events);
+          if (mismatch) {
+            if (importedStat?.location?.path) {
+              await unlink(importedStat.location.path).catch(() => {});
+            }
+            return {
+              result: { state: 'gap', reason: mismatch },
+              verifiedParent: seedParent ?? sqlParent,
+              maxSeq: -1,
+            };
+          }
+          seedMaxSeq = read.events.reduce(
+            (max, ev) => (typeof ev.seq === 'number' && ev.seq > max ? ev.seq : max),
+            -1,
+          );
+        } finally {
+          await verifyHandle.close();
+        }
+      } catch (error) {
+        if (importedStat?.location?.path) {
+          await unlink(importedStat.location.path).catch(() => {});
+        }
+        throw error;
+      }
+
+      if (scope !== undefined) this.deps.localOwners?.set(sessionId, scope);
+      this.deps.pendingSqlSeedProvenance?.add(scopedKey);
+      return {
+        result: { state: 'reconstructed-from-sql' },
+        verifiedParent: seedParent ?? sqlParent,
+        maxSeq: seedMaxSeq,
+      };
     }
 
-    return { state: 'reconstructed-from-sql' };
+    // Absent best-effort SQL mirror rows alone cannot prove a new session; require explicit host attestation.
+    if (options?.isKnownNewSession === true && !sessionRow) {
+      if (scope !== undefined) this.deps.localOwners?.set(sessionId, scope);
+      return {
+        result: { state: 'new-session' },
+        verifiedParent: options.expectedParentSessionId,
+        maxSeq: -1,
+      };
+    }
+
+    return {
+      result: {
+        state: 'gap',
+        reason:
+          'Session continuity cannot be established without a committed archive, verified SQL seed, or host new-session attestation',
+      },
+      verifiedParent: sqlParent,
+      maxSeq: -1,
+    };
   }
 }
