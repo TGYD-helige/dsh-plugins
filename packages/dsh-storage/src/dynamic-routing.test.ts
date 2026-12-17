@@ -245,11 +245,12 @@ describe('dsh-storage dynamic database resolution', () => {
     expect(errorSpy).toHaveBeenCalled();
   });
 
-  it('routes child sessions through their authorized parent and rejects cross-scope or ambiguous parentage', async () => {
+  it('requires host confirmation for child sessions and fails closed for delayed children with overlapping parent IDs', async () => {
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     const backendA = createMockBackend('tenant-a');
     const backendB = createMockBackend('tenant-b');
     const resolver: DshStorageResolverService = {
+      resolveSessionScope: (session: any) => session?.confirmedScope,
       leaseBackend: vi.fn(async (scope) => {
         if (scope === 'scope-a') return { backend: backendA, release: vi.fn() };
         if (scope === 'scope-b') return { backend: backendB, release: vi.fn() };
@@ -260,57 +261,118 @@ describe('dsh-storage dynamic database resolution', () => {
     apply(ctx, dynamicOnlyConfig);
 
     const service = ctx.get('dshStorage')!;
-    const parentA = { id: 'parent-1', header: { createdAt: 100 } };
+    const parentA = { id: 'p', header: { createdAt: 100 } };
+    const parentB = { id: 'p', header: { createdAt: 200 } };
     service.bindSession(parentA, 'scope-a');
+    service.bindSession(parentB, 'scope-b');
 
-    // Unbound child inherits unique authorized parent's scope.
-    const childA = { id: 'child-1', header: { parentSession: 'parent-1', createdAt: 101 } };
-    ctx.emit('session/event', childA as any, userEvent('child msg') as any);
-    await ctx.parallel('session/flush', childA as any);
+    // Dispose parent B so only parent A remains active with ID 'p'.
+    ctx.emit('session/disposed', parentB as any);
+    await ctx.parallel('session/flush', parentB as any);
 
-    expect(backendA.messages.has('child-1\0m1')).toBe(true);
-    expect(backendA.sessions.get('child-1')?.metadata?.['dsh-storage:parentSessionId']).toBe(
-      'parent-1',
-    );
-    expect(backendB.messages.size).toBe(0);
-
-    // Child explicitly bound to a conflicting scope than its unique parent must fail closed,
-    // and must never authorize grandchildren into the conflicting scope.
-    const rogueChild = { id: 'child-rogue', header: { parentSession: 'parent-1' } };
-    service.bindSession(rogueChild, 'scope-b');
-    ctx.emit('session/event', rogueChild as any, userEvent('rogue') as any);
-    const grandchild = { id: 'grandchild-1', header: { parentSession: 'child-rogue' } };
-    ctx.emit('session/event', grandchild as any, userEvent('grandchild') as any);
-    await Promise.all([
-      ctx.parallel('session/flush', rogueChild as any),
-      ctx.parallel('session/flush', grandchild as any),
-    ]);
-    expect(backendB.messages.has('child-rogue\0m1')).toBe(false);
-    expect(backendB.messages.has('grandchild-1\0m1')).toBe(false);
+    // Delayed unseen child of B arrives with no binding and undefined resolver result:
+    // must fail closed and NEVER be inferred into A's database.
+    const delayedUnboundChildB = { id: 'child-b-delayed', header: { parentSession: 'p' } };
+    ctx.emit('session/event', delayedUnboundChildB as any, userEvent('from-b') as any);
+    await ctx.parallel('session/flush', delayedUnboundChildB as any);
+    expect(backendA.messages.has('child-b-delayed\0m1')).toBe(false);
+    expect(backendB.messages.has('child-b-delayed\0m1')).toBe(false);
+    expect(service.getSessionScope(delayedUnboundChildB)).toBeUndefined();
     expect(errorSpy).toHaveBeenCalled();
 
-    // When two scopes have the same parent ID, an unbound child is ambiguous and must fail closed,
-    // and a child bound to a third unrelated scope must also fail closed.
-    const parentB = { id: 'parent-1', header: { createdAt: 200 } };
-    service.bindSession(parentB, 'scope-b');
-    const ambiguousChild = { id: 'child-ambig', header: { parentSession: 'parent-1' } };
-    ctx.emit('session/event', ambiguousChild as any, userEvent('ambig') as any);
-    const thirdTenantChild = { id: 'child-c', header: { parentSession: 'parent-1' } };
-    service.bindSession(thirdTenantChild, 'scope-c');
-    ctx.emit('session/event', thirdTenantChild as any, userEvent('third') as any);
-    await Promise.all([
-      ctx.parallel('session/flush', ambiguousChild as any),
-      ctx.parallel('session/flush', thirdTenantChild as any),
-    ]);
-    expect(backendA.messages.has('child-ambig\0m1')).toBe(false);
-    expect(backendB.messages.has('child-ambig\0m1')).toBe(false);
-    expect(resolver.leaseBackend).not.toHaveBeenCalledWith('scope-c');
+    // Once the host confirms child B's scope via bindSession or resolveSessionScope, it routes to B.
+    const confirmedChildB = {
+      id: 'child-b-confirmed',
+      header: { parentSession: 'p', createdAt: 201 },
+      confirmedScope: 'scope-b',
+    };
+    ctx.emit('session/event', confirmedChildB as any, userEvent('confirmed-b') as any);
+    await ctx.parallel('session/flush', confirmedChildB as any);
+    expect(backendB.messages.has('child-b-confirmed\0m1')).toBe(true);
+    expect(
+      backendB.sessions.get('child-b-confirmed')?.metadata?.['dsh-storage:parentSessionId'],
+    ).toBe('p');
+    expect(backendA.messages.has('child-b-confirmed\0m1')).toBe(false);
   });
 
-  it('coalesces concurrent lease acquisition per scope and supports rotation after release', async () => {
+  it('revokes live authorization synchronously on disposal while earlier blocked writes still drain and clean up', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const backendA = createMockBackend('tenant-a');
+    const backendB = createMockBackend('tenant-b');
+    let unblockWriteA!: () => void;
+    const writeBlockedA = new Promise<void>((resolve) => {
+      unblockWriteA = resolve;
+    });
+    let markWriteStartedA!: () => void;
+    const writeStartedA = new Promise<void>((resolve) => {
+      markWriteStartedA = resolve;
+    });
+    const originalUpsertA = backendA.upsertEvent.getMockImplementation()!;
+    backendA.upsertEvent.mockImplementationOnce(async (msg, sess) => {
+      markWriteStartedA();
+      await writeBlockedA;
+      await originalUpsertA(msg, sess);
+    });
+
+    const releaseA = vi.fn(async () => {});
+    const releaseB = vi.fn(async () => {});
+    const resolver: DshStorageResolverService = {
+      leaseBackend: vi.fn(async (scope) => {
+        if (scope === 'scope-a') return { backend: backendA, release: releaseA };
+        if (scope === 'scope-b') return { backend: backendB, release: releaseB };
+        return null;
+      }),
+    };
+    ctx.provide('dshStorageResolver', resolver);
+    apply(ctx, dynamicOnlyConfig);
+
+    const service = ctx.get('dshStorage')!;
+    const parentA = { id: 'p-shared' };
+    service.bindSession(parentA, 'scope-a');
+    ctx.emit('session/event', parentA as any, userEvent('a-blocked', 'm1') as any);
+    await writeStartedA;
+
+    // Dispose parentA while its write is still blocked.
+    ctx.emit('session/disposed', parentA as any);
+
+    // Before releasing the blocked write: live binding is already gone synchronously.
+    expect(service.getSessionScope(parentA)).toBeUndefined();
+    ctx.emit('session/event', parentA as any, userEvent('after-dispose', 'm2') as any);
+    expect(errorSpy).toHaveBeenCalled();
+
+    // Binding a new parent with the same ID in scope B works cleanly while A drains.
+    const parentB = { id: 'p-shared' };
+    service.bindSession(parentB, 'scope-b');
+    ctx.emit('session/event', parentB as any, userEvent('b-live', 'm3') as any);
+    await ctx.parallel('session/flush', parentB as any);
+    expect(backendB.messages.has('p-shared\0m3')).toBe(true);
+    expect(releaseB).toHaveBeenCalledTimes(1);
+
+    // Release the blocked write for A; flush drains it and ordered disposal clears caches.
+    unblockWriteA();
+    await ctx.parallel('session/flush', parentA as any);
+    expect(backendA.messages.has('p-shared\0m1')).toBe(true);
+    expect(backendA.messages.has('p-shared\0m2')).toBe(false);
+    expect(releaseA).toHaveBeenCalledTimes(1);
+  });
+
+  it('coalesces concurrent lease acquisition, preserves totals on credential rotation, and re-seeds on logical target switch', async () => {
     const backendV1 = createMockBackend('v1');
+    const backendV1Rotated = createMockBackend('v1-rotated');
     const backendV2 = createMockBackend('v2');
+    // Seed db-v2 with existing session totals & metadata to prove cache does not clobber it.
+    backendV2.sessions.set('s1', {
+      sessionId: 's1',
+      title: 'existing-in-v2',
+      messageCount: 10,
+      totalTokens: 500,
+      firstMessageAt: new Date(1600000000000),
+      lastMessageAt: new Date(1600000001000),
+      metadata: { existingV2: true },
+    });
+
     const releaseV1 = vi.fn(async () => {});
+    const releaseV1Rotated = vi.fn(async () => {});
     const releaseV2 = vi.fn(async () => {});
     let leaseCount = 0;
 
@@ -323,6 +385,11 @@ describe('dsh-storage dynamic database resolution', () => {
       leaseBackend: vi.fn(async () => {
         leaseCount++;
         if (leaseCount === 1) return firstLeasePromise;
+        if (leaseCount === 2) {
+          // Same logical database targetId ('db-v1') with rotated backend/credentials.
+          return { backend: backendV1Rotated, targetId: 'db-v1', release: releaseV1Rotated };
+        }
+        // Different logical database targetId ('db-v2').
         return { backend: backendV2, targetId: 'db-v2', release: releaseV2 };
       }),
     };
@@ -351,12 +418,21 @@ describe('dsh-storage dynamic database resolution', () => {
     expect(backendV1.upsertEvent).toHaveBeenCalledTimes(2);
     expect(releaseV1).toHaveBeenCalledTimes(1);
 
-    // After release, a new event acquires a fresh lease (credential rotation / new pool).
+    // Same logical targetId after credential rotation keeps accumulating from cached state.
     ctx.emit('session/event', s1 as any, userEvent('after-rotation', 'm3') as any);
     await ctx.parallel('session/flush', s1 as any);
-
     expect(resolver.leaseBackend).toHaveBeenCalledTimes(2);
-    expect(backendV2.upsertEvent).toHaveBeenCalledTimes(1);
+    expect(backendV1Rotated.sessions.get('s1')?.messageCount).toBe(2);
+    expect(releaseV1Rotated).toHaveBeenCalledTimes(1);
+
+    // Switching to a different logical targetId ('db-v2') discards db-v1 cache and re-seeds from db-v2.
+    ctx.emit('session/event', s1 as any, userEvent('on-v2', 'm4') as any);
+    await ctx.parallel('session/flush', s1 as any);
+    expect(resolver.leaseBackend).toHaveBeenCalledTimes(3);
+    expect(backendV2.readSession).toHaveBeenCalledWith('s1');
+    expect(backendV2.sessions.get('s1')?.messageCount).toBe(11);
+    expect(backendV2.sessions.get('s1')?.totalTokens).toBe(500);
+    expect(backendV2.sessions.get('s1')?.metadata?.existingV2).toBe(true);
     expect(releaseV2).toHaveBeenCalledTimes(1);
   });
 
@@ -666,13 +742,23 @@ describe('dsh-storage dynamic database resolution', () => {
     expect(errorSpy).toHaveBeenCalled();
   });
 
-  it('does not pin rejected resolveSessionScope results or let rejected disposal evict live state', async () => {
-    vi.spyOn(console, 'error').mockImplementation(() => {});
+  it('blocks resolver fallback after unbind and rejects moving a session with queued writes to another scope', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     const backendA = createMockBackend('tenant-a');
     const backendB = createMockBackend('tenant-b');
-    let resolverReturns: string | undefined = 'scope-b';
+    let releaseWriteA!: () => void;
+    const writeBlockedA = new Promise<void>((resolve) => {
+      releaseWriteA = resolve;
+    });
+    const originalUpsertA = backendA.upsertEvent.getMockImplementation()!;
+    backendA.upsertEvent.mockImplementationOnce(async (msg, sess) => {
+      await writeBlockedA;
+      await originalUpsertA(msg, sess);
+    });
+
     const resolver: DshStorageResolverService = {
-      resolveSessionScope: () => resolverReturns,
+      // Resolver always returns scope-a, even after host calls unbind().
+      resolveSessionScope: () => 'scope-a',
       leaseBackend: vi.fn(async (scope) => {
         if (scope === 'scope-a') return { backend: backendA, release: vi.fn() };
         if (scope === 'scope-b') return { backend: backendB, release: vi.fn() };
@@ -683,45 +769,38 @@ describe('dsh-storage dynamic database resolution', () => {
     apply(ctx, dynamicOnlyConfig);
 
     const service = ctx.get('dshStorage')!;
-    const parentA = { id: 'p-1' };
-    service.bindSession(parentA, 'scope-a');
+    const session = { id: 's-revoked' };
+    const unbind = service.bindSession(session, 'scope-a');
 
-    // Legitimate live session in scope-b with id 'shared-live'.
-    const liveB = { id: 'shared-live' };
-    service.bindSession(liveB, 'scope-b');
-    ctx.emit('session/event', liveB as any, userEvent('live-1', 'm1') as any);
-    await ctx.parallel('session/flush', liveB as any);
-    expect(backendB.sessions.get('shared-live')?.messageCount).toBe(1);
+    ctx.emit('session/event', session as any, userEvent('queued-a', 'm1') as any);
+    unbind();
 
-    // Unbound conflicting child resolved to scope-b via resolveSessionScope must not be pinned.
-    const rejectedChild = { id: 'child-rejected', header: { parentSession: 'p-1' } };
-    ctx.emit('session/event', rejectedChild as any, userEvent('blocked', 'm-blocked') as any);
-    expect(service.getSessionScope(rejectedChild)).toBeUndefined();
+    // Even though resolveSessionScope() still returns 'scope-a', revoked session must not write.
+    ctx.emit('session/event', session as any, userEvent('blocked-after-unbind', 'm2') as any);
+    expect(errorSpy).toHaveBeenCalled();
 
-    // Even after parentA disposes and ambient resolver clears, rejectedChild stays unpinned.
-    ctx.emit('session/disposed', parentA as any);
-    await ctx.parallel('session/flush', parentA as any);
-    resolverReturns = undefined;
-    ctx.emit(
-      'session/event',
-      rejectedChild as any,
-      userEvent('still-blocked', 'm-blocked-2') as any,
-    );
-    await ctx.parallel('session/flush', rejectedChild as any);
-    expect(backendB.messages.has('child-rejected\0m-blocked-2')).toBe(false);
+    // Moving the same session object to scope-b while scope-a owns its queued writes must throw.
+    expect(() => service.bindSession(session, 'scope-b')).toThrow(/different/i);
 
-    // Bound-but-rejected session with same id as liveB must not evict liveB's state on disposal.
-    const parentA2 = { id: 'p-2' };
-    service.bindSession(parentA2, 'scope-a');
-    const conflictingTwin = { id: 'shared-live', header: { parentSession: 'p-2' } };
-    service.bindSession(conflictingTwin, 'scope-b');
-    ctx.emit('session/event', conflictingTwin as any, userEvent('nope', 'm-nope') as any);
-    ctx.emit('session/disposed', conflictingTwin as any);
+    // Flush still awaits scope-a's blocked write.
+    let flushed = false;
+    const flushPromise = ctx.parallel('session/flush', session as any).then(() => {
+      flushed = true;
+    });
+    await Promise.resolve();
+    expect(flushed).toBe(false);
 
-    // liveB continues accumulating without re-seeding or losing its live accumulator.
-    ctx.emit('session/event', liveB as any, userEvent('live-2', 'm2') as any);
-    await ctx.parallel('session/flush', liveB as any);
-    expect(backendB.sessions.get('shared-live')?.messageCount).toBe(2);
-    expect(backendB.readSession).toHaveBeenCalledTimes(1);
+    releaseWriteA();
+    await flushPromise;
+    expect(flushed).toBe(true);
+    expect(backendA.messages.has('s-revoked\0m1')).toBe(true);
+    expect(backendA.messages.has('s-revoked\0m2')).toBe(false);
+    expect(backendB.messages.size).toBe(0);
+
+    // Re-binding explicitly to the same scope restores permission.
+    service.bindSession(session, 'scope-a');
+    ctx.emit('session/event', session as any, userEvent('reauthorized', 'm3') as any);
+    await ctx.parallel('session/flush', session as any);
+    expect(backendA.messages.has('s-revoked\0m3')).toBe(true);
   });
 });

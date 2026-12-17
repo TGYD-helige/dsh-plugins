@@ -120,7 +120,7 @@ ctx.provide('dshStorageResolver', {
 } satisfies DshStorageResolverService);
 ```
 
-Before a live session emits its first event, bind its opaque, stable scope via `ctx.get('dshStorage').bindSession(session, scope)` (or implement `resolveSessionScope(session)` on the resolver). Subagent child sessions inherit the scope of their uniquely bound parent session; conflicting or ambiguous parentage fails closed.
+Before a live session (including a subagent child session) emits its first event, bind its opaque, stable scope via `ctx.get('dshStorage').bindSession(session, scope)` (or implement `resolveSessionScope(session)` on the resolver). Child sessions are never inferred from `parentSession` IDs alone because IDs may overlap across scopes; unresolved sessions fail closed.
 
 - **Isolation**: pending queues, rollups, tool-call caches, and tool-result batches are keyed by `(scope, sessionId)`. Two scopes with overlapping session or tool IDs never share state.
 - **Fail closed**: when `dshStorageResolver` is present, unresolved scopes or failed leases are logged and skipped — writes never fall back to a static default database.

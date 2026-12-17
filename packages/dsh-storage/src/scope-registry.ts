@@ -1,13 +1,15 @@
 /**
  * Tracks authorized storage scopes for live Session instances in dynamic mode.
  *
- * Separates two lifetimes:
- * - Authorization (`boundScopes`): controls whether new `session/event` writes
- *   are admitted. Cleared immediately by `unbind()`.
- * - Queued ownership (`queuedScopes`): remembers the scope that admitted work
- *   for a live Session so `session/flush` and `session/disposed` can always drain
- *   and clean up even after `unbind()` or transient `resolveSessionScope` expiry,
- *   without ever re-registering a disposed session.
+ * Separates three per-session states without retaining strong references:
+ * - `boundScopes`: live authorization for admitting new `session/event` writes.
+ *   Removed synchronously on `unbind()` or `session/disposed`.
+ * - `revokedSessions`: remembers explicit `unbind()` or `session/disposed` so
+ *   `resolveSessionScope()` fallback cannot silently re-authorize a revoked session.
+ * - `queuedScopes`: remembers the single scope that admitted queued work for a
+ *   live Session so `session/flush` and ordered `session/disposed` cleanup always
+ *   drain the right queue, and prevents moving a session with queued work to a
+ *   different scope.
  */
 
 import { normalizeScope } from './backend-router.js';
@@ -16,7 +18,7 @@ import type { DshStorageResolverService, StorageScope } from './types.js';
 export class SessionScopeRegistry {
   private readonly boundScopes = new WeakMap<object, StorageScope>();
   private readonly queuedScopes = new WeakMap<object, StorageScope>();
-  private readonly activeBySessionId = new Map<string, Map<StorageScope, Set<object>>>();
+  private readonly revokedSessions = new WeakSet<object>();
 
   constructor(
     private readonly isDynamic: boolean,
@@ -26,21 +28,23 @@ export class SessionScopeRegistry {
   bind(session: object, scope: StorageScope): () => void {
     const validScope = normalizeScope(scope);
     if (!validScope) throw new Error('Storage scope must be a non-empty string');
-    const existing = this.boundScopes.get(session);
-    if (existing !== undefined && existing !== validScope) {
+
+    const existingBound = this.boundScopes.get(session);
+    if (existingBound !== undefined && existingBound !== validScope) {
       throw new Error('Session is already bound to a different storage scope');
     }
-    this.boundScopes.set(session, validScope);
-    // Register in active parent index only when dynamic and not conflicting with an
-    // already-active parent scope, so a rejected child can never authorize grandchildren.
-    if (this.isDynamic && !this.hasParentConflict(session, validScope)) {
-      this.registerActive(session, validScope);
+    const existingQueued = this.queuedScopes.get(session);
+    if (existingQueued !== undefined && existingQueued !== validScope) {
+      throw new Error('Session has queued writes under a different storage scope');
     }
+
+    this.revokedSessions.delete(session);
+    this.boundScopes.set(session, validScope);
     return () => {
       if (this.boundScopes.get(session) === validScope) {
         this.boundScopes.delete(session);
+        this.revokedSessions.add(session);
       }
-      this.unregisterActive(session, validScope);
     };
   }
 
@@ -50,11 +54,13 @@ export class SessionScopeRegistry {
 
   /**
    * Resolve and authorize the scope for an incoming `session/event`.
-   * Pins the resolved scope on the session and records `queuedScopes` so later
-   * flush/disposal callbacks remain deterministic.
+   * Child sessions are never inferred from `parentSession` IDs alone because IDs
+   * can overlap across scopes; the host must confirm the scope via `bindSession`
+   * or `resolveSessionScope`.
    */
   resolveForEvent(session: unknown): StorageScope | undefined {
     if (!this.isDynamic || !session || typeof session !== 'object') return undefined;
+    if (this.revokedSessions.has(session)) return undefined;
 
     let scope = this.boundScopes.get(session);
     if (!scope && typeof this.resolver?.resolveSessionScope === 'function') {
@@ -64,101 +70,45 @@ export class SessionScopeRegistry {
         console.error('[dsh-storage] scope resolver error:', error);
         return undefined;
       }
-    }
-
-    const parentId = this.parentIdOf(session);
-    const parentScopes = parentId ? this.activeBySessionId.get(parentId) : undefined;
-
-    if (scope) {
-      if (parentScopes && parentScopes.size > 0 && !parentScopes.has(scope)) {
+      if (!scope) return undefined;
+      const existingQueued = this.queuedScopes.get(session);
+      if (existingQueued !== undefined && existingQueued !== scope) {
         console.error(
-          '[dsh-storage] child session scope conflicts with authorized parent scope:',
+          '[dsh-storage] resolved scope conflicts with queued session scope:',
           (session as { id?: unknown }).id,
         );
-        this.unregisterActive(session, scope);
         return undefined;
       }
       this.boundScopes.set(session, scope);
-      this.registerActive(session, scope);
-      this.queuedScopes.set(session, scope);
-      return scope;
     }
 
-    if (parentId) {
-      if (parentScopes && parentScopes.size === 1) {
-        const inherited = parentScopes.keys().next().value as StorageScope;
-        this.boundScopes.set(session, inherited);
-        this.registerActive(session, inherited);
-        this.queuedScopes.set(session, inherited);
-        return inherited;
-      }
-      if (parentScopes && parentScopes.size > 1) {
-        console.error(
-          '[dsh-storage] ambiguous parent scope for child session:',
-          (session as { id?: unknown }).id,
-        );
-        return undefined;
-      }
-    }
-
-    return undefined;
+    if (!scope) return undefined;
+    this.queuedScopes.set(session, scope);
+    return scope;
   }
 
-  /** Read-only lookup for `session/flush` and `session/disposed` — never mutates active indexes. */
+  /** Read-only lookup for `session/flush`. */
   lookupQueuedScope(session: unknown): StorageScope | undefined {
     if (!this.isDynamic || !session || typeof session !== 'object') return undefined;
     return this.queuedScopes.get(session);
   }
 
-  /** Remove all strong active references for a disposed session, even if it was unbound or conflicted. */
-  markDisposed(session: unknown, scope?: StorageScope): void {
-    if (!session || typeof session !== 'object') return;
-    if (scope) this.unregisterActive(session, scope);
-    const bound = this.boundScopes.get(session);
-    if (bound) this.unregisterActive(session, bound);
-    this.queuedScopes.delete(session);
+  /**
+   * Synchronously revoke live authorization on `session/disposed` and return the
+   * captured queued scope (if any) so ordered cache cleanup can run in its chain.
+   */
+  revokeOnDispose(session: unknown): StorageScope | undefined {
+    if (!this.isDynamic || !session || typeof session !== 'object') return undefined;
+    this.boundScopes.delete(session);
+    this.revokedSessions.add(session);
+    return this.queuedScopes.get(session);
   }
 
-  clear(): void {
-    this.activeBySessionId.clear();
-  }
-
-  private parentIdOf(session: object): string | undefined {
-    const parent = (session as { header?: { parentSession?: unknown } }).header?.parentSession;
-    return typeof parent === 'string' && parent ? parent : undefined;
-  }
-
-  private hasParentConflict(session: object, scope: StorageScope): boolean {
-    const parentId = this.parentIdOf(session);
-    if (!parentId) return false;
-    const parentScopes = this.activeBySessionId.get(parentId);
-    return Boolean(parentScopes && parentScopes.size > 0 && !parentScopes.has(scope));
-  }
-
-  private registerActive(session: object, scope: StorageScope): void {
-    const id = (session as { id?: unknown }).id;
-    if (typeof id !== 'string' || !id) return;
-    let byScope = this.activeBySessionId.get(id);
-    if (!byScope) {
-      byScope = new Map();
-      this.activeBySessionId.set(id, byScope);
+  /** Clear queued ownership once the ordered disposal task completes. */
+  clearQueuedScope(session: unknown, scope: StorageScope | undefined): void {
+    if (!session || typeof session !== 'object' || !scope) return;
+    if (this.queuedScopes.get(session) === scope) {
+      this.queuedScopes.delete(session);
     }
-    let members = byScope.get(scope);
-    if (!members) {
-      members = new Set();
-      byScope.set(scope, members);
-    }
-    members.add(session);
-  }
-
-  private unregisterActive(session: object, scope: StorageScope): void {
-    const id = (session as { id?: unknown }).id;
-    if (typeof id !== 'string' || !id) return;
-    const byScope = this.activeBySessionId.get(id);
-    const members = byScope?.get(scope);
-    if (!members) return;
-    members.delete(session);
-    if (members.size === 0) byScope?.delete(scope);
-    if (byScope && byScope.size === 0) this.activeBySessionId.delete(id);
   }
 }

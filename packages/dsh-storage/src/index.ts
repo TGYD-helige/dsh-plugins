@@ -108,6 +108,12 @@ interface SessionAccum {
    * other writers' fields survive).
    */
   usageSample?: { key: string; input: number; output: number };
+  /**
+   * Logical database target that supplied this cached rollup (dynamic mode).
+   * If a subsequent lease points to a different targetId, cached totals and
+   * tool-call mappings are discarded and re-seeded from the new database.
+   */
+  targetId?: string;
 }
 
 /** Metadata key for our usage bookkeeping — namespaced so other writers' fields never collide with it. */
@@ -289,7 +295,6 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       }
       sessions.clear();
       toolCallMessages.clear();
-      scopeRegistry.clear();
       await router.shutdown();
     };
   });
@@ -357,13 +362,21 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
     batch?: ToolResultBatch,
   ): Promise<void> {
     const sessionId: string = session?.id ?? 'unknown';
-    await router.withBackend(scope, async (backend) => {
+    await router.withBackend(scope, async (backend, targetId) => {
       if (snapshot) {
         await backend.upsertMessage(snapshot);
         return;
       }
-      const stored = sessions.get(scopedKey) ?? (await seedAccum(backend, sessionId));
-      sessions.set(scopedKey, stored);
+      let stored = sessions.get(scopedKey);
+      if (stored && stored.targetId !== targetId) {
+        sessions.delete(scopedKey);
+        toolCallMessages.delete(scopedKey);
+        stored = undefined;
+      }
+      if (!stored) {
+        stored = { ...(await seedAccum(backend, sessionId)), targetId };
+        sessions.set(scopedKey, stored);
+      }
       // Stage every change on a copy. The live accumulator advances only
       // after the message + rollup transaction commits.
       const accum: SessionAccum = { ...stored, metadata: { ...stored.metadata } };
@@ -554,11 +567,10 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
 
   ctx.on('session/disposed', (session: any) => {
     const sessionId: string = session?.id ?? 'unknown';
-    const scope = scopeRegistry.lookupQueuedScope(session);
-    if (router.isDynamic && !scope) {
-      scopeRegistry.markDisposed(session);
-      return;
-    }
+    // Revoke live authorization synchronously on disposal so stale bindings never
+    // outlive disposal while earlier queued writes are still draining.
+    const scope = scopeRegistry.revokeOnDispose(session);
+    if (router.isDynamic && !scope) return;
     const scopedKey = scopedSessionKey(scope, sessionId);
     toolBatches.delete(scopedKey);
     // The delete must run inside the session's chain — a synchronous delete
@@ -568,7 +580,7 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
     enqueue(scopedKey, async () => {
       sessions.delete(scopedKey);
       toolCallMessages.delete(scopedKey);
-      scopeRegistry.markDisposed(session, scope);
+      scopeRegistry.clearQueuedScope(session, scope);
     });
     // Delete the chain entry only once it has settled AND is still the same
     // entry — deleting earlier would let a recreated session race the

@@ -88,7 +88,7 @@ export class BackendRouter {
    */
   async withBackend<T>(
     scope: StorageScope | undefined,
-    work: (backend: StorageBackend) => Promise<T>,
+    work: (backend: StorageBackend, targetId?: string) => Promise<T>,
     options?: { expectedTargetId?: string },
   ): Promise<T> {
     if (!this.isDynamic) {
@@ -107,7 +107,7 @@ export class BackendRouter {
           `Storage target mismatch for scope: expected '${options.expectedTargetId}', got '${lease.targetId ?? 'unknown'}'`,
         );
       }
-      return await work(lease.backend);
+      return await work(lease.backend, lease.targetId);
     } finally {
       await this.releaseSlot(validScope, slot);
     }
