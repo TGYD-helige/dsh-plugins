@@ -42,9 +42,9 @@ when available. Follow this workflow directly when skill loading is unavailable.
   before changing dsh seams or dependencies. Verify event shapes against the pinned dsh
   source before relying on them or removing `TODO(verify)`. Mark unverified event
   assumptions with `TODO(verify)` and the upstream doc path. Declare consumed dsh packages
-  as peers and pin tested versions in dev dependencies, including type-only imports.
-  Keep the minimum compatible peer floor, include each supported prerelease tuple for npm,
-  and update affected compatibility docs. Declare heavy backend clients as peers, mark
+  as `*` peers and pin tested versions in dev dependencies, including type-only imports.
+  Document the minimum compatible and tested dsh versions in the affected compatibility docs.
+  Declare heavy backend clients as peers, mark
   optional clients optional, and load them via dynamic import during backend initialization.
 - **Lifecycle.** Use `ctx.effect()` for startup and return a disposer for fiber unload.
   Tap settled events via `session/event(session, event)` and live deltas via
