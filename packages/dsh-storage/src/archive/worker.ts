@@ -8,7 +8,8 @@
  * - Verifies file stability via native `flush()` + `stat()` metadata, handles
  *   `migration-required` through native exclusive write open, verifies referenced
  *   attachments, uploads to a unique candidate key, and publishes via scalar CAS.
- * - Keeps SQL pruning off (Delivery 2).
+ * - Supports optional, CAS-guarded bounded SQL pruning when `pruneArchivedMessages`
+ *   is explicitly enabled after verified archive publication.
  */
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -18,7 +19,15 @@ import { readFile } from 'node:fs/promises';
 import { basename, isAbsolute, relative, resolve } from 'node:path';
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence';
 import { type BackendRouter, normalizeScope, scopedSessionKey } from '../backend-router.js';
-import type { ArchivedAttachmentEntry, StorageScope } from '../types.js';
+import { projectToolResultPayload } from '../projector.js';
+import type {
+  ArchivedAttachmentEntry,
+  PruneArchivedMessagesInput,
+  PruneArchivedMessagesResult,
+  StorageScope,
+  VerifiedCompactionCheckpoint,
+  VerifiedToolResult,
+} from '../types.js';
 import {
   type AttachmentSyncManager,
   collectAttachmentRefs,
@@ -52,6 +61,10 @@ export interface SyncSessionOptions {
   readonly signal?: AbortSignal;
   /** Internal: mark fire-and-forget event/rollover triggers so failures surface on `drain()`. */
   readonly reportOnDrain?: boolean;
+  /** Internal: run bounded SQL pruning on an unchanged archive (e.g., after `archiveSession` rollover). */
+  readonly forcePrune?: boolean;
+  /** Internal: pin database target identity across retries/coalescing so deferred cleanup never migrates databases. */
+  readonly expectedTargetId?: string;
 }
 
 interface SyncSlot {
@@ -62,6 +75,8 @@ interface SyncSlot {
   pendingProvenance: 'native' | 'sql-seed';
   localScopeVerified: boolean;
   reportOnDrain: boolean;
+  forcePrune: boolean;
+  expectedTargetId?: string;
   debounceTimer?: ReturnType<typeof setTimeout>;
   debounceResolvers: Array<{
     resolve: (outcome: SyncSessionOutcome) => void;
@@ -74,6 +89,10 @@ interface FailedSyncEntry {
   readonly sessionId: string;
   readonly localScopeVerified: boolean;
   readonly provenance: 'native' | 'sql-seed';
+  readonly forcePrune: boolean;
+  readonly expectedTargetId?: string;
+  /** 'retry': auto-retry on drain; 'prune': deferred cleanup retry; 'report-only': surface error without cross-lease replay. */
+  readonly mode: 'retry' | 'prune' | 'report-only';
   error: unknown;
   unreported: boolean;
 }
@@ -138,6 +157,7 @@ export class SessionArchiveWorker {
       readonly localOwnership?: LocalSessionOwnership;
       readonly pendingSqlSeedProvenance?: Set<string>;
       readonly sessionDestinations?: Map<string, string>;
+      readonly pruneArchivedMessages?: boolean;
     },
   ) {
     this.sessionDestinations = deps.sessionDestinations ?? new Map();
@@ -155,6 +175,27 @@ export class SessionArchiveWorker {
       throw new Error('Explicit storage scope is required for archive sync in dynamic mode');
     }
     return valid;
+  }
+
+  private mergeSlotOptions(
+    slot: SyncSlot,
+    sessionId: string,
+    options: SyncSessionOptions | undefined,
+  ): void {
+    if (
+      options?.expectedTargetId &&
+      slot.expectedTargetId &&
+      slot.expectedTargetId !== options.expectedTargetId
+    ) {
+      throw new Error(
+        `Database target mismatch for session '${sessionId}': expected '${slot.expectedTargetId}', got '${options.expectedTargetId}'`,
+      );
+    }
+    if (options?.provenance === 'sql-seed') slot.pendingProvenance = 'sql-seed';
+    if (options?.localScopeVerified) slot.localScopeVerified = true;
+    if (options?.reportOnDrain) slot.reportOnDrain = true;
+    if (options?.forcePrune) slot.forcePrune = true;
+    if (options?.expectedTargetId) slot.expectedTargetId = options.expectedTargetId;
   }
 
   /**
@@ -180,9 +221,11 @@ export class SessionArchiveWorker {
     }
     const key = scopedSessionKey(scope, sessionId);
     const slot = this.getOrCreateSlot(key, scope, sessionId);
-    if (options?.provenance === 'sql-seed') slot.pendingProvenance = 'sql-seed';
-    if (options?.localScopeVerified) slot.localScopeVerified = true;
-    if (options?.reportOnDrain) slot.reportOnDrain = true;
+    try {
+      this.mergeSlotOptions(slot, sessionId, options);
+    } catch (error) {
+      return Promise.reject(error);
+    }
 
     const promise = new Promise<SyncSessionOutcome>((resolvePromise, rejectPromise) => {
       slot.debounceResolvers.push({ resolve: resolvePromise, reject: rejectPromise });
@@ -195,9 +238,11 @@ export class SessionArchiveWorker {
         // Never bind the shared debounced timer to Caller 1's AbortSignal.
         void this.requestSync(sessionId, {
           scope,
+          expectedTargetId: slot.expectedTargetId,
           provenance,
           localScopeVerified: slot.localScopeVerified,
           reportOnDrain: slot.reportOnDrain,
+          forcePrune: slot.forcePrune,
         }).then(
           (outcome) => {
             for (const waiter of waiters) waiter.resolve(outcome);
@@ -238,6 +283,9 @@ export class SessionArchiveWorker {
           sessionId,
           localScopeVerified: Boolean(options.localScopeVerified),
           provenance: options.provenance ?? 'native',
+          forcePrune: Boolean(options.forcePrune),
+          expectedTargetId: options.expectedTargetId,
+          mode: 'retry',
           error,
           unreported: true,
         });
@@ -247,15 +295,18 @@ export class SessionArchiveWorker {
 
     const key = scopedSessionKey(scope, sessionId);
     const slot = this.getOrCreateSlot(key, scope, sessionId);
+    try {
+      this.mergeSlotOptions(slot, sessionId, options);
+    } catch (error) {
+      releaseClaim();
+      throw error;
+    }
 
     if (slot.debounceTimer) {
       clearTimeout(slot.debounceTimer);
       slot.debounceTimer = undefined;
     }
     const pendingWaiters = slot.debounceResolvers.splice(0);
-    if (options?.provenance === 'sql-seed') slot.pendingProvenance = 'sql-seed';
-    if (options?.localScopeVerified) slot.localScopeVerified = true;
-    if (options?.reportOnDrain) slot.reportOnDrain = true;
 
     let run: Promise<SyncSessionOutcome>;
     if (slot.inFlight) {
@@ -282,6 +333,21 @@ export class SessionArchiveWorker {
     return raceAbort(run, options?.signal);
   }
 
+  /** Record a non-replayable failure so `drain()` surfaces it without cross-lease replay. */
+  recordDrainFailure(sessionId: string, scope: StorageScope | undefined, error: Error): void {
+    const key = scopedSessionKey(scope, sessionId);
+    this.failedSyncs.set(key, {
+      scope,
+      sessionId,
+      localScopeVerified: false,
+      provenance: 'native',
+      forcePrune: false,
+      mode: 'report-only',
+      error,
+      unreported: true,
+    });
+  }
+
   /** Flush every debounced, in-flight, and previously failed `reportOnDrain` sync job (plus event-driven attachment uploads). */
   drain(): Promise<void> {
     if (this.activeDrain) return this.activeDrain;
@@ -292,17 +358,42 @@ export class SessionArchiveWorker {
         const failures: unknown[] = [];
         const seenFailureKeys = new Set<string>();
 
-        // Snapshot previously failed `reportOnDrain` syncs once per explicit drain so transient
-        // outages retry after recovery without spinning in a loop on persistent failures.
+        // Snapshot previously failed syncs and deferred cleanup retries once per explicit drain
+        // so transient outages and skipped cleanups retry cleanly without spinning.
         for (const [key, entry] of [...this.failedSyncs.entries()]) {
+          if (entry.mode === 'report-only') continue;
           const existingSlot = this.slots.get(key);
-          if (existingSlot?.inFlight || existingSlot?.debounceTimer) continue;
+          if (existingSlot?.inFlight || existingSlot?.debounceTimer) {
+            if (entry.mode === 'prune') {
+              this.failedSyncs.delete(key);
+              if (
+                entry.expectedTargetId &&
+                existingSlot.expectedTargetId &&
+                existingSlot.expectedTargetId !== entry.expectedTargetId
+              ) {
+                failures.push(
+                  new Error(
+                    `Database target mismatch for session '${entry.sessionId}': expected '${entry.expectedTargetId}', got '${existingSlot.expectedTargetId}'`,
+                  ),
+                );
+                continue;
+              }
+              existingSlot.forcePrune = true;
+              if (entry.expectedTargetId && !existingSlot.expectedTargetId) {
+                existingSlot.expectedTargetId = entry.expectedTargetId;
+              }
+              if (existingSlot.inFlight) existingSlot.rerun = true;
+            }
+            continue;
+          }
           this.failedSyncs.delete(key);
           void this.requestSync(entry.sessionId, {
             scope: entry.scope,
             localScopeVerified: entry.localScopeVerified,
             provenance: entry.provenance,
-            reportOnDrain: true,
+            reportOnDrain: entry.mode === 'retry',
+            forcePrune: entry.mode === 'prune' || entry.forcePrune,
+            expectedTargetId: entry.expectedTargetId,
           }).catch(() => {});
         }
 
@@ -322,6 +413,8 @@ export class SessionArchiveWorker {
                 scope: slot.scope,
                 localScopeVerified: slot.localScopeVerified,
                 reportOnDrain: true,
+                forcePrune: slot.forcePrune,
+                expectedTargetId: slot.expectedTargetId,
               });
               if (waiters.length > 0) {
                 void promise.then(
@@ -379,10 +472,13 @@ export class SessionArchiveWorker {
           if (!hasMoreWork) break;
         }
 
-        for (const [key, entry] of this.failedSyncs.entries()) {
+        for (const [key, entry] of [...this.failedSyncs.entries()]) {
           if (entry.unreported) {
             entry.unreported = false;
             if (!seenFailureKeys.has(key)) failures.push(entry.error);
+          }
+          if (entry.mode === 'report-only' && !entry.unreported) {
+            this.failedSyncs.delete(key);
           }
         }
 
@@ -414,6 +510,7 @@ export class SessionArchiveWorker {
         pendingProvenance: 'native',
         localScopeVerified: false,
         reportOnDrain: false,
+        forcePrune: false,
         debounceResolvers: [],
       };
       this.slots.set(key, slot);
@@ -434,43 +531,60 @@ export class SessionArchiveWorker {
           slot.rerun = false;
           const provenance = slot.pendingProvenance;
           slot.pendingProvenance = 'native';
-          try {
-            const outcome = await this.executeOnce(
-              sessionId,
-              scope,
-              provenance,
-              slot.localScopeVerified,
-            );
-            if (outcome.status === 'committed' || outcome.status === 'unchanged') {
-              this.failedSyncs.delete(key);
-            } else {
-              if (provenance === 'sql-seed') slot.pendingProvenance = 'sql-seed';
-              if (slot.reportOnDrain) {
-                const detail =
-                  outcome.status === 'blocked' ? `blocked (${outcome.reason})` : outcome.status;
-                this.failedSyncs.set(key, {
-                  scope,
-                  sessionId,
-                  localScopeVerified: slot.localScopeVerified,
-                  provenance,
-                  error: new Error(`Archive sync did not commit for ${key}: ${detail}`),
-                  unreported: true,
-                });
-              }
-            }
-            if (!slot.rerun) return outcome;
-          } catch (error) {
+          const forcePrune = slot.forcePrune;
+          slot.forcePrune = false;
+          const expectedTargetId = slot.expectedTargetId;
+          slot.expectedTargetId = undefined;
+          let resolvedTargetId = expectedTargetId;
+          const onTargetResolved = (id: string | undefined) => {
+            if (id) resolvedTargetId = id;
+          };
+          const recordFailure = (error: unknown) => {
+            const retryTargetId = resolvedTargetId ?? expectedTargetId;
+            const unpinnedDestructive =
+              Boolean(this.deps.pruneArchivedMessages) &&
+              this.deps.backendRouter.isDynamic &&
+              !retryTargetId;
             if (provenance === 'sql-seed') slot.pendingProvenance = 'sql-seed';
+            if (forcePrune && !unpinnedDestructive) slot.forcePrune = true;
+            if (retryTargetId) slot.expectedTargetId ??= retryTargetId;
             if (slot.reportOnDrain) {
               this.failedSyncs.set(key, {
                 scope,
                 sessionId,
                 localScopeVerified: slot.localScopeVerified,
                 provenance,
+                forcePrune: forcePrune && !unpinnedDestructive,
+                expectedTargetId: retryTargetId,
+                mode: unpinnedDestructive ? 'report-only' : 'retry',
                 error,
                 unreported: true,
               });
             }
+          };
+          try {
+            const outcome = await this.executeOnce(
+              sessionId,
+              scope,
+              provenance,
+              slot.localScopeVerified,
+              forcePrune,
+              expectedTargetId,
+              onTargetResolved,
+            );
+            if (outcome.status === 'committed' || outcome.status === 'unchanged') {
+              const existingFailed = this.failedSyncs.get(key);
+              if (existingFailed && existingFailed.mode !== 'prune') {
+                this.failedSyncs.delete(key);
+              }
+            } else {
+              const detail =
+                outcome.status === 'blocked' ? `blocked (${outcome.reason})` : outcome.status;
+              recordFailure(new Error(`Archive sync did not commit for ${key}: ${detail}`));
+            }
+            if (!slot.rerun) return outcome;
+          } catch (error) {
+            recordFailure(error);
             // If a coalesced caller requested a rerun while this pass failed, execute the follow-up pass.
             if (!slot.rerun) throw error;
           }
@@ -494,6 +608,9 @@ export class SessionArchiveWorker {
     scope: StorageScope | undefined,
     provenance: 'native' | 'sql-seed',
     localScopeVerified: boolean,
+    forcePrune: boolean,
+    expectedTargetId?: string,
+    onTargetResolved?: (targetId: string | undefined) => void,
     signal?: AbortSignal,
   ): Promise<SyncSessionOutcome> {
     const persistence = this.deps.getPersistence();
@@ -561,6 +678,10 @@ export class SessionArchiveWorker {
     // so bytes, coveredSeq, and referenced attachments never suffer a TOCTOU mismatch.
     let bytes: Uint8Array | undefined;
     let coveredSeq = -1;
+    let latestCompactionCheckpoint: VerifiedCompactionCheckpoint | null = null;
+    let verifiedMessageEvents: Array<{ readonly id: string; readonly seq: number }> = [];
+    let verifiedToolResults: VerifiedToolResult[] = [];
+    let verifiedCompactionCheckpoints: VerifiedCompactionCheckpoint[] = [];
     let attachmentRefs: TypedAttachmentRef[] = [];
     let stableSnapshot = snapshot;
     for (let attempt = 0; attempt < this.maxStabilityRetries; attempt++) {
@@ -582,6 +703,10 @@ export class SessionArchiveWorker {
       ) {
         bytes = candidateBytes;
         coveredSeq = inspected.coveredSeq;
+        latestCompactionCheckpoint = inspected.latestCompactionCheckpoint;
+        verifiedMessageEvents = inspected.verifiedMessageEvents;
+        verifiedToolResults = inspected.verifiedToolResults;
+        verifiedCompactionCheckpoints = inspected.verifiedCompactionCheckpoints;
         attachmentRefs = inspected.attachmentRefs;
         stableSnapshot = after;
         break;
@@ -611,6 +736,10 @@ export class SessionArchiveWorker {
           ReturnType<NonNullable<import('../types.js').StorageBackend['commitArchiveRevision']>>
         >
       >,
+      pruneOnBackend: (
+        input: PruneArchivedMessagesInput,
+      ) => Promise<PruneArchivedMessagesResult | undefined>,
+      pinnedTargetId: string | undefined,
     ): Promise<SyncSessionOutcome> => {
       const expectedRevision = existing?.revision ?? 0;
 
@@ -662,7 +791,10 @@ export class SessionArchiveWorker {
           );
 
           // Skip redundant uploads only when the file digest, path, destination, AND every
-          // verified attachment identity/key/version/digest are unchanged.
+          // verified attachment identity/key/version/digest are unchanged. When SQL pruning
+          // will run on this unchanged pass, first verify that the committed remote object
+          // still exists and matches its expected checksum — if missing or damaged, fall
+          // through to upload a fresh verified revision before pruning any SQL rows.
           if (
             existing &&
             existing.status === 'committed' &&
@@ -672,10 +804,33 @@ export class SessionArchiveWorker {
             existing.coveredSeq >= coveredSeq &&
             attachmentsManifestEqual(existing.attachments, syncedAttachments)
           ) {
-            return {
-              unchanged: true as const,
-              revision: existing.revision,
-            };
+            const needsCleanup = Boolean(
+              this.deps.pruneArchivedMessages &&
+                (forcePrune ||
+                  existing.cleanupWatermark == null ||
+                  existing.cleanupWatermark < existing.coveredSeq),
+            );
+            if (!needsCleanup) {
+              return {
+                unchanged: true as const,
+                revision: existing.revision,
+                shouldPrune: false,
+              };
+            }
+            const remoteVerified = await verifyStoredObjectChecksum(destination.transport, {
+              key: existing.objectKey,
+              versionId: existing.objectVersion ?? undefined,
+              expectedSha256: existing.sha256,
+              expectedSizeBytes: existing.sizeBytes,
+              signal,
+            });
+            if (remoteVerified.verified) {
+              return {
+                unchanged: true as const,
+                revision: existing.revision,
+                shouldPrune: true,
+              };
+            }
           }
 
           // Use a unique candidate object key per revision so failed CAS never clobbers committed objects.
@@ -723,7 +878,45 @@ export class SessionArchiveWorker {
         expectedDestinationId ? { expectedDestinationId } : undefined,
       );
 
+      const runPrune = async (targetRevision: number, targetCoveredSeq: number) => {
+        const pruneRes = await pruneOnBackend({
+          scope: archiveScope,
+          sessionId,
+          expectedRevision: targetRevision,
+          coveredSeq: targetCoveredSeq,
+          pruneActiveBeforeCheckpoint: latestCompactionCheckpoint,
+          verifiedMessageEvents,
+          verifiedToolResults,
+          verifiedCompactionCheckpoints,
+        });
+        if (
+          pruneRes?.skippedReason === 'checkpoint-missing' ||
+          pruneRes?.skippedReason === 'archive-in-progress'
+        ) {
+          // Only queue cross-lease deferred cleanup retry when database identity can be pinned
+          // across leases (fixed backend or dynamic lease with a stable `targetId`).
+          if (!this.deps.backendRouter.isDynamic || pinnedTargetId) {
+            this.failedSyncs.set(scopedKey, {
+              scope,
+              sessionId,
+              localScopeVerified,
+              provenance: 'native',
+              forcePrune: true,
+              expectedTargetId: pinnedTargetId,
+              mode: 'prune',
+              error: undefined,
+              unreported: false,
+            });
+          }
+        } else if (this.failedSyncs.get(scopedKey)?.mode === 'prune') {
+          this.failedSyncs.delete(scopedKey);
+        }
+      };
+
       if (uploadPhase.unchanged) {
+        if (uploadPhase.shouldPrune && existing) {
+          await runPrune(existing.revision, existing.coveredSeq);
+        }
         return { status: 'unchanged', revision: uploadPhase.revision };
       }
 
@@ -749,6 +942,9 @@ export class SessionArchiveWorker {
 
       this.deps.localOwnership?.confirm(sessionId, scope);
       this.deps.pendingSqlSeedProvenance?.delete(scopedKey);
+      if (this.deps.pruneArchivedMessages) {
+        await runPrune(commit.revision, coveredSeq);
+      }
       return {
         status: 'committed',
         revision: commit.revision,
@@ -758,11 +954,12 @@ export class SessionArchiveWorker {
 
     // 1. Read existing manifest. Only split read and commit into separate SQL leases when we
     //    have a stable database identity (fixed backend or dynamic lease with `targetId`);
-    //    otherwise keep the upload + CAS tied to the original leased backend so a dynamic
-    //    resolver without `targetId` can never reroute the commit to another database.
+    //    otherwise keep the upload + CAS + pruning tied to the original leased backend so a dynamic
+    //    resolver without `targetId` can never reroute the commit or cleanup to another database.
     const readPhase = await this.deps.backendRouter.withBackend(
       scope,
       async (backend, targetId) => {
+        onTargetResolved?.(targetId);
         if (!backend.readArchive || !backend.commitArchiveRevision) {
           throw new Error('Storage backend does not support archive manifest operations');
         }
@@ -774,13 +971,17 @@ export class SessionArchiveWorker {
           return { done: { status: 'blocked', reason } as SyncSessionOutcome };
         }
         if (this.deps.backendRouter.isDynamic && !targetId) {
-          const outcome = await runUploadAndCommit(existing, (input) =>
-            backend.commitArchiveRevision!(input),
+          const outcome = await runUploadAndCommit(
+            existing,
+            (input) => backend.commitArchiveRevision!(input),
+            (input) => backend.pruneArchivedMessages?.(input) ?? Promise.resolve(undefined),
+            undefined,
           );
           return { done: outcome };
         }
         return { existing, targetId };
       },
+      expectedTargetId ? { expectedTargetId } : undefined,
     );
 
     if ('done' in readPhase && readPhase.done !== undefined) {
@@ -788,18 +989,28 @@ export class SessionArchiveWorker {
     }
 
     const { existing, targetId } = readPhase;
-    // 3. Short SQL lease pinned to the read target: publish the new revision via scalar CAS.
-    return runUploadAndCommit(existing, (input) =>
-      this.deps.backendRouter.withBackend(
-        scope,
-        async (backend) => {
-          if (!backend.commitArchiveRevision) {
-            throw new Error('Storage backend does not support archive manifest operations');
-          }
-          return backend.commitArchiveRevision(input);
-        },
-        targetId ? { expectedTargetId: targetId } : undefined,
-      ),
+    // 3. Short SQL lease pinned to the read target: publish the new revision via scalar CAS
+    //    and, if enabled, run bounded cleanup on the exact same logical database target.
+    return runUploadAndCommit(
+      existing,
+      (input) =>
+        this.deps.backendRouter.withBackend(
+          scope,
+          async (backend) => {
+            if (!backend.commitArchiveRevision) {
+              throw new Error('Storage backend does not support archive manifest operations');
+            }
+            return backend.commitArchiveRevision(input);
+          },
+          targetId ? { expectedTargetId: targetId } : undefined,
+        ),
+      (input) =>
+        this.deps.backendRouter.withBackend(
+          scope,
+          async (backend) => backend.pruneArchivedMessages?.(input),
+          targetId ? { expectedTargetId: targetId } : undefined,
+        ),
+      targetId,
     );
   }
 
@@ -807,18 +1018,63 @@ export class SessionArchiveWorker {
     persistence: SessionPersistence,
     sessionId: string,
     signal?: AbortSignal,
-  ): Promise<{ coveredSeq: number; attachmentRefs: TypedAttachmentRef[] }> {
+  ): Promise<{
+    coveredSeq: number;
+    latestCompactionCheckpoint: VerifiedCompactionCheckpoint | null;
+    verifiedMessageEvents: Array<{ readonly id: string; readonly seq: number }>;
+    verifiedToolResults: VerifiedToolResult[];
+    verifiedCompactionCheckpoints: VerifiedCompactionCheckpoint[];
+    attachmentRefs: TypedAttachmentRef[];
+  }> {
     const handle = await persistence.open(sessionId as any, 'read', { signal });
     try {
       const read = await handle.read(0, undefined, { signal });
       const events = read.events;
       let coveredSeq = -1;
-      for (const event of events) {
-        if (typeof event.seq === 'number' && event.seq > coveredSeq) {
-          coveredSeq = event.seq;
+      let latestCompactionCheckpoint: VerifiedCompactionCheckpoint | null = null;
+      const verifiedMessageEvents: Array<{ readonly id: string; readonly seq: number }> = [];
+      const verifiedToolResults: VerifiedToolResult[] = [];
+      const verifiedCompactionCheckpoints: VerifiedCompactionCheckpoint[] = [];
+      for (const rawEvent of events) {
+        const event = rawEvent as any;
+        if (typeof event.seq === 'number') {
+          if (event.seq > coveredSeq) coveredSeq = event.seq;
+          if (!this.deps.pruneArchivedMessages) continue;
+          if (event.type === 'user/message' && typeof event.data?.id === 'string') {
+            verifiedMessageEvents.push({ id: event.data.id, seq: event.seq });
+          } else if (
+            event.type === 'assistant/message' &&
+            typeof event.data?.message?.id === 'string'
+          ) {
+            verifiedMessageEvents.push({ id: event.data.message.id, seq: event.seq });
+          } else if (
+            event.type === 'compaction/end' &&
+            event.data?.error === undefined &&
+            typeof event.data?.compactionId === 'string' &&
+            event.data.compactionId.length > 0
+          ) {
+            const checkpoint: VerifiedCompactionCheckpoint = {
+              compactionId: event.data.compactionId,
+              seq: event.seq,
+            };
+            verifiedCompactionCheckpoints.push(checkpoint);
+            if (latestCompactionCheckpoint === null || event.seq > latestCompactionCheckpoint.seq) {
+              latestCompactionCheckpoint = checkpoint;
+            }
+          } else if (event.type === 'tool/result') {
+            const projected = projectToolResultPayload(event);
+            if (projected) verifiedToolResults.push(projected);
+          }
         }
       }
-      return { coveredSeq, attachmentRefs: collectAttachmentRefs(events) };
+      return {
+        coveredSeq,
+        latestCompactionCheckpoint,
+        verifiedMessageEvents,
+        verifiedToolResults,
+        verifiedCompactionCheckpoints,
+        attachmentRefs: collectAttachmentRefs(events),
+      };
     } finally {
       await handle.close();
     }

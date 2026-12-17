@@ -68,12 +68,16 @@ import type {
   CommitArchiveResult,
   DshStorageResolverService,
   MessageRow,
+  PruneArchivedMessagesInput,
+  PruneArchivedMessagesResult,
   ScopedOperationOptions,
   SessionArchiveRecord,
   SessionRow,
   StorageBackend,
   StorageBackendLease,
   StorageScope,
+  VerifiedCompactionCheckpoint,
+  VerifiedToolResult,
 } from './types.js';
 
 export type {
@@ -96,6 +100,8 @@ export type {
   ObjectStorageTransport,
   PrepareSessionOptions,
   PrepareSessionResult,
+  PruneArchivedMessagesInput,
+  PruneArchivedMessagesResult,
   PutObjectParams,
   PutObjectResult,
   S3ArchiveConfig,
@@ -108,6 +114,8 @@ export type {
   SyncSessionOptions,
   SyncSessionOutcome,
   TypedAttachmentRef,
+  VerifiedCompactionCheckpoint,
+  VerifiedToolResult,
 };
 
 declare module '@deepseek-ai/cordis' {
@@ -263,6 +271,7 @@ interface SessionAccum {
 /** Metadata key for our usage bookkeeping — namespaced so other writers' fields never collide with it. */
 const LAST_USAGE_KEY = 'dsh-storage:lastUsage';
 const TOKEN_BASELINE_KEY = 'dsh-storage:token-baseline';
+const MESSAGE_COUNT_BASELINE_KEY = 'dsh-storage:message-count-baseline';
 const ARCHIVE_IN_PROGRESS = 'dsh-storage:archive-in-progress';
 const PARENT_SESSION_KEY = 'dsh-storage:parentSessionId';
 
@@ -296,9 +305,6 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
   const pruneRequested = Boolean(config.archive?.retention?.pruneArchivedMessages);
   if (pruneRequested && !archiveEnabled) {
     throw new Error('dsh-storage: pruneArchivedMessages requires archive.enabled to be true');
-  }
-  if (pruneRequested) {
-    throw new Error('dsh-storage: pruneArchivedMessages is not enabled in this release');
   }
 
   // Row writes are fire-and-forget during the run, but tracked so the
@@ -432,6 +438,7 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       localOwnership,
       pendingSqlSeedProvenance,
       sessionDestinations,
+      pruneArchivedMessages: pruneRequested,
     });
     sessionPreparer = new SessionPreparer({
       backendRouter: router,
@@ -548,7 +555,11 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
           // Preserve every existing metadata field; we only own our key.
           // The baseline distinguishes cumulative active totals from a
           // restart's fresh-segment deltas during archive recovery.
-          metadata: { [TOKEN_BASELINE_KEY]: row.totalTokens, ...(row.metadata ?? {}) },
+          metadata: {
+            [TOKEN_BASELINE_KEY]: row.totalTokens,
+            [MESSAGE_COUNT_BASELINE_KEY]: row.messageCount,
+            ...(row.metadata ?? {}),
+          },
           usageSample: usageSampleOfMetadata(row.metadata?.[LAST_USAGE_KEY]),
         };
       }
@@ -556,7 +567,11 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       console.error(`[dsh-storage] ${backend.name} error:`, error);
       throw error;
     }
-    return { messageCount: 0, totalTokens: 0, metadata: { [TOKEN_BASELINE_KEY]: 0 } };
+    return {
+      messageCount: 0,
+      totalTokens: 0,
+      metadata: { [TOKEN_BASELINE_KEY]: 0, [MESSAGE_COUNT_BASELINE_KEY]: 0 },
+    };
   }
 
   ctx.effect(() => {
@@ -629,16 +644,19 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       toolBatches.delete(scopedKey);
       // Join the same per-(scope, session) chain as event writes, then discard the old
       // in-memory rollup only after the database transaction commits.
+      let leasedTargetId = options?.expectedTargetId;
       const archived = (chains.get(scopedKey) ?? Promise.resolve()).then(() =>
         router.withBackend(
           scope,
-          async (backend) => {
+          async (backend, targetId) => {
+            leasedTargetId = targetId ?? leasedTargetId;
             const accum = sessions.get(scopedKey);
             if (accum && !accum.metadata[ARCHIVE_IN_PROGRESS]) {
               // Freeze inside the session queue: all earlier events have now
               // committed, and this first baseline survives every retry until
               // the archive actually succeeds.
               accum.metadata[TOKEN_BASELINE_KEY] = accum.totalTokens;
+              accum.metadata[MESSAGE_COUNT_BASELINE_KEY] = accum.messageCount;
               accum.metadata[ARCHIVE_IN_PROGRESS] = true;
             }
             const id = await backend.archiveSession(sessionId);
@@ -662,12 +680,26 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
         trackArchiveTrigger(
           archived
             .then((historyId) => {
-              if (historyId) {
-                return archiveWorker!
-                  .requestSync(sessionId, { scope, reportOnDrain: true })
-                  .then(() => {})
-                  .catch((error) => console.error('[dsh-storage] archive sync error:', error));
+              if (!historyId) return;
+              // When pruning is enabled on a dynamic resolver without a stable targetId, do not
+              // run a cross-lease rollover sync on an unverified target; surface the error on drain.
+              if (pruneRequested && router.isDynamic && !leasedTargetId) {
+                const err = new Error(
+                  `Cannot safely run rollover archive sync with pruning enabled for session '${sessionId}': dynamic backend lease omitted targetId`,
+                );
+                console.error('[dsh-storage] archive sync error:', err);
+                archiveWorker!.recordDrainFailure(sessionId, scope, err);
+                return;
               }
+              return archiveWorker!
+                .requestSync(sessionId, {
+                  scope,
+                  reportOnDrain: true,
+                  forcePrune: pruneRequested,
+                  expectedTargetId: leasedTargetId,
+                })
+                .then(() => {})
+                .catch((error) => console.error('[dsh-storage] archive sync error:', error));
             })
             .catch(() => {}),
         );

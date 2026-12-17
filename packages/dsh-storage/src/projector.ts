@@ -143,8 +143,12 @@ export function toolResultCallId(event: any): string | undefined {
   return typeof callId === 'string' ? callId : undefined;
 }
 
-/** Update the persisted assistant call identified by a tool result. */
-export function mergeToolResult(event: any, rows: MessageRow[]): MessageRow | null {
+/** Project one `tool/result` event into the exact `{ callId, result, error }` shape persisted on `model.toolCalls`. */
+export function projectToolResultPayload(event: any): {
+  callId: string;
+  result: unknown;
+  error?: { name: unknown; code: unknown };
+} | null {
   const message = event?.data?.message;
   const content = Array.isArray(message?.content) ? message.content : [];
   const legacy =
@@ -161,6 +165,21 @@ export function mergeToolResult(event: any, rows: MessageRow[]): MessageRow | nu
           ...(typeof message.isError === 'boolean' ? { isError: message.isError } : {}),
         }
       : null);
+  const error = event?.data?.error
+    ? { name: event.data.error.name, code: event.data.error.code }
+    : undefined;
+  return { callId, result, ...(error ? { error } : {}) };
+}
+
+/** Update the persisted assistant call identified by a tool result. */
+export function mergeToolResult(event: any, rows: MessageRow[]): MessageRow | null {
+  const projected = projectToolResultPayload(event);
+  if (!projected) return null;
+  const { callId, result, error } = projected;
+  const message = event?.data?.message;
+  const content = Array.isArray(message?.content) ? message.content : [];
+  const legacy =
+    content.length === 1 && content[0]?.type === 'tool-result' ? content[0] : undefined;
   const model = [...rows]
     .reverse()
     .find(
@@ -195,9 +214,7 @@ export function mergeToolResult(event: any, rows: MessageRow[]): MessageRow | nu
         ? {
             ...call,
             result,
-            error: event.data.error
-              ? { name: event.data.error.name, code: event.data.error.code }
-              : undefined,
+            error,
           }
         : call,
     ),

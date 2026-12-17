@@ -19,7 +19,7 @@
  */
 
 import { deepStrictEqual } from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -40,6 +40,10 @@ const dshHome = process.env.DSH_HOME ?? join(workDir, 'dsh-home');
 const dsh = process.env.DSH_CLI ?? 'dsh';
 
 const provider = process.env.DSH_PROVIDER || 'sqlite';
+if (process.env.DSH_SIGKILL_PHASE) {
+  await runSigkillChildPhase(process.env.DSH_SIGKILL_PHASE);
+  process.exit(0);
+}
 if (process.env.DSH_DB_URL) {
   await backendOnlyLeg(provider);
   process.exit(0);
@@ -755,8 +759,1253 @@ async function backendOnlyLeg(dbProvider) {
     }
   }
 
+  // 5. Real SQL archive CAS, opt-in bounded pruning, and deleted-last-message rollup identity
+  //    across every supported SQL provider (sqlite, mysql, postgresql, sqlserver).
+  {
+    const sid = 'archive-prune-e2e';
+    const t0 = new Date(1700001000000);
+    const t1 = new Date(1700001001000);
+    const t2 = new Date(1700001002000);
+    const t3 = new Date(1700001003000);
+    await backend.upsertEvent(
+      {
+        id: 'ap-old-1',
+        sessionId: sid,
+        historyId: null,
+        type: 'user',
+        content: 'archived segment message',
+        metadata: { event: 'user/message', seq: 1 },
+        createdAt: t0,
+      },
+      {
+        sessionId: sid,
+        title: 'Prune E2E',
+        messageCount: 1,
+        totalTokens: 50,
+        firstMessageAt: t0,
+        lastMessageAt: t0,
+      },
+    );
+    const archivedHistoryId = await backend.archiveSession(sid);
+    assert(archivedHistoryId, 'archiveSession did not create history for prune E2E');
+
+    // Write active rows: pre-compaction (seq 2), unverified (no seq), checkpoint (seq 4),
+    // post-compaction effective (seq 5), and newer uncovered (seq 8).
+    await backend.upsertEvent(
+      {
+        id: 'ap-pre-cmp',
+        sessionId: sid,
+        historyId: null,
+        type: 'user',
+        content: 'before compaction',
+        metadata: { event: 'user/message', seq: 2 },
+        createdAt: t1,
+      },
+      {
+        sessionId: sid,
+        title: 'Prune E2E',
+        messageCount: 2,
+        totalTokens: 80,
+        firstMessageAt: t0,
+        lastMessageAt: t1,
+      },
+    );
+    await backend.upsertMessage({
+      id: 'ap-unverified',
+      sessionId: sid,
+      historyId: null,
+      type: 'user',
+      content: 'legacy unverified row without seq',
+      metadata: { event: 'user/message' },
+      createdAt: t1,
+    });
+    await backend.upsertMessage({
+      id: 'ap-checkpoint',
+      sessionId: sid,
+      historyId: null,
+      type: 'utility_compressor',
+      content: '[]',
+      metadata: { event: 'compaction/end', seq: 4 },
+      createdAt: t2,
+    });
+    await backend.upsertMessage({
+      id: 'ap-post-cmp',
+      sessionId: sid,
+      historyId: null,
+      type: 'user',
+      content: 'after compaction',
+      metadata: { event: 'user/message', seq: 5 },
+      createdAt: t2,
+    });
+    await backend.upsertEvent(
+      {
+        id: 'ap-newer',
+        sessionId: sid,
+        historyId: null,
+        type: 'user',
+        content: 'newer uncovered write',
+        metadata: { event: 'user/message', seq: 8 },
+        createdAt: t3,
+      },
+      {
+        sessionId: sid,
+        title: 'Prune E2E',
+        messageCount: 5,
+        totalTokens: 150,
+        firstMessageAt: t0,
+        lastMessageAt: t3,
+      },
+    );
+
+    // CAS race: rev 0 -> 1 succeeds, competing rev 0 -> conflict.
+    const win1 = await backend.commitArchiveRevision({
+      scope: 'ci-scope',
+      sessionId: sid,
+      expectedRevision: 0,
+      destinationId: 'ci-dest',
+      objectKey: 'sessions/ci-scope/archive-prune-e2e/rev-1/session.v4.jsonl',
+      relativePath: 'session.v4.jsonl',
+      sha256: 'a'.repeat(64),
+      sizeBytes: 128,
+      coveredSeq: 6,
+      attachments: [],
+      provenance: 'native',
+    });
+    assert(win1.committed && win1.revision === 1, 'initial CAS commit failed');
+    const lose1 = await backend.commitArchiveRevision({
+      scope: 'ci-scope',
+      sessionId: sid,
+      expectedRevision: 0,
+      destinationId: 'ci-dest',
+      objectKey: 'sessions/ci-scope/archive-prune-e2e/rev-1-loser/session.v4.jsonl',
+      relativePath: 'session.v4.jsonl',
+      sha256: 'b'.repeat(64),
+      sizeBytes: 128,
+      coveredSeq: 6,
+      attachments: [],
+      provenance: 'native',
+    });
+    assert(!lose1.committed && lose1.reason === 'conflict', 'stale CAS should conflict');
+
+    // Stale revision cannot prune.
+    const verifiedPruneEvents = [
+      { id: 'ap-old-1', seq: 1 },
+      { id: 'ap-pre-cmp', seq: 2 },
+      { id: 'ap-post-cmp', seq: 5 },
+      { id: 'ap-newer', seq: 8 },
+    ];
+    const verifiedPruneCheckpoints = [{ compactionId: 'ap-checkpoint', seq: 4 }];
+    const stalePrune = await backend.pruneArchivedMessages({
+      scope: 'ci-scope',
+      sessionId: sid,
+      expectedRevision: 99,
+      coveredSeq: 6,
+      pruneActiveBeforeCheckpoint: { compactionId: 'ap-checkpoint', seq: 4 },
+      verifiedMessageEvents: verifiedPruneEvents,
+      verifiedCompactionCheckpoints: verifiedPruneCheckpoints,
+    });
+    assert(
+      stalePrune.prunedCount === 0 && stalePrune.skippedReason === 'revision-mismatch',
+      `expected revision-mismatch, got ${JSON.stringify(stalePrune)}`,
+    );
+
+    // Winner prunes archived row (ap-old-1) + pre-compaction active row (ap-pre-cmp) = 2 rows.
+    const pruned = await backend.pruneArchivedMessages({
+      scope: 'ci-scope',
+      sessionId: sid,
+      expectedRevision: 1,
+      coveredSeq: 6,
+      pruneActiveBeforeCheckpoint: { compactionId: 'ap-checkpoint', seq: 4 },
+      verifiedMessageEvents: verifiedPruneEvents,
+      verifiedCompactionCheckpoints: verifiedPruneCheckpoints,
+    });
+    assert(
+      pruned.prunedCount === 2 && pruned.cleanupWatermark === 6,
+      `expected 2 pruned & watermark 6, got ${JSON.stringify(pruned)}`,
+    );
+    const remainingIds = (
+      await prisma.aiMessage.findMany({ where: { sessionId: sid }, select: { metadata: true } })
+    ).map((r) => (typeof r.metadata === 'string' ? JSON.parse(r.metadata) : r.metadata)?.id);
+    assert(
+      !remainingIds.includes('ap-old-1') && !remainingIds.includes('ap-pre-cmp'),
+      `covered rows were not pruned: ${JSON.stringify(remainingIds)}`,
+    );
+    assert(
+      remainingIds.includes('ap-unverified') &&
+        remainingIds.includes('ap-checkpoint') &&
+        remainingIds.includes('ap-post-cmp') &&
+        remainingIds.includes('ap-newer'),
+      `retained rows missing after prune: ${JSON.stringify(remainingIds)}`,
+    );
+
+    // Deleting the last linked message of archivedHistoryId must NOT turn it into the active rollup.
+    const activeAfterPrune = await backend.readSession(sid);
+    assert(
+      activeAfterPrune &&
+        activeAfterPrune.messageCount === 5 &&
+        activeAfterPrune.totalTokens === 150 &&
+        activeAfterPrune.firstMessageAt?.getTime() === t0.getTime() &&
+        activeAfterPrune.lastMessageAt?.getTime() === t3.getTime(),
+      `active rollup corrupted after deleting last linked message: ${JSON.stringify(activeAfterPrune)}`,
+    );
+
+    // Archiving the remaining active segment must create/freeze a distinct history and preserve lifetime totals.
+    const secondHistoryId = await backend.archiveSession(sid);
+    assert(
+      secondHistoryId && secondHistoryId !== archivedHistoryId,
+      `archiveSession reused pruned archived history ${archivedHistoryId}`,
+    );
+    const secondHistory = await prisma.aiChatHistory.findFirst({ where: { id: secondHistoryId } });
+    assert(
+      secondHistory.messageCount === 5 &&
+        secondHistory.firstMessageAt?.getTime() === t0.getTime() &&
+        secondHistory.lastMessageAt?.getTime() === t3.getTime(),
+      `lifetime counts/timestamps lost on archiveSession after prune: count=${secondHistory.messageCount} first=${secondHistory.firstMessageAt} last=${secondHistory.lastMessageAt}`,
+    );
+
+    // Interleaved two-connection race test: connection 2 commits revision 2 while connection 1's
+    // pruning batch is about to lock and delete revision 1 -> connection 1 must abort with 0 deletions.
+    const raceSid = 'archive-prune-race-e2e';
+    await backend.upsertMessage({
+      id: 'race-m1',
+      sessionId: raceSid,
+      historyId: null,
+      type: 'user',
+      content: 'race row 1',
+      metadata: { event: 'user/message', seq: 1 },
+      createdAt: t0,
+    });
+    await backend.upsertMessage({
+      id: 'race-m2',
+      sessionId: raceSid,
+      historyId: null,
+      type: 'user',
+      content: 'race row 2',
+      metadata: { event: 'user/message', seq: 2 },
+      createdAt: t1,
+    });
+    await backend.archiveSession(raceSid);
+    const raceCommit1 = await backend.commitArchiveRevision({
+      scope: 'ci-scope',
+      sessionId: raceSid,
+      expectedRevision: 0,
+      destinationId: 'ci-dest',
+      objectKey: 'sessions/ci-scope/archive-prune-race-e2e/rev-1/session.v4.jsonl',
+      relativePath: 'session.v4.jsonl',
+      sha256: 'c'.repeat(64),
+      sizeBytes: 64,
+      coveredSeq: 2,
+      attachments: [],
+      provenance: 'native',
+    });
+    assert(raceCommit1.committed && raceCommit1.revision === 1, 'race rev 1 commit failed');
+
+    const backend2 = new DatabaseBackend({ provider: dbProvider, url });
+    await backend2.init();
+    const backendClient = backend.client();
+    const origTransaction = backendClient.$transaction.bind(backendClient);
+    let injectedCommit = false;
+    const commitRev2OnConn2 = async () => {
+      if (injectedCommit) return;
+      injectedCommit = true;
+      const raceCommit2 = await backend2.commitArchiveRevision({
+        scope: 'ci-scope',
+        sessionId: raceSid,
+        expectedRevision: 1,
+        destinationId: 'ci-dest',
+        objectKey: 'sessions/ci-scope/archive-prune-race-e2e/rev-2/session.v4.jsonl',
+        relativePath: 'session.v4.jsonl',
+        sha256: 'd'.repeat(64),
+        sizeBytes: 96,
+        coveredSeq: 2,
+        attachments: [],
+        provenance: 'native',
+      });
+      assert(raceCommit2.committed && raceCommit2.revision === 2, 'race rev 2 commit failed');
+    };
+    backendClient.$transaction = async (fn, ...rest) => {
+      if (dbProvider === 'sqlite') {
+        await commitRev2OnConn2();
+        return origTransaction(fn, ...rest);
+      }
+      return origTransaction(
+        async (tx) => {
+          await commitRev2OnConn2();
+          return fn(tx);
+        },
+        ...rest,
+      );
+    };
+    try {
+      const raceResult = await backend.pruneArchivedMessages({
+        scope: 'ci-scope',
+        sessionId: raceSid,
+        expectedRevision: 1,
+        coveredSeq: 2,
+        verifiedMessageEvents: [
+          { id: 'race-m1', seq: 1 },
+          { id: 'race-m2', seq: 2 },
+        ],
+        batchSize: 1,
+      });
+      assert(
+        raceResult.prunedCount === 0 && raceResult.skippedReason === 'revision-mismatch',
+        `expected stale batch abort on two-connection race, got ${JSON.stringify(raceResult)}`,
+      );
+      const raceSurvivors = await prisma.aiMessage.findMany({ where: { sessionId: raceSid } });
+      assert(
+        raceSurvivors.length === 2,
+        `stale revision deleted rows during concurrent commit: ${raceSurvivors.length} left`,
+      );
+    } finally {
+      backendClient.$transaction = origTransaction;
+      await backend2.close();
+    }
+
+    // Same-second model tool/result writeback serialization test:
+    // 1) A tool/result committed by connection 2 right before connection 1 locks & revalidates
+    //    the model row (within the same wall-clock second) MUST abort pruning with 0 deletions.
+    const toolRaceSid = 'archive-prune-tool-race-e2e';
+    await backend.upsertMessage({
+      id: 'tr-model-1',
+      sessionId: toolRaceSid,
+      historyId: null,
+      type: 'model',
+      content: 'calling tool',
+      toolCalls: [{ id: 'tr-call-1', name: 'exec', arguments: '{}' }],
+      metadata: { event: 'assistant/message', seq: 1 },
+      createdAt: t0,
+    });
+    await backend.archiveSession(toolRaceSid);
+    const trCommit = await backend.commitArchiveRevision({
+      scope: 'ci-scope',
+      sessionId: toolRaceSid,
+      expectedRevision: 0,
+      destinationId: 'ci-dest',
+      objectKey: 'sessions/ci-scope/archive-prune-tool-race-e2e/rev-1/session.v4.jsonl',
+      relativePath: 'session.v4.jsonl',
+      sha256: 'e'.repeat(64),
+      sizeBytes: 64,
+      coveredSeq: 1,
+      attachments: [],
+      provenance: 'native',
+    });
+    assert(trCommit.committed && trCommit.revision === 1, 'tool-race rev 1 commit failed');
+
+    const backendToolConn2 = new DatabaseBackend({ provider: dbProvider, url });
+    await backendToolConn2.init();
+    const origToolTx = backendClient.$transaction.bind(backendClient);
+    let injectedToolResult = false;
+    const mergeUnarchivedToolResultOnConn2 = async () => {
+      if (injectedToolResult) return;
+      injectedToolResult = true;
+      await backendToolConn2.upsertMessage({
+        id: 'tr-model-1',
+        sessionId: toolRaceSid,
+        historyId: null,
+        type: 'model',
+        content: 'calling tool',
+        toolCalls: [
+          { id: 'tr-call-1', name: 'exec', arguments: '{}', result: { out: 'late-unarchived' } },
+        ],
+        metadata: { event: 'assistant/message', seq: 1 },
+        createdAt: t0,
+      });
+    };
+    backendClient.$transaction = async (fn, ...rest) => {
+      if (dbProvider === 'sqlite') {
+        await mergeUnarchivedToolResultOnConn2();
+        return origToolTx(fn, ...rest);
+      }
+      return origToolTx(
+        async (tx) => {
+          await mergeUnarchivedToolResultOnConn2();
+          return fn(tx);
+        },
+        ...rest,
+      );
+    };
+    try {
+      const toolRaceRes = await backend.pruneArchivedMessages({
+        scope: 'ci-scope',
+        sessionId: toolRaceSid,
+        expectedRevision: 1,
+        coveredSeq: 1,
+        verifiedMessageEvents: [{ id: 'tr-model-1', seq: 1 }],
+        verifiedToolResults: [],
+      });
+      assert(
+        toolRaceRes.prunedCount === 0 && toolRaceRes.skippedReason === 'divergent-rows',
+        `expected divergent-rows on same-second tool writeback, got ${JSON.stringify(toolRaceRes)}`,
+      );
+      const trSurvivors = await prisma.aiMessage.findMany({ where: { sessionId: toolRaceSid } });
+      assert(
+        trSurvivors.length === 1,
+        `unarchived tool/result model row was deleted: ${trSurvivors.length} left`,
+      );
+    } finally {
+      backendClient.$transaction = origToolTx;
+      await backendToolConn2.close();
+    }
+  }
+
+  // 6. Real S3-compatible (RustFS / SeaweedFS) round-trip when DSH_S3_ENDPOINT is set.
+  if (process.env.DSH_S3_ENDPOINT) {
+    const { createHash } = await import('node:crypto');
+    const {
+      CreateBucketCommand,
+      S3Client,
+      Context,
+      SESSION_FORMAT_VERSION,
+      SessionId,
+      PersistedSessionDataService,
+      jsonl,
+      Session,
+      apply,
+    } = await loadStorageE2eModules();
+
+    const s3Bucket = process.env.DSH_S3_BUCKET || 'dsh-archive';
+    const s3AccessKeyId = process.env.DSH_S3_ACCESS_KEY_ID || 'dsh-ci-key';
+    const s3SecretAccessKey = process.env.DSH_S3_SECRET_ACCESS_KEY || 'dsh-ci-secret';
+    const s3Setup = new S3Client({
+      endpoint: process.env.DSH_S3_ENDPOINT,
+      region: 'us-east-1',
+      forcePathStyle: true,
+      credentials: { accessKeyId: s3AccessKeyId, secretAccessKey: s3SecretAccessKey },
+    });
+    try {
+      await s3Setup.send(new CreateBucketCommand({ Bucket: s3Bucket }));
+    } catch (err) {
+      if (err?.name !== 'BucketAlreadyOwnedByYou' && err?.name !== 'BucketAlreadyExists') {
+        throw err;
+      }
+    } finally {
+      s3Setup.destroy();
+    }
+
+    const s3WorkDir = join(workDir, `${dbProvider}-rustfs-e2e`);
+    const sessionsRoot = join(s3WorkDir, 'sessions');
+    const attRoot = join(s3WorkDir, 'attachments');
+    mkdirSync(join(attRoot, 'attachments', 'v1', 'files'), { recursive: true });
+
+    const attBytes = new Uint8Array(Buffer.from('seaweedfs-verified-attachment-payload'));
+    const attId = createHash('sha256').update(attBytes).digest('hex');
+    const attRef = { attachmentId: attId, name: 'report.txt', bytes: attBytes.byteLength };
+    const attPath = join(attRoot, 'attachments', 'v1', 'files', attId);
+    writeFileSync(attPath, attBytes);
+
+    const attStore = createDiskAttachmentStore(attRoot);
+    const sessId = SessionId('sess-s3-multiprocess-e2e');
+    const storageConfig = {
+      enabled: true,
+      database: { enabled: true, provider: dbProvider, url },
+      archive: {
+        enabled: true,
+        provider: 's3',
+        persistenceRoot: sessionsRoot,
+        s3: createS3Config({
+          endpoint: process.env.DSH_S3_ENDPOINT,
+          bucket: s3Bucket,
+          prefix: 'ci-e2e/',
+          accessKeyId: s3AccessKeyId,
+          secretAccessKey: s3SecretAccessKey,
+        }),
+        retention: { pruneArchivedMessages: true },
+      },
+    };
+
+    const bootWorker = async () => {
+      const workerCtx = new Context();
+      new PersistedSessionDataService(workerCtx);
+      await jsonl.apply(workerCtx, { root: sessionsRoot, compression: 'none' });
+      workerCtx.provide('attachments', attStore);
+      apply(workerCtx, storageConfig);
+      return {
+        ctx: workerCtx,
+        persistence: workerCtx.get('sessionPersistence'),
+        service: workerCtx.get('dshStorage'),
+      };
+    };
+
+    // Process 1: project real DSH events (attachment, tool-call/result, real compaction snapshot,
+    // post-compaction message), flush, archive to S3, and verify opt-in SQL pruning.
+    const p1 = await bootWorker();
+    const session1 = Session.fromData(
+      await p1.ctx.sessionData.create({
+        version: SESSION_FORMAT_VERSION,
+        id: sessId,
+        cwd: s3WorkDir,
+        createdAt: 1700002000000,
+        isSeeded: false,
+        delegationDepth: 0,
+      }),
+      { mode: 'create' },
+    );
+    const appendAndEmit = async (worker, session, type, data, opts) => {
+      const ev = session.append(type, data, opts);
+      await worker.ctx.events.parallel('session/event', session, ev);
+      return ev;
+    };
+    await appendAndEmit(p1, session1, 'turn/start', { turn: 1 });
+    await appendAndEmit(
+      p1,
+      session1,
+      'user/message',
+      {
+        id: 'sw-u1',
+        role: 'user',
+        content: [
+          { type: 'text', text: 'upload me to s3' },
+          { type: 'file', attachment: attRef },
+        ],
+        source: { kind: 'user' },
+      },
+      { surfaceOp: 'append' },
+    );
+    await appendAndEmit(p1, session1, 'step/start', { turn: 1, step: 1 });
+    const toolArgs = JSON.stringify({ path: 'report.txt' });
+    await appendAndEmit(
+      p1,
+      session1,
+      'assistant/message',
+      {
+        turn: 1,
+        step: 1,
+        stream: [],
+        message: {
+          id: 'sw-a1',
+          role: 'assistant',
+          content: [
+            {
+              type: 'tool-call',
+              id: 'sw-call-1',
+              name: 'read_file',
+              arguments: toolArgs,
+            },
+          ],
+          source: { kind: 'model', provider: 'deepseek-official', model: 'deepseek-v4-flash' },
+        },
+        usage: { inputTokens: 10, outputTokens: 5 },
+      },
+      { surfaceOp: 'append' },
+    );
+    await appendAndEmit(p1, session1, 'tool/call', {
+      turn: 1,
+      step: 1,
+      callId: 'sw-call-1',
+      name: 'read_file',
+      arguments: toolArgs,
+    });
+    await appendAndEmit(
+      p1,
+      session1,
+      'tool/result',
+      {
+        turn: 1,
+        step: 1,
+        stream: [],
+        message: {
+          id: 'sw-tr-1',
+          role: 'tool',
+          toolCallId: 'sw-call-1',
+          content: [{ type: 'text', text: 'tool-output-verified' }],
+          source: { kind: 'tool', callId: 'sw-call-1' },
+        },
+      },
+      { surfaceOp: 'append' },
+    );
+    await appendAndEmit(p1, session1, 'step/end', { turn: 1, step: 1 });
+    await appendAndEmit(p1, session1, 'compaction/start', { compactionId: 'sw-cmp-1', turn: 1 });
+    await appendAndEmit(p1, session1, 'compaction/summary', {
+      compactionId: 'sw-cmp-1',
+      turn: 1,
+      shadowedRange: { start: 1, end: 5 },
+      shadowedSeqs: [1, 3, 5],
+      summary: 'summary with tool output',
+    });
+    await appendAndEmit(p1, session1, 'compaction/end', { compactionId: 'sw-cmp-1', turn: 1 });
+    await appendAndEmit(p1, session1, 'turn/end', { turn: 1 });
+    await appendAndEmit(
+      p1,
+      session1,
+      'user/message',
+      {
+        id: 'sw-u2',
+        role: 'user',
+        content: [{ type: 'text', text: 'after compaction' }],
+        source: { kind: 'user' },
+      },
+      { surfaceOp: 'append' },
+    );
+
+    const p1Events = session1.snapshotEvents();
+    await p1.persistence.flush(sessId);
+    await p1.ctx.events.parallel('session/flush', session1);
+
+    const sync1 = await p1.service.requestSync(sessId, { localScopeVerified: true });
+    assert(
+      (sync1.status === 'committed' || sync1.status === 'unchanged') && sync1.revision >= 1,
+      `Process 1 S3 archive sync failed: ${JSON.stringify(sync1)}`,
+    );
+    await p1.service.drainArchive();
+
+    const p1LastSeq = p1Events.at(-1).seq;
+    const manifest1 = await backend.readArchive('', sessId);
+    assert(
+      manifest1?.cleanupWatermark === p1LastSeq,
+      `expected cleanupWatermark=${p1LastSeq} after Process 1 sync, got ${manifest1?.cleanupWatermark}`,
+    );
+    const postPruneMsgs = await prisma.aiMessage.findMany({
+      where: { sessionId: sessId },
+      select: { type: true, content: true, metadata: true },
+    });
+    const postPruneIds = postPruneMsgs.map(
+      (r) => (typeof r.metadata === 'string' ? JSON.parse(r.metadata) : r.metadata)?.id,
+    );
+    assert(
+      !postPruneIds.includes('sw-u1') && !postPruneIds.includes('sw-a1'),
+      `pre-compaction SQL rows were not pruned: ${JSON.stringify(postPruneIds)}`,
+    );
+    const cpRow = postPruneMsgs.find((r) => r.type === 'utility_compressor');
+    assert(
+      cpRow && JSON.parse(cpRow.content).length > 0 && postPruneIds.includes('sw-u2'),
+      `real utility_compressor checkpoint or post-compaction row missing: ${JSON.stringify(postPruneIds)}`,
+    );
+    await p1.ctx.fiber.dispose();
+
+    const scriptPath = fileURLToPath(import.meta.url);
+    const coldEventsPath = join(s3WorkDir, 'expected-events.json');
+    writeFileSync(coldEventsPath, JSON.stringify(p1Events));
+
+    // Wipe ALL local state before spawning real Process 2 (fresh OS process).
+    rmSync(sessionsRoot, { recursive: true, force: true });
+    mkdirSync(sessionsRoot, { recursive: true });
+    rmSync(attPath, { force: true });
+
+    const coldEnv = {
+      ...process.env,
+      DSH_SIGKILL_DB_PROVIDER: dbProvider,
+      DSH_SIGKILL_DB_URL: url,
+      DSH_SIGKILL_SESSIONS_ROOT: sessionsRoot,
+      DSH_SIGKILL_SESSION_ID: sessId,
+      DSH_SIGKILL_S3_BUCKET: s3Bucket,
+      DSH_SIGKILL_S3_ACCESS_KEY_ID: s3AccessKeyId,
+      DSH_SIGKILL_S3_SECRET_ACCESS_KEY: s3SecretAccessKey,
+      DSH_COLD_ATT_ROOT: attRoot,
+      DSH_COLD_ATT_REF: JSON.stringify(attRef),
+      DSH_COLD_EVENTS_PATH: coldEventsPath,
+      DSH_COLD_EXPECTED_REV: String(sync1.revision),
+    };
+
+    // Process 2 (fresh child process): cold restore, deepStrictEqual ordered history + attachment hash,
+    // resume Session, append sw-u3, commit rev 2, and write expected p2Events.
+    const coldContinue = spawnSync(process.execPath, [scriptPath], {
+      env: { ...coldEnv, DSH_SIGKILL_PHASE: 'cold-continue' },
+      encoding: 'utf8',
+    });
+    assert(
+      coldContinue.status === 0,
+      `Process 2 cold-continue child failed (status=${coldContinue.status}): ${coldContinue.stderr}`,
+    );
+
+    // Wipe ALL local state a second time before spawning real Process 3 (fresh OS process).
+    rmSync(sessionsRoot, { recursive: true, force: true });
+    mkdirSync(sessionsRoot, { recursive: true });
+    rmSync(attPath, { force: true });
+
+    // Process 3 (fresh child process): second cold restore, deepStrictEqual full ordered history
+    // against p2Events (proving zero reordering/replacement, tool result, attachment hash, and exactly-once sw-u3).
+    const coldVerify = spawnSync(process.execPath, [scriptPath], {
+      env: { ...coldEnv, DSH_SIGKILL_PHASE: 'cold-verify' },
+      encoding: 'utf8',
+    });
+    assert(
+      coldVerify.status === 0,
+      `Process 3 cold-verify child failed (status=${coldVerify.status}): ${coldVerify.stderr}`,
+    );
+    console.log(`${dbProvider} + S3 cross-process cold-restore & continuation E2E passed`);
+
+    // Real abrupt process crash (SIGKILL) recovery test:
+    // Child process 1 commits revision 1 to S3 + SQL and terminates via SIGKILL before pruning;
+    // child process 2 boots fresh and finishes cleanup without re-uploading or losing data.
+    const sigkillSessionsRoot = join(s3WorkDir, 'sigkill-sessions');
+    mkdirSync(sigkillSessionsRoot, { recursive: true });
+    const sigkillSessId = 'sess-s3-sigkill-e2e';
+    const childEnv = {
+      ...process.env,
+      DSH_SIGKILL_DB_PROVIDER: dbProvider,
+      DSH_SIGKILL_DB_URL: url,
+      DSH_SIGKILL_SESSIONS_ROOT: sigkillSessionsRoot,
+      DSH_SIGKILL_SESSION_ID: sigkillSessId,
+      DSH_SIGKILL_S3_BUCKET: s3Bucket,
+      DSH_SIGKILL_S3_ACCESS_KEY_ID: s3AccessKeyId,
+      DSH_SIGKILL_S3_SECRET_ACCESS_KEY: s3SecretAccessKey,
+    };
+
+    const crashRun = spawnSync(process.execPath, [scriptPath], {
+      env: { ...childEnv, DSH_SIGKILL_PHASE: 'crash' },
+      encoding: 'utf8',
+    });
+    assert(
+      crashRun.signal === 'SIGKILL',
+      `expected child to die via SIGKILL, got status=${crashRun.status} signal=${crashRun.signal} stderr=${crashRun.stderr}`,
+    );
+
+    const manifestAfterKill = await backend.readArchive('sigkill-scope', sigkillSessId);
+    assert(
+      manifestAfterKill?.status === 'committed' &&
+        manifestAfterKill.revision === 1 &&
+        manifestAfterKill.cleanupWatermark === null,
+      `expected committed rev 1 with null watermark after SIGKILL, got ${JSON.stringify(manifestAfterKill)}`,
+    );
+    const rowsAfterKill = (
+      await prisma.aiMessage.findMany({
+        where: { sessionId: sigkillSessId },
+        select: { metadata: true },
+      })
+    ).map((r) => (typeof r.metadata === 'string' ? JSON.parse(r.metadata) : r.metadata)?.id);
+    assert(
+      rowsAfterKill.includes('sk-u1') && rowsAfterKill.includes('sk-u2'),
+      `expected pre-prune SQL rows intact after SIGKILL, got ${JSON.stringify(rowsAfterKill)}`,
+    );
+
+    const recoverRun = spawnSync(process.execPath, [scriptPath], {
+      env: { ...childEnv, DSH_SIGKILL_PHASE: 'recover' },
+      encoding: 'utf8',
+    });
+    assert(
+      recoverRun.status === 0,
+      `recovery child failed (status=${recoverRun.status}): ${recoverRun.stderr}`,
+    );
+
+    const manifestAfterRecover = await backend.readArchive('sigkill-scope', sigkillSessId);
+    assert(
+      manifestAfterRecover?.revision === 1 &&
+        manifestAfterRecover.cleanupWatermark === manifestAfterRecover.coveredSeq,
+      `expected rev 1 watermark=${manifestAfterRecover?.coveredSeq} after SIGKILL recovery, got ${JSON.stringify(manifestAfterRecover)}`,
+    );
+    const rowsAfterRecover = (
+      await prisma.aiMessage.findMany({
+        where: { sessionId: sigkillSessId },
+        select: { type: true, metadata: true },
+      })
+    ).map((r) => ({
+      type: r.type,
+      id: (typeof r.metadata === 'string' ? JSON.parse(r.metadata) : r.metadata)?.id,
+    }));
+    assert(
+      !rowsAfterRecover.some((r) => r.id === 'sk-u1') &&
+        rowsAfterRecover.some((r) => r.type === 'utility_compressor') &&
+        rowsAfterRecover.some((r) => r.id === 'sk-u2'),
+      `unexpected SQL rows after SIGKILL recovery: ${JSON.stringify(rowsAfterRecover)}`,
+    );
+
+    // Loss window 1: SIGKILL BEFORE first upload -> wipe local state -> fresh process with
+    // expectedMinSeq detects a gap, SQL stays intact, no manifest committed.
+    const preUploadRoot = join(s3WorkDir, 'sigkill-preupload');
+    mkdirSync(preUploadRoot, { recursive: true });
+    const preUploadSessId = 'sess-s3-sigkill-preupload';
+    const preUploadEnv = {
+      ...childEnv,
+      DSH_SIGKILL_SESSIONS_ROOT: preUploadRoot,
+      DSH_SIGKILL_SESSION_ID: preUploadSessId,
+    };
+    const preUploadCrash = spawnSync(process.execPath, [scriptPath], {
+      env: { ...preUploadEnv, DSH_SIGKILL_PHASE: 'crash-before-first-upload' },
+      encoding: 'utf8',
+    });
+    assert(
+      preUploadCrash.signal === 'SIGKILL',
+      `expected pre-upload child to die via SIGKILL, got status=${preUploadCrash.status} signal=${preUploadCrash.signal} stderr=${preUploadCrash.stderr}`,
+    );
+    assert(
+      (await backend.readArchive('sigkill-scope', preUploadSessId)) === null,
+      'unexpected archive manifest committed before first upload',
+    );
+    const preUploadSqlRows = await prisma.aiMessage.findMany({
+      where: { sessionId: preUploadSessId },
+    });
+    assert(
+      preUploadSqlRows.length === 1,
+      `expected intact SQL row before first upload, got ${preUploadSqlRows.length}`,
+    );
+    rmSync(preUploadRoot, { recursive: true, force: true });
+    mkdirSync(preUploadRoot, { recursive: true });
+    const preUploadGap = spawnSync(process.execPath, [scriptPath], {
+      env: { ...preUploadEnv, DSH_SIGKILL_PHASE: 'prepare-gap', DSH_SIGKILL_EXPECTED_MIN_SEQ: '1' },
+      encoding: 'utf8',
+    });
+    assert(
+      preUploadGap.status === 0,
+      `pre-upload prepare-gap child failed (status=${preUploadGap.status}): ${preUploadGap.stderr}`,
+    );
+
+    // Loss window 2: SIGKILL DURING an observed in-flight HTTP PUT for rev 2 (via loopback proxy
+    // that waits for the first real PUT body chunk while holding completion) -> wipe local state ->
+    // fresh process with expectedMinSeq=2 detects a gap, rev 1 manifest & watermark stay unchanged.
+    const { createServer, request: httpRequest } = await import('node:http');
+    const midTransferRoot = join(s3WorkDir, 'sigkill-midtransfer');
+    mkdirSync(midTransferRoot, { recursive: true });
+    const midTransferSessId = 'sess-s3-sigkill-midtransfer';
+    const upstreamS3 = new URL(process.env.DSH_S3_ENDPOINT);
+    let inFlightPutBarrierReached = false;
+    let midChild = null;
+    const heldResponses = [];
+    const proxy = createServer((req, res) => {
+      if (req.method === 'PUT' && req.url?.includes('/rev-2-')) {
+        heldResponses.push(res);
+        req.once('data', () => {
+          inFlightPutBarrierReached = true;
+          midChild?.kill('SIGKILL');
+        });
+        return;
+      }
+      const upstreamReq = httpRequest(
+        {
+          hostname: upstreamS3.hostname,
+          port: upstreamS3.port,
+          path: req.url,
+          method: req.method,
+          headers: req.headers,
+        },
+        (upstreamRes) => {
+          res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
+          upstreamRes.pipe(res);
+        },
+      );
+      upstreamReq.on('error', (err) => {
+        if (!res.headersSent) res.writeHead(502);
+        res.end(String(err));
+      });
+      req.pipe(upstreamReq);
+    });
+    await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+    const proxyEndpoint = `http://127.0.0.1:${proxy.address().port}`;
+    const midTransferEnv = {
+      ...childEnv,
+      DSH_S3_ENDPOINT: proxyEndpoint,
+      DSH_SIGKILL_SESSIONS_ROOT: midTransferRoot,
+      DSH_SIGKILL_SESSION_ID: midTransferSessId,
+    };
+    let midTransferStderr = '';
+    let midTransferSignal = null;
+    let midTransferStatus = null;
+    try {
+      await new Promise((resolve, reject) => {
+        midChild = spawn(process.execPath, [scriptPath], {
+          env: { ...midTransferEnv, DSH_SIGKILL_PHASE: 'crash-during-transfer' },
+          stdio: ['ignore', 'ignore', 'pipe'],
+        });
+        midChild.stderr.on('data', (chunk) => {
+          midTransferStderr += chunk.toString();
+        });
+        midChild.on('error', reject);
+        midChild.on('exit', (code, signal) => {
+          midTransferStatus = code;
+          midTransferSignal = signal;
+          resolve();
+        });
+      });
+    } finally {
+      for (const r of heldResponses) r.destroy();
+      await new Promise((resolve) => proxy.close(resolve));
+    }
+    assert(
+      inFlightPutBarrierReached && midTransferSignal === 'SIGKILL',
+      `expected in-flight rev-2 PUT barrier + SIGKILL, got barrier=${inFlightPutBarrierReached} status=${midTransferStatus} signal=${midTransferSignal} stderr=${midTransferStderr}`,
+    );
+    const manifestMidTransfer = await backend.readArchive('sigkill-scope', midTransferSessId);
+    assert(
+      manifestMidTransfer?.revision === 1 &&
+        manifestMidTransfer.coveredSeq === 1 &&
+        manifestMidTransfer.cleanupWatermark === 1,
+      `expected rev 1 manifest & watermark unchanged after mid-transfer SIGKILL, got ${JSON.stringify(manifestMidTransfer)}`,
+    );
+    const midTransferSqlIds = (
+      await prisma.aiMessage.findMany({
+        where: { sessionId: midTransferSessId },
+        select: { metadata: true },
+      })
+    ).map((r) => (typeof r.metadata === 'string' ? JSON.parse(r.metadata) : r.metadata)?.id);
+    assert(
+      midTransferSqlIds.includes('mt-u2'),
+      `expected unarchived turn 2 SQL row intact after mid-transfer SIGKILL, got ${JSON.stringify(midTransferSqlIds)}`,
+    );
+    rmSync(midTransferRoot, { recursive: true, force: true });
+    mkdirSync(midTransferRoot, { recursive: true });
+    const midTransferGap = spawnSync(process.execPath, [scriptPath], {
+      env: {
+        ...childEnv,
+        DSH_SIGKILL_SESSIONS_ROOT: midTransferRoot,
+        DSH_SIGKILL_SESSION_ID: midTransferSessId,
+        DSH_SIGKILL_PHASE: 'prepare-gap',
+        DSH_SIGKILL_EXPECTED_MIN_SEQ: '2',
+      },
+      encoding: 'utf8',
+    });
+    assert(
+      midTransferGap.status === 0,
+      `mid-transfer prepare-gap child failed (status=${midTransferGap.status}): ${midTransferGap.stderr}`,
+    );
+
+    console.log(`${dbProvider} + S3 real SIGKILL crash-recovery (all 3 loss windows) E2E passed`);
+  }
+
   await prisma.$disconnect();
   await backend.close();
 
   console.log(`SCENARIO_OK ${dbProvider} (backend-only leg)`);
+}
+
+async function loadStorageE2eModules() {
+  const { createRequire } = await import('node:module');
+  const { pathToFileURL } = await import('node:url');
+  const pkgUrl = (rel) => new URL(`../../../packages/dsh-storage/${rel}`, import.meta.url);
+  const pkgRequire = createRequire(pkgUrl('package.json'));
+  const importFromPkg = (spec) => import(pathToFileURL(pkgRequire.resolve(spec)).href);
+  const { CreateBucketCommand, S3Client } = await importFromPkg('@aws-sdk/client-s3');
+  const { Context } = await importFromPkg('@deepseek-ai/cordis');
+  const { SESSION_FORMAT_VERSION } = await importFromPkg('@deepseek-ai/dsh-session');
+  const { SessionId } = await importFromPkg('@deepseek-ai/dsh-session/types');
+  const PersistedSessionDataService = (
+    await importFromPkg('@deepseek-ai/dsh-session-data-persisted')
+  ).default;
+  const jsonl = await importFromPkg('@deepseek-ai/dsh-session-persistence-jsonl');
+  const { Session } = await importFromPkg('@deepseek-ai/dsh-session-store');
+  const { apply } = await import(pkgUrl('lib/index.js').href);
+  const { DatabaseBackend } = await import(pkgUrl('lib/backends/database.js').href);
+  const { S3ArchiveTransport } = await import(pkgUrl('lib/archive/s3-transport.js').href);
+  return {
+    CreateBucketCommand,
+    S3Client,
+    Context,
+    SESSION_FORMAT_VERSION,
+    SessionId,
+    PersistedSessionDataService,
+    jsonl,
+    Session,
+    apply,
+    DatabaseBackend,
+    S3ArchiveTransport,
+  };
+}
+
+function createDiskAttachmentStore(attRoot) {
+  return {
+    imageHostPath: (ref) => join(attRoot, 'attachments', 'v1', 'images', ref.attachmentId),
+    fileHostPath: (ref) => join(attRoot, 'attachments', 'v1', 'files', ref.attachmentId),
+    readImage: async () => {
+      throw new Error('unexpected image read');
+    },
+    readFileStream: async function* (ref) {
+      yield new Uint8Array(
+        readFileSync(join(attRoot, 'attachments', 'v1', 'files', ref.attachmentId)),
+      );
+    },
+  };
+}
+
+function createS3Config({ endpoint, bucket, prefix, accessKeyId, secretAccessKey }) {
+  return {
+    endpoint,
+    region: 'us-east-1',
+    bucket,
+    prefix,
+    forcePathStyle: true,
+    accessKeyId,
+    secretAccessKey,
+  };
+}
+
+async function runSigkillChildPhase(phase) {
+  const {
+    Context,
+    SESSION_FORMAT_VERSION,
+    SessionId,
+    PersistedSessionDataService,
+    jsonl,
+    Session,
+    apply,
+    DatabaseBackend,
+    S3ArchiveTransport,
+  } = await loadStorageE2eModules();
+
+  const sessionsRoot = process.env.DSH_SIGKILL_SESSIONS_ROOT;
+  const sessId = SessionId(process.env.DSH_SIGKILL_SESSION_ID);
+
+  if (phase === 'cold-continue' || phase === 'cold-verify') {
+    const { createHash } = await import('node:crypto');
+    const attRoot = process.env.DSH_COLD_ATT_ROOT;
+    const attRef = JSON.parse(process.env.DSH_COLD_ATT_REF);
+    const attPath = join(attRoot, 'attachments', 'v1', 'files', attRef.attachmentId);
+    const ctx = new Context();
+    if (phase === 'cold-continue') new PersistedSessionDataService(ctx);
+    await jsonl.apply(ctx, { root: sessionsRoot, compression: 'none' });
+    ctx.provide('attachments', createDiskAttachmentStore(attRoot));
+    apply(ctx, {
+      enabled: true,
+      database: {
+        enabled: true,
+        provider: process.env.DSH_SIGKILL_DB_PROVIDER,
+        url: process.env.DSH_SIGKILL_DB_URL,
+      },
+      archive: {
+        enabled: true,
+        provider: 's3',
+        persistenceRoot: sessionsRoot,
+        s3: createS3Config({
+          endpoint: process.env.DSH_S3_ENDPOINT,
+          bucket: process.env.DSH_SIGKILL_S3_BUCKET,
+          prefix: 'ci-e2e/',
+          accessKeyId: process.env.DSH_SIGKILL_S3_ACCESS_KEY_ID,
+          secretAccessKey: process.env.DSH_SIGKILL_S3_SECRET_ACCESS_KEY,
+        }),
+        retention: { pruneArchivedMessages: true },
+      },
+    });
+    const service = ctx.get('dshStorage');
+    const persistence = ctx.get('sessionPersistence');
+    const prep = await service.prepareSession(sessId);
+    assert(
+      prep.state === 'restored-from-archive',
+      `${phase} expected restored-from-archive, got ${JSON.stringify(prep)}`,
+    );
+    const readH = await persistence.open(sessId, 'read');
+    const restored = await readH.read(0);
+    await readH.close();
+    const expectedEvents = JSON.parse(readFileSync(process.env.DSH_COLD_EVENTS_PATH, 'utf8'));
+    deepStrictEqual(restored.events, expectedEvents);
+    const restoredAtt = await service.ensureLocalAttachment(sessId, {
+      kind: 'file',
+      ref: attRef,
+    });
+    assert(
+      restoredAtt.restored === true &&
+        createHash('sha256').update(readFileSync(attPath)).digest('hex') === attRef.attachmentId,
+      `${phase} attachment restore hash mismatch: ${JSON.stringify(restoredAtt)}`,
+    );
+    if (phase === 'cold-continue') {
+      const session2 = Session.fromData(await ctx.sessionData.open(sessId, { mode: 'write' }), {
+        mode: 'resume',
+      });
+      for (const ev of session2.snapshotEvents().slice(restored.events.length)) {
+        await ctx.events.parallel('session/event', session2, ev);
+      }
+      const u3 = session2.append(
+        'user/message',
+        {
+          id: 'sw-u3',
+          role: 'user',
+          content: [{ type: 'text', text: 'turn 2 after cold restore' }],
+          source: { kind: 'user' },
+        },
+        { surfaceOp: 'append' },
+      );
+      await ctx.events.parallel('session/event', session2, u3);
+      await persistence.flush(sessId);
+      await ctx.events.parallel('session/flush', session2);
+      const p2Events = session2.snapshotEvents();
+      const sync2 = await service.requestSync(sessId, { localScopeVerified: true });
+      const prevRev = Number(process.env.DSH_COLD_EXPECTED_REV);
+      assert(
+        sync2.status === 'committed' && sync2.revision === prevRev + 1,
+        `cold-continue sync rev 2 failed: ${JSON.stringify(sync2)}`,
+      );
+      writeFileSync(process.env.DSH_COLD_EVENTS_PATH, JSON.stringify(p2Events));
+      await session2.data.close();
+    }
+    await ctx.fiber.dispose();
+    return;
+  }
+
+  const db = new DatabaseBackend({
+    provider: process.env.DSH_SIGKILL_DB_PROVIDER,
+    url: process.env.DSH_SIGKILL_DB_URL,
+  });
+  await db.init();
+  if (phase === 'crash') {
+    db.pruneArchivedMessages = async () => {
+      process.kill(process.pid, 'SIGKILL');
+      return new Promise(() => {});
+    };
+  }
+
+  const s3Transport = new S3ArchiveTransport(
+    createS3Config({
+      endpoint: process.env.DSH_S3_ENDPOINT,
+      bucket: process.env.DSH_SIGKILL_S3_BUCKET,
+      prefix: 'ci-sigkill/',
+      accessKeyId: process.env.DSH_SIGKILL_S3_ACCESS_KEY_ID,
+      secretAccessKey: process.env.DSH_SIGKILL_S3_SECRET_ACCESS_KEY,
+    }),
+  );
+  const killNextPut = phase === 'crash-before-first-upload';
+  const origPutObject = s3Transport.putObject.bind(s3Transport);
+  s3Transport.putObject = async (params) => {
+    if (killNextPut) {
+      process.kill(process.pid, 'SIGKILL');
+      return new Promise(() => {});
+    }
+    return origPutObject(params);
+  };
+
+  const ctx = new Context();
+  if (phase !== 'recover' && phase !== 'prepare-gap') new PersistedSessionDataService(ctx);
+  await jsonl.apply(ctx, { root: sessionsRoot, compression: 'none' });
+  ctx.provide('dshStorageResolver', {
+    leaseBackend: async () => ({ backend: db, targetId: 'sigkill-db', release: () => {} }),
+  });
+  ctx.provide('dshArchiveTransport', s3Transport);
+  apply(ctx, {
+    enabled: true,
+    database: { enabled: false, provider: process.env.DSH_SIGKILL_DB_PROVIDER, url: '' },
+    archive: {
+      enabled: true,
+      provider: 'custom',
+      persistenceRoot: sessionsRoot,
+      triggers: { compaction: false },
+      retention: { pruneArchivedMessages: true },
+    },
+  });
+
+  const service = ctx.get('dshStorage');
+  if (phase === 'prepare-gap') {
+    const expectedMinSeq = Number(process.env.DSH_SIGKILL_EXPECTED_MIN_SEQ);
+    const prep = await service.prepareSession(sessId, {
+      scope: 'sigkill-scope',
+      expectedMinSeq,
+    });
+    assert(
+      prep.state === 'gap',
+      `expected gap for expectedMinSeq=${expectedMinSeq}, got ${JSON.stringify(prep)}`,
+    );
+    await ctx.fiber.dispose();
+    await db.close();
+    return;
+  }
+
+  if (phase === 'crash-before-first-upload' || phase === 'crash-during-transfer') {
+    const persistence = ctx.get('sessionPersistence');
+    const session = Session.fromData(
+      await ctx.sessionData.create({
+        version: SESSION_FORMAT_VERSION,
+        id: sessId,
+        cwd: sessionsRoot,
+        createdAt: 1700003100000,
+        isSeeded: false,
+        delegationDepth: 0,
+      }),
+      { mode: 'create' },
+    );
+    service.bindSession(session, 'sigkill-scope');
+    const emit = async (type, data, opts) => {
+      const ev = session.append(type, data, opts);
+      await ctx.events.parallel('session/event', session, ev);
+    };
+    await emit('turn/start', { turn: 1 });
+    await emit(
+      'user/message',
+      {
+        id: phase === 'crash-before-first-upload' ? 'pu-u1' : 'mt-u1',
+        role: 'user',
+        content: [{ type: 'text', text: 'turn 1' }],
+        source: { kind: 'user' },
+      },
+      { surfaceOp: 'append' },
+    );
+    await persistence.flush(sessId);
+    await ctx.events.parallel('session/flush', session);
+    if (phase === 'crash-before-first-upload') {
+      await service.requestSync(sessId, { scope: 'sigkill-scope', localScopeVerified: true });
+      return;
+    }
+    const rev1 = await service.requestSync(sessId, {
+      scope: 'sigkill-scope',
+      localScopeVerified: true,
+    });
+    assert(
+      rev1.status === 'committed' && rev1.revision === 1,
+      `expected rev 1, got ${JSON.stringify(rev1)}`,
+    );
+    await emit(
+      'user/message',
+      {
+        id: 'mt-u2',
+        role: 'user',
+        content: [{ type: 'text', text: 'turn 2 lost mid-transfer' }],
+        source: { kind: 'user' },
+      },
+      { surfaceOp: 'append' },
+    );
+    await persistence.flush(sessId);
+    await ctx.events.parallel('session/flush', session);
+    // Proxy observes the first HTTP PUT body chunk for rev-2 and SIGKILLs this process in-flight.
+    await service.requestSync(sessId, { scope: 'sigkill-scope', localScopeVerified: true });
+    return;
+  }
+  if (phase === 'crash') {
+    const persistence = ctx.get('sessionPersistence');
+    const session = Session.fromData(
+      await ctx.sessionData.create({
+        version: SESSION_FORMAT_VERSION,
+        id: sessId,
+        cwd: sessionsRoot,
+        createdAt: 1700003000000,
+        isSeeded: false,
+        delegationDepth: 0,
+      }),
+      { mode: 'create' },
+    );
+    service.bindSession(session, 'sigkill-scope');
+    const emit = async (type, data, opts) => {
+      const ev = session.append(type, data, opts);
+      await ctx.events.parallel('session/event', session, ev);
+    };
+    await emit('turn/start', { turn: 1 });
+    await emit(
+      'user/message',
+      {
+        id: 'sk-u1',
+        role: 'user',
+        content: [{ type: 'text', text: 'before sigkill' }],
+        source: { kind: 'user' },
+      },
+      { surfaceOp: 'append' },
+    );
+    await emit('compaction/start', { compactionId: 'sk-cmp-1', turn: 1 });
+    await emit('compaction/summary', {
+      compactionId: 'sk-cmp-1',
+      turn: 1,
+      shadowedRange: { start: 1, end: 1 },
+      shadowedSeqs: [1],
+      summary: 'sigkill summary',
+    });
+    await emit('compaction/end', { compactionId: 'sk-cmp-1', turn: 1 });
+    await emit('turn/end', { turn: 1 });
+    await emit(
+      'user/message',
+      {
+        id: 'sk-u2',
+        role: 'user',
+        content: [{ type: 'text', text: 'after compaction' }],
+        source: { kind: 'user' },
+      },
+      { surfaceOp: 'append' },
+    );
+    await persistence.flush(sessId);
+    await ctx.events.parallel('session/flush', session);
+    await service.requestSync(sessId, { scope: 'sigkill-scope', localScopeVerified: true });
+    return;
+  }
+
+  const outcome = await service.requestSync(sessId, {
+    scope: 'sigkill-scope',
+    localScopeVerified: true,
+  });
+  assert(
+    outcome.status === 'unchanged' && outcome.revision === 1,
+    `expected unchanged rev 1 recovery, got ${JSON.stringify(outcome)}`,
+  );
+  await ctx.fiber.dispose();
+  await db.close();
 }

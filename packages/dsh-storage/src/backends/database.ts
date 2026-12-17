@@ -20,9 +20,12 @@ import type {
   CommitArchiveInput,
   CommitArchiveResult,
   MessageRow,
+  PruneArchivedMessagesInput,
+  PruneArchivedMessagesResult,
   SessionArchiveRecord,
   SessionRow,
   StorageBackend,
+  VerifiedCompactionCheckpoint,
 } from '../types.js';
 
 export type DatabaseProvider = 'mysql' | 'postgresql' | 'sqlite' | 'sqlserver';
@@ -32,6 +35,38 @@ export interface DatabaseBackendConfig {
   /** Full connection URL, e.g. mysql://user:pass@host:3306/dbname, file:/data/dsh.db */
   url: string;
 }
+
+interface PruneContext {
+  readonly scope: string;
+  readonly sessionId: string;
+  readonly expectedRevision: number;
+  readonly archiveRow: { readonly objectKey: string; readonly cleanupWatermark: number | null };
+  readonly committedCoveredSeq: number;
+  readonly batchSize: number;
+  readonly pruneActiveBeforeCheckpoint: VerifiedCompactionCheckpoint | null;
+  readonly hasVerifiedCheckpoint: boolean;
+  readonly verifiedById: Map<string, number>;
+  readonly verifiedToolResults: Map<string, string>;
+  readonly verifiedCheckpoints: Map<string, number>;
+}
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(',')}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(',')}}`;
+}
+
+function toolResultDigest(result: unknown, error: unknown): string {
+  return canonicalJson({
+    result,
+    ...(error !== undefined ? { error } : {}),
+  });
+}
+
+class PruneRollbackError extends Error {}
 
 /**
  * Deterministic primary key for a row: one logical id maps to one row, so
@@ -47,12 +82,40 @@ function pk(value: string): string {
 
 const ARCHIVE_IN_PROGRESS = 'dsh-storage:archive-in-progress';
 const TOKEN_BASELINE_KEY = 'dsh-storage:token-baseline';
+const MESSAGE_COUNT_BASELINE_KEY = 'dsh-storage:message-count-baseline';
+const ARCHIVED_HISTORY_KEY = 'dsh-storage:archived-history';
 
 function metadataOf(value: unknown): Record<string, unknown> {
   const parsed = typeof value === 'string' ? JSON.parse(value) : value;
   return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
     ? (parsed as Record<string, unknown>)
     : {};
+}
+
+function isArchivedHistory(metadata: unknown): boolean {
+  return metadataOf(metadata)[ARCHIVED_HISTORY_KEY] === true;
+}
+
+function parseToolCalls(value: unknown): { ok: true; calls: any[] } | { ok: false } {
+  if (value == null) return { ok: true, calls: [] };
+  try {
+    const parsed = typeof value === 'string' ? JSON.parse(value) : value;
+    return Array.isArray(parsed) ? { ok: true, calls: parsed } : { ok: false };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function minDate(a: Date | null | undefined, b: Date | null | undefined): Date | null {
+  if (!a) return b ?? null;
+  if (!b) return a;
+  return a.getTime() <= b.getTime() ? a : b;
+}
+
+function maxDate(a: Date | null | undefined, b: Date | null | undefined): Date | null {
+  if (!a) return b ?? null;
+  if (!b) return a;
+  return a.getTime() >= b.getTime() ? a : b;
 }
 
 /**
@@ -123,10 +186,22 @@ export async function createAdapter(config: DatabaseBackendConfig): Promise<unkn
 }
 
 export class DatabaseBackend implements StorageBackend {
+  private static readonly MAX_ACTIVE_ROLLUP_CACHE = 1024;
   readonly name = 'database';
   private prisma: any = null;
+  /** Bounded LRU cache (`sessionId -> ai_chat_histories.id`) to keep event writes O(1). */
+  private readonly activeRollupIds = new Map<string, string>();
 
   constructor(private config: DatabaseBackendConfig) {}
+
+  private cacheActiveRollupId(sessionId: string, id: string): void {
+    this.activeRollupIds.delete(sessionId);
+    this.activeRollupIds.set(sessionId, id);
+    if (this.activeRollupIds.size > DatabaseBackend.MAX_ACTIVE_ROLLUP_CACHE) {
+      const oldest = this.activeRollupIds.keys().next().value;
+      if (oldest !== undefined) this.activeRollupIds.delete(oldest);
+    }
+  }
 
   private client(): any {
     if (!this.prisma) throw new Error('dsh-storage database is not initialized');
@@ -340,10 +415,75 @@ export class DatabaseBackend implements StorageBackend {
     });
   }
 
+  /**
+   * Locate active (non-archived) rollup rows for a session using bounded cursor pages.
+   * Archived histories carry `ARCHIVED_HISTORY_KEY: true` so deleting their last linked
+   * message never turns an archived rollup back into the active one.
+   */
+  private async findActiveRollups(
+    client: any,
+    sessionId: string,
+    options?: { excludeId?: string; onlyFirst?: boolean },
+  ): Promise<any[]> {
+    const excludeId = options?.excludeId;
+    const onlyFirst = Boolean(options?.onlyFirst);
+    // Fast O(1) path: look up the cached stable active rollup row ID by primary key.
+    if (onlyFirst && !excludeId) {
+      const cachedId = this.activeRollupIds.get(sessionId);
+      if (cachedId) {
+        const cached = await client.aiChatHistory.findFirst({
+          where: { id: cachedId, sessionId, deletedAt: null, messages: { none: {} } },
+        });
+        if (cached && !isArchivedHistory(cached.metadata)) {
+          this.cacheActiveRollupId(sessionId, cachedId);
+          return [cached];
+        }
+        this.activeRollupIds.delete(sessionId);
+      }
+    }
+
+    const active: any[] = [];
+    const pageSize = 50;
+    let cursorId: string | undefined;
+    while (true) {
+      const where: Record<string, unknown> = {
+        sessionId,
+        deletedAt: null,
+        messages: { none: {} },
+        ...(excludeId ? { id: { not: excludeId } } : {}),
+      };
+      const rows =
+        (await client.aiChatHistory.findMany({
+          where,
+          orderBy: [{ lastMessageAt: 'desc' }, { id: 'desc' }],
+          ...(cursorId ? { cursor: { id: cursorId }, skip: 1 } : {}),
+          take: pageSize,
+        })) ?? [];
+      if (rows.length === 0) break;
+      for (const row of rows) {
+        if (!isArchivedHistory(row?.metadata)) {
+          active.push(row);
+          if (onlyFirst) {
+            if (typeof row?.id === 'string' && !excludeId) {
+              this.cacheActiveRollupId(sessionId, row.id);
+            }
+            return active;
+          }
+        }
+      }
+      if (rows.length < pageSize) break;
+      const lastId = rows.at(-1)?.id;
+      if (typeof lastId !== 'string' || lastId === cursorId) break;
+      cursorId = lastId;
+    }
+    if (active.length > 0 && typeof active[0]?.id === 'string' && !excludeId) {
+      this.cacheActiveRollupId(sessionId, active[0].id);
+    }
+    return active;
+  }
+
   async readSession(sessionId: string): Promise<SessionRow | null> {
-    const row = await this.client().aiChatHistory.findFirst({
-      where: { sessionId, deletedAt: null, messages: { none: {} } },
-    });
+    const [row] = await this.findActiveRollups(this.client(), sessionId, { onlyFirst: true });
     if (!row) return null;
     return {
       sessionId: row.sessionId,
@@ -367,10 +507,12 @@ export class DatabaseBackend implements StorageBackend {
     // processing per session (see the per-session chain in index.ts). The
     // cuid primary key matches the source project and early-scaffold rows,
     // so existing data is continued, never duplicated.
-    const existing = await client.aiChatHistory.findFirst({
-      where: { sessionId: row.sessionId, deletedAt: null, messages: { none: {} } },
-      select: { id: true },
-    });
+    const [existing] = await this.findActiveRollups(client, row.sessionId, { onlyFirst: true });
+    let cleanMetadata = row.metadata;
+    if (cleanMetadata && ARCHIVED_HISTORY_KEY in cleanMetadata) {
+      const { [ARCHIVED_HISTORY_KEY]: _omitted, ...rest } = cleanMetadata;
+      cleanMetadata = rest;
+    }
     const data = {
       sessionId: row.sessionId,
       title: row.title ?? undefined,
@@ -378,12 +520,18 @@ export class DatabaseBackend implements StorageBackend {
       totalTokens: BigInt(row.totalTokens),
       firstMessageAt: row.firstMessageAt ?? undefined,
       lastMessageAt: row.lastMessageAt ?? undefined,
-      metadata: this.jsonField(row.metadata),
+      metadata: this.jsonField(cleanMetadata),
     };
     if (existing) {
       await client.aiChatHistory.update({ where: { id: existing.id }, data });
+      if (typeof existing.id === 'string') {
+        this.cacheActiveRollupId(row.sessionId, existing.id);
+      }
     } else {
-      await client.aiChatHistory.create({ data });
+      const created = await client.aiChatHistory.create({ data });
+      if (typeof created?.id === 'string') {
+        this.cacheActiveRollupId(row.sessionId, created.id);
+      }
     }
   }
 
@@ -411,32 +559,17 @@ export class DatabaseBackend implements StorageBackend {
       const expected = stats._count._all as number;
       // A previous batch may have attached messages already. Resume that marked
       // history before considering a newer active rollup or an empty finalization.
-      const interrupted = await tx.aiMessage.findFirst({
-        where: { sessionId, historyId: { not: null }, deletedAt: null },
-        orderBy: [{ updatedAt: 'desc' }, { id: 'desc' }],
-        select: { historyId: true },
-      });
-      if (interrupted?.historyId) {
-        const candidate = await tx.aiChatHistory.findFirst({
-          where: { id: interrupted.historyId },
-          select: { metadata: true },
-        });
-        if (metadataOf(candidate?.metadata)[ARCHIVE_IN_PROGRESS] === true)
-          return { expected, historyId: interrupted.historyId };
-      }
+      const interruptedHistoryId = await this.findInProgressHistoryId(tx, sessionId);
+      if (interruptedHistoryId) return { expected, historyId: interruptedHistoryId };
       if (expected === 0) return { expected, historyId: null };
 
+      // Active rollups have no attached messages and are not marked archived.
+      const [active] = await this.findActiveRollups(tx, sessionId, { onlyFirst: true });
       const rollup = {
-        messageCount: expected,
-        firstMessageAt: stats._min.createdAt,
-        lastMessageAt: stats._max.createdAt,
+        messageCount: Math.max(active?.messageCount ?? 0, expected),
+        firstMessageAt: minDate(active?.firstMessageAt, stats._min.createdAt),
+        lastMessageAt: maxDate(active?.lastMessageAt, stats._max.createdAt),
       };
-
-      // Active rollups have no attached messages; an archive gains them below.
-      const active = await tx.aiChatHistory.findFirst({
-        where: { sessionId, deletedAt: null, messages: { none: {} } },
-        select: { id: true, metadata: true, totalTokens: true },
-      });
       if (active) {
         await tx.aiChatHistory.update({
           where: { id: active.id },
@@ -445,10 +578,12 @@ export class DatabaseBackend implements StorageBackend {
             metadata: this.jsonField({
               ...metadataOf(active.metadata),
               [TOKEN_BASELINE_KEY]: Number(active.totalTokens ?? 0n),
+              [MESSAGE_COUNT_BASELINE_KEY]: rollup.messageCount,
               [ARCHIVE_IN_PROGRESS]: true,
             }),
           },
         });
+        this.activeRollupIds.delete(sessionId);
         return { expected, historyId: active.id };
       }
 
@@ -457,10 +592,14 @@ export class DatabaseBackend implements StorageBackend {
           sessionId,
           ...rollup,
           totalTokens: 0n,
-          metadata: this.jsonField({ [ARCHIVE_IN_PROGRESS]: true }),
+          metadata: this.jsonField({
+            [MESSAGE_COUNT_BASELINE_KEY]: rollup.messageCount,
+            [ARCHIVE_IN_PROGRESS]: true,
+          }),
         },
         select: { id: true },
       });
+      this.activeRollupIds.delete(sessionId);
       return { expected, historyId: history.id };
     });
     if (!historyId) return null;
@@ -493,13 +632,18 @@ export class DatabaseBackend implements StorageBackend {
       });
       const current = await tx.aiChatHistory.findFirst({
         where: { id: historyId },
-        select: { metadata: true, totalTokens: true },
+        select: {
+          metadata: true,
+          totalTokens: true,
+          messageCount: true,
+          firstMessageAt: true,
+          lastMessageAt: true,
+        },
       });
-      const latestActive = await tx.aiChatHistory.findFirst({
-        where: { sessionId, id: { not: historyId }, deletedAt: null, messages: { none: {} } },
-        orderBy: { lastMessageAt: 'desc' },
-        select: { totalTokens: true, metadata: true },
+      const otherActiveRollups = await this.findActiveRollups(tx, sessionId, {
+        excludeId: historyId,
       });
+      const latestActive = otherActiveRollups[0];
       const currentTokens = current?.totalTokens ?? 0n;
       const baselineValue = metadataOf(latestActive?.metadata)[TOKEN_BASELINE_KEY];
       const baseline = Number(baselineValue);
@@ -513,39 +657,69 @@ export class DatabaseBackend implements StorageBackend {
         // Legacy rows without a baseline keep the cumulative compatibility path.
         totalTokens = latestActive.totalTokens;
       }
-      const metadata = { ...metadataOf(current?.metadata) };
+
+      // Preserve restart-only message count deltas across an interrupted archive,
+      // even when earlier rows were pruned before the interruption.
+      const currentCount = current?.messageCount ?? 0;
+      const countBaselineValue = metadataOf(latestActive?.metadata)[MESSAGE_COUNT_BASELINE_KEY];
+      const countBaseline = Number(countBaselineValue);
+      let messageCount = Math.max(currentCount, stats._count._all);
+      if (latestActive && Number.isSafeInteger(countBaseline) && countBaseline >= 0) {
+        const countDelta = (latestActive.messageCount ?? 0) - countBaseline;
+        if (countDelta > 0) {
+          messageCount = Math.max(messageCount, currentCount + countDelta);
+        }
+      } else if (
+        latestActive &&
+        (latestActive.messageCount ?? 0) > 0 &&
+        currentCount > stats._count._all
+      ) {
+        // Restart-only active rollup without an explicit count baseline: add its delta on top
+        // of the pruned lifetime count so post-restart messages are not lost when it is reset.
+        messageCount = Math.max(messageCount, currentCount + latestActive.messageCount);
+      }
+
+      const metadata: Record<string, unknown> = {
+        ...metadataOf(current?.metadata),
+        [ARCHIVED_HISTORY_KEY]: true,
+      };
       delete metadata[ARCHIVE_IN_PROGRESS];
       await tx.aiChatHistory.update({
         where: { id: historyId },
         data: {
-          messageCount: stats._count._all,
+          messageCount,
           totalTokens,
-          firstMessageAt: stats._min.createdAt,
-          lastMessageAt: stats._max.createdAt,
+          firstMessageAt: minDate(
+            minDate(current?.firstMessageAt, latestActive?.firstMessageAt),
+            stats._min.createdAt,
+          ),
+          lastMessageAt: maxDate(
+            maxDate(current?.lastMessageAt, latestActive?.lastMessageAt),
+            stats._max.createdAt,
+          ),
           metadata: this.jsonField(metadata),
         },
       });
       // A recovery may have created a second active rollup during the failed
-      // batches. Do not let its pre-archive counts seed the next live segment.
-      await tx.aiChatHistory.updateMany({
-        where: { sessionId, id: { not: historyId }, deletedAt: null, messages: { none: {} } },
-        data: { messageCount: 0, totalTokens: 0n, firstMessageAt: null, lastMessageAt: null },
-      });
-      const activeRollups = await tx.aiChatHistory.findMany({
-        where: { sessionId, id: { not: historyId }, deletedAt: null, messages: { none: {} } },
-        select: { id: true, metadata: true },
-      });
-      for (const active of activeRollups ?? []) {
-        // A completed archive must not leak its retry marker or stale baseline
-        // into the next live segment, or the next archive will skip freezing.
+      // batches. Reset only genuine active rollups by stable row ID so previously
+      // archived histories (whose messages may have been pruned) are never touched.
+      for (const active of otherActiveRollups) {
         const activeMetadata = { ...metadataOf(active.metadata) };
         delete activeMetadata[ARCHIVE_IN_PROGRESS];
         delete activeMetadata[TOKEN_BASELINE_KEY];
+        delete activeMetadata[MESSAGE_COUNT_BASELINE_KEY];
         await tx.aiChatHistory.update({
           where: { id: active.id },
-          data: { metadata: this.jsonField(activeMetadata) },
+          data: {
+            messageCount: 0,
+            totalTokens: 0n,
+            firstMessageAt: null,
+            lastMessageAt: null,
+            metadata: this.jsonField(activeMetadata),
+          },
         });
       }
+      this.activeRollupIds.delete(sessionId);
     });
     return historyId;
   }
@@ -680,7 +854,546 @@ export class DatabaseBackend implements StorageBackend {
     }
   }
 
+  private async verifyPrunePreconditions(
+    client: any,
+    input: PruneArchivedMessagesInput,
+  ): Promise<{ ok: false; result: PruneArchivedMessagesResult } | ({ ok: true } & PruneContext)> {
+    const archiveRow = await client.dshSessionArchive.findUnique({
+      where: { scope_sessionId: { scope: input.scope, sessionId: input.sessionId } },
+    });
+    if (archiveRow?.status !== 'committed' || !archiveRow.objectKey) {
+      return {
+        ok: false,
+        result: { prunedCount: 0, cleanupWatermark: null, skippedReason: 'not-committed' },
+      };
+    }
+    const existingWatermark = (archiveRow.cleanupWatermark as number | null) ?? null;
+    const committedCoveredSeq = archiveRow.coveredSeq as number;
+    if (
+      archiveRow.revision !== input.expectedRevision ||
+      !Number.isSafeInteger(committedCoveredSeq) ||
+      input.coveredSeq !== committedCoveredSeq
+    ) {
+      return {
+        ok: false,
+        result: {
+          prunedCount: 0,
+          cleanupWatermark: existingWatermark,
+          skippedReason: 'revision-mismatch',
+        },
+      };
+    }
+    if (!Array.isArray(input.verifiedMessageEvents)) {
+      return {
+        ok: false,
+        result: {
+          prunedCount: 0,
+          cleanupWatermark: existingWatermark,
+          skippedReason: 'verification-required',
+        },
+      };
+    }
+
+    const cp = input.pruneActiveBeforeCheckpoint ?? null;
+    if (cp !== null) {
+      if (
+        typeof cp.compactionId !== 'string' ||
+        cp.compactionId.length === 0 ||
+        !Number.isSafeInteger(cp.seq) ||
+        cp.seq > committedCoveredSeq
+      ) {
+        return {
+          ok: false,
+          result: {
+            prunedCount: 0,
+            cleanupWatermark: existingWatermark,
+            skippedReason: 'revision-mismatch',
+          },
+        };
+      }
+    }
+
+    // Confirm exact (compactionId, seq) checkpoint durability in SQL before pruning active rows.
+    let hasVerifiedCheckpoint = false;
+    if (cp !== null) {
+      const checkpoints =
+        (await client.aiMessage.findMany({
+          where: {
+            sessionId: input.sessionId,
+            historyId: null,
+            deletedAt: null,
+            type: 'utility_compressor',
+          },
+          select: { id: true, metadata: true },
+        })) ?? [];
+      hasVerifiedCheckpoint = checkpoints.some((row: any) => {
+        const meta = metadataOf(row.metadata);
+        const cpId = typeof meta.id === 'string' && meta.id ? meta.id : row.id;
+        return cpId === cp.compactionId && meta.seq === cp.seq;
+      });
+    }
+
+    return {
+      ok: true,
+      scope: input.scope,
+      sessionId: input.sessionId,
+      expectedRevision: input.expectedRevision,
+      archiveRow: {
+        objectKey: archiveRow.objectKey as string,
+        cleanupWatermark: existingWatermark,
+      },
+      committedCoveredSeq,
+      batchSize: Math.max(1, input.batchSize ?? 100),
+      pruneActiveBeforeCheckpoint: cp,
+      hasVerifiedCheckpoint,
+      verifiedById: new Map(input.verifiedMessageEvents.map((ev) => [ev.id, ev.seq])),
+      verifiedToolResults: (() => {
+        const map = new Map<string, string | null>();
+        for (const item of input.verifiedToolResults ?? []) {
+          const digest = toolResultDigest(item.result, item.error);
+          const prev = map.get(item.callId);
+          if (prev === undefined) map.set(item.callId, digest);
+          else if (prev !== digest) map.set(item.callId, null);
+        }
+        const unique = new Map<string, string>();
+        for (const [k, v] of map) {
+          if (v !== null) unique.set(k, v);
+        }
+        return unique;
+      })(),
+      verifiedCheckpoints: new Map(
+        (input.verifiedCompactionCheckpoints ?? []).map((item) => [item.compactionId, item.seq]),
+      ),
+    };
+  }
+
+  private async findInProgressHistoryId(tx: any, sessionId: string): Promise<string | null> {
+    const latestLinked = await tx.aiMessage.findFirst({
+      where: { sessionId, historyId: { not: null }, deletedAt: null },
+      orderBy: [{ updatedAt: 'desc' }, { id: 'desc' }],
+      select: { historyId: true },
+    });
+    if (!latestLinked?.historyId) return null;
+    const candidate = await tx.aiChatHistory.findFirst({
+      where: { id: latestLinked.historyId },
+      select: { metadata: true },
+    });
+    return metadataOf(candidate?.metadata)[ARCHIVE_IN_PROGRESS] === true
+      ? (latestLinked.historyId as string)
+      : null;
+  }
+
+  private async forEachMessagePage(
+    client: any,
+    sessionId: string,
+    batchSize: number,
+    onPage: (page: any[]) => Promise<boolean> | boolean,
+  ): Promise<void> {
+    let cursorId: string | undefined;
+    while (true) {
+      const page =
+        (await client.aiMessage.findMany({
+          where: {
+            sessionId,
+            deletedAt: null,
+            ...(cursorId ? { id: { gt: cursorId } } : {}),
+          },
+          select: {
+            id: true,
+            historyId: true,
+            type: true,
+            metadata: true,
+            toolCalls: true,
+            updatedAt: true,
+          },
+          orderBy: { id: 'asc' },
+          take: batchSize,
+        })) ?? [];
+      if (page.length === 0) break;
+      cursorId = page.at(-1).id as string;
+      const keepGoing = await onPage(page);
+      if (!keepGoing || page.length < batchSize) break;
+    }
+  }
+
+  private classifyPruneRow(
+    row: any,
+    ctx: PruneContext,
+  ):
+    | { kind: 'skip' }
+    | { kind: 'missing-checkpoint' }
+    | { kind: 'divergent' }
+    | {
+        kind: 'candidate';
+        candidate: { id: string; historyId: string | null; type: string; updatedAt: Date | null };
+      } {
+    const meta = metadataOf(row.metadata);
+    const seq = meta.seq;
+    if (typeof seq !== 'number' || !Number.isSafeInteger(seq)) return { kind: 'skip' };
+    if (seq > ctx.committedCoveredSeq) return { kind: 'skip' };
+
+    if (row.historyId === null) {
+      if (
+        row.type === 'utility_compressor' ||
+        ctx.pruneActiveBeforeCheckpoint === null ||
+        seq >= ctx.pruneActiveBeforeCheckpoint.seq
+      ) {
+        return { kind: 'skip' };
+      }
+      if (!ctx.hasVerifiedCheckpoint) {
+        return { kind: 'missing-checkpoint' };
+      }
+    }
+
+    if (row.type === 'utility_compressor') {
+      const cpId = typeof meta.id === 'string' && meta.id ? meta.id : row.id;
+      if (ctx.verifiedCheckpoints.get(cpId) !== seq) {
+        return { kind: 'divergent' };
+      }
+    } else {
+      const logicalId = typeof meta.id === 'string' && meta.id ? meta.id : row.id;
+      if (ctx.verifiedById.get(logicalId) !== seq) {
+        return { kind: 'divergent' };
+      }
+      if (row.type === 'model') {
+        const parsedCalls = parseToolCalls(row.toolCalls);
+        if (!parsedCalls.ok) return { kind: 'divergent' };
+        for (const call of parsedCalls.calls) {
+          if (
+            call &&
+            typeof call === 'object' &&
+            (call.result !== undefined || call.error !== undefined)
+          ) {
+            if (typeof call.id !== 'string') {
+              return { kind: 'divergent' };
+            }
+            const expectedDigest = ctx.verifiedToolResults.get(call.id);
+            if (
+              expectedDigest === undefined ||
+              toolResultDigest(call.result, call.error) !== expectedDigest
+            ) {
+              return { kind: 'divergent' };
+            }
+          }
+        }
+      }
+    }
+
+    return {
+      kind: 'candidate',
+      candidate: {
+        id: row.id as string,
+        historyId: (row.historyId as string | null) ?? null,
+        type: String(row.type ?? ''),
+        updatedAt: row.updatedAt instanceof Date ? row.updatedAt : null,
+      },
+    };
+  }
+
+  private async executePruneBatch(
+    client: any,
+    ctx: PruneContext,
+    toDelete: ReadonlyArray<{
+      id: string;
+      historyId: string | null;
+      type: string;
+      updatedAt: Date | null;
+    }>,
+    markedHistories: Set<string>,
+    inProgressHistories: Set<string>,
+  ): Promise<
+    | { aborted: true; watermark: number | null }
+    | { aborted: false; count: number; skippedInProgress: boolean; concurrentMutation: boolean }
+  > {
+    const rowPredicate = (
+      rows: ReadonlyArray<{ id: string; historyId?: string | null; updatedAt: Date | null }>,
+      fixedHistoryId?: string | null,
+    ) => {
+      const hasUpdatedAt = rows.some((r) => r.updatedAt !== null);
+      if (fixedHistoryId !== undefined && !hasUpdatedAt) {
+        return { id: { in: rows.map((r) => r.id) }, historyId: fixedHistoryId, deletedAt: null };
+      }
+      return {
+        ...(fixedHistoryId !== undefined ? { historyId: fixedHistoryId } : {}),
+        deletedAt: null,
+        OR: rows.map((r) => ({
+          id: r.id,
+          ...(fixedHistoryId === undefined ? { historyId: r.historyId } : {}),
+          ...(r.updatedAt ? { updatedAt: r.updatedAt } : {}),
+        })),
+      };
+    };
+
+    try {
+      return await client.$transaction(async (tx: any) => {
+        // Acquire an exclusive row-level write lock on the committed archive manifest so a
+        // concurrent revision commit cannot interleave with this deletion batch under READ COMMITTED.
+        const locked = await tx.dshSessionArchive.updateMany({
+          where: {
+            scope: ctx.scope,
+            sessionId: ctx.sessionId,
+            revision: ctx.expectedRevision,
+            status: 'committed',
+            objectKey: ctx.archiveRow.objectKey,
+            coveredSeq: ctx.committedCoveredSeq,
+          },
+          data: { updatedAt: new Date() },
+        });
+        if (locked.count !== 1) {
+          const currentArchive = await tx.dshSessionArchive.findUnique({
+            where: { scope_sessionId: { scope: ctx.scope, sessionId: ctx.sessionId } },
+            select: { cleanupWatermark: true },
+          });
+          return {
+            aborted: true as const,
+            watermark: (currentArchive?.cleanupWatermark as number | null) ?? null,
+          };
+        }
+
+        // Exclusively lock candidate model rows BEFORE re-reading them so a concurrent tool/result
+        // writeback cannot commit between revalidation and deletion even within the same Timestamp(0) second.
+        const modelRows = toDelete.filter((r) => r.type === 'model');
+        const lockedModelUpdatedAt = new Map<string, Date>();
+        if (modelRows.length > 0) {
+          const modelIds = modelRows.map((r) => r.id);
+          const lockedModels = await tx.aiMessage.updateMany({
+            where: rowPredicate(modelRows),
+            data: { updatedAt: new Date() },
+          });
+          if (lockedModels?.count !== undefined && lockedModels.count !== modelRows.length) {
+            throw new PruneRollbackError();
+          }
+          const freshModels =
+            (await tx.aiMessage.findMany({
+              where: { id: { in: modelIds }, deletedAt: null },
+              select: {
+                id: true,
+                historyId: true,
+                type: true,
+                metadata: true,
+                toolCalls: true,
+                updatedAt: true,
+              },
+            })) ?? [];
+          const freshById = new Map(freshModels.map((r: any) => [r.id as string, r]));
+          for (const candidate of modelRows) {
+            const fresh = freshById.get(candidate.id) as any;
+            if (
+              !fresh ||
+              fresh.historyId !== candidate.historyId ||
+              this.classifyPruneRow(fresh, ctx).kind !== 'candidate'
+            ) {
+              throw new PruneRollbackError();
+            }
+            if (fresh.updatedAt instanceof Date) {
+              lockedModelUpdatedAt.set(candidate.id, fresh.updatedAt);
+            }
+          }
+        }
+
+        // Group candidates by historyId (null = active segment) and guard against ARCHIVE_IN_PROGRESS.
+        const byHistory = new Map<string | null, Array<{ id: string; updatedAt: Date | null }>>();
+        for (const r of toDelete) {
+          const list = byHistory.get(r.historyId) ?? [];
+          list.push({ id: r.id, updatedAt: lockedModelUpdatedAt.get(r.id) ?? r.updatedAt });
+          byHistory.set(r.historyId, list);
+        }
+
+        let skippedInProgress = false;
+        let deletedTotal = 0;
+        let expectedTotal = 0;
+
+        for (const [hid, rows] of byHistory) {
+          if (hid === null) {
+            const [activeRollup] = await this.findActiveRollups(tx, ctx.sessionId, {
+              onlyFirst: true,
+            });
+            const activeInProgress =
+              (activeRollup && metadataOf(activeRollup.metadata)[ARCHIVE_IN_PROGRESS] === true) ||
+              Boolean(await this.findInProgressHistoryId(tx, ctx.sessionId));
+            if (activeInProgress) {
+              skippedInProgress = true;
+              continue;
+            }
+          } else {
+            if (!markedHistories.has(hid) && !inProgressHistories.has(hid)) {
+              const hist = await tx.aiChatHistory.findFirst({
+                where: { id: hid },
+                select: { id: true, metadata: true },
+              });
+              if (hist && metadataOf(hist.metadata)[ARCHIVE_IN_PROGRESS] === true) {
+                inProgressHistories.add(hid);
+              } else {
+                if (hist && !isArchivedHistory(hist.metadata)) {
+                  await tx.aiChatHistory.update({
+                    where: { id: hist.id },
+                    data: {
+                      metadata: this.jsonField({
+                        ...metadataOf(hist.metadata),
+                        [ARCHIVED_HISTORY_KEY]: true,
+                      }),
+                    },
+                  });
+                }
+                markedHistories.add(hid);
+              }
+            }
+            if (inProgressHistories.has(hid)) {
+              skippedInProgress = true;
+              continue;
+            }
+          }
+          const res = await tx.aiMessage.deleteMany({ where: rowPredicate(rows, hid) });
+          deletedTotal += (res?.count as number) ?? rows.length;
+          expectedTotal += rows.length;
+        }
+
+        return {
+          aborted: false as const,
+          count: deletedTotal,
+          skippedInProgress,
+          concurrentMutation: deletedTotal < expectedTotal,
+        };
+      });
+    } catch (error) {
+      if (error instanceof PruneRollbackError) {
+        return {
+          aborted: false as const,
+          count: 0,
+          skippedInProgress: false,
+          concurrentMutation: true,
+        };
+      }
+      throw error;
+    }
+  }
+
+  async pruneArchivedMessages(
+    input: PruneArchivedMessagesInput,
+  ): Promise<PruneArchivedMessagesResult> {
+    const client = this.client();
+    const check = await this.verifyPrunePreconditions(client, input);
+    if (!check.ok) return check.result;
+
+    // Pass 1 (O(1) memory): verify zero divergence across all prunable candidates BEFORE deleting.
+    let divergent = false;
+    let hasCandidates = false;
+    let skippedActiveForMissingCheckpoint = false;
+    await this.forEachMessagePage(client, check.sessionId, check.batchSize, (page) => {
+      for (const row of page) {
+        const verdict = this.classifyPruneRow(row, check);
+        if (verdict.kind === 'divergent') {
+          divergent = true;
+          return false;
+        }
+        if (verdict.kind === 'missing-checkpoint') skippedActiveForMissingCheckpoint = true;
+        if (verdict.kind === 'candidate') hasCandidates = true;
+      }
+      return true;
+    });
+    if (divergent) {
+      return {
+        prunedCount: 0,
+        cleanupWatermark: check.archiveRow.cleanupWatermark,
+        skippedReason: 'divergent-rows',
+      };
+    }
+
+    // Pass 2 (bounded memory): stream candidates page-by-page and delete in locked batches.
+    let prunedCount = 0;
+    const markedHistories = new Set<string>();
+    const inProgressHistories = new Set<string>();
+    let skippedInProgress = false;
+    let concurrentMutation = false;
+    let earlyReturn: PruneArchivedMessagesResult | null = null;
+
+    if (hasCandidates) {
+      await this.forEachMessagePage(client, check.sessionId, check.batchSize, async (page) => {
+        const batch: Array<{
+          id: string;
+          historyId: string | null;
+          type: string;
+          updatedAt: Date | null;
+        }> = [];
+        for (const row of page) {
+          const verdict = this.classifyPruneRow(row, check);
+          if (verdict.kind === 'divergent') {
+            earlyReturn = {
+              prunedCount,
+              cleanupWatermark: check.archiveRow.cleanupWatermark,
+              skippedReason: 'divergent-rows',
+            };
+            return false;
+          }
+          if (verdict.kind === 'missing-checkpoint') skippedActiveForMissingCheckpoint = true;
+          if (verdict.kind === 'candidate') batch.push(verdict.candidate);
+        }
+
+        if (batch.length > 0) {
+          const batchResult = await this.executePruneBatch(
+            client,
+            check,
+            batch,
+            markedHistories,
+            inProgressHistories,
+          );
+          if (batchResult.aborted) {
+            earlyReturn = {
+              prunedCount,
+              cleanupWatermark: batchResult.watermark,
+              skippedReason: 'revision-mismatch',
+            };
+            return false;
+          }
+          prunedCount += batchResult.count;
+          if (batchResult.skippedInProgress) skippedInProgress = true;
+          if (batchResult.concurrentMutation) concurrentMutation = true;
+        }
+        return true;
+      });
+    }
+    if (earlyReturn) return earlyReturn;
+
+    if (skippedActiveForMissingCheckpoint || skippedInProgress || concurrentMutation) {
+      return {
+        prunedCount,
+        cleanupWatermark: check.archiveRow.cleanupWatermark,
+        skippedReason: skippedInProgress
+          ? 'archive-in-progress'
+          : concurrentMutation
+            ? 'divergent-rows'
+            : 'checkpoint-missing',
+      };
+    }
+
+    const updated = await client.dshSessionArchive.updateMany({
+      where: {
+        scope: check.scope,
+        sessionId: check.sessionId,
+        revision: check.expectedRevision,
+        status: 'committed',
+        objectKey: check.archiveRow.objectKey,
+        coveredSeq: check.committedCoveredSeq,
+      },
+      data: { cleanupWatermark: check.committedCoveredSeq },
+    });
+    if (updated.count !== 1) {
+      const latest = await client.dshSessionArchive.findUnique({
+        where: { scope_sessionId: { scope: check.scope, sessionId: check.sessionId } },
+        select: { cleanupWatermark: true },
+      });
+      return {
+        prunedCount,
+        cleanupWatermark: (latest?.cleanupWatermark as number | null) ?? null,
+        skippedReason: 'revision-mismatch',
+      };
+    }
+
+    return { prunedCount, cleanupWatermark: check.committedCoveredSeq };
+  }
+
   async close(): Promise<void> {
+    this.activeRollupIds.clear();
     await this.prisma?.$disconnect?.();
   }
 }
