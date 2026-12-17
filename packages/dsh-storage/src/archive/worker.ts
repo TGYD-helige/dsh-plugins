@@ -52,6 +52,8 @@ export interface SyncSessionOptions {
   readonly signal?: AbortSignal;
   /** Internal: mark fire-and-forget event/rollover triggers so failures surface on `drain()`. */
   readonly reportOnDrain?: boolean;
+  /** Internal: pin retry to the logical destination already resolved on a prior failed attempt. */
+  readonly expectedDestinationId?: string;
 }
 
 interface SyncSlot {
@@ -62,6 +64,7 @@ interface SyncSlot {
   pendingProvenance: 'native' | 'sql-seed';
   localScopeVerified: boolean;
   reportOnDrain: boolean;
+  pinnedDestinationId?: string;
   debounceTimer?: ReturnType<typeof setTimeout>;
   debounceResolvers: Array<{
     resolve: (outcome: SyncSessionOutcome) => void;
@@ -74,6 +77,7 @@ interface FailedSyncEntry {
   readonly sessionId: string;
   readonly localScopeVerified: boolean;
   readonly provenance: 'native' | 'sql-seed';
+  readonly pinnedDestinationId?: string;
   error: unknown;
   unreported: boolean;
 }
@@ -251,6 +255,11 @@ export class SessionArchiveWorker {
     if (options?.provenance === 'sql-seed') slot.pendingProvenance = 'sql-seed';
     if (options?.localScopeVerified) slot.localScopeVerified = true;
     if (options?.reportOnDrain) slot.reportOnDrain = true;
+    const pinnedFromPriorFailure =
+      options?.expectedDestinationId ?? this.failedSyncs.get(key)?.pinnedDestinationId;
+    if (pinnedFromPriorFailure && !slot.pinnedDestinationId) {
+      slot.pinnedDestinationId = pinnedFromPriorFailure;
+    }
 
     let run: Promise<SyncSessionOutcome>;
     if (slot.inFlight) {
@@ -284,118 +293,117 @@ export class SessionArchiveWorker {
     let run!: Promise<void>;
     run = (async () => {
       try {
-        await this.runDrain();
+        const failures: unknown[] = [];
+        const seenFailureKeys = new Set<string>();
+
+        // Snapshot previously failed `reportOnDrain` syncs once per explicit drain so transient
+        // outages retry after recovery without spinning in a loop on persistent failures.
+        for (const [key, entry] of [...this.failedSyncs.entries()]) {
+          const existingSlot = this.slots.get(key);
+          if (existingSlot?.inFlight || existingSlot?.debounceTimer) continue;
+          this.failedSyncs.delete(key);
+          void this.requestSync(entry.sessionId, {
+            scope: entry.scope,
+            localScopeVerified: entry.localScopeVerified,
+            provenance: entry.provenance,
+            expectedDestinationId: entry.pinnedDestinationId,
+            reportOnDrain: true,
+          }).catch(() => {});
+        }
+
+        let firstIteration = true;
+        for (;;) {
+          const syncTasks: Array<{
+            key: string;
+            promise: Promise<SyncSessionOutcome>;
+            slot: SyncSlot;
+          }> = [];
+          for (const [key, slot] of [...this.slots.entries()]) {
+            if (slot.debounceTimer) {
+              clearTimeout(slot.debounceTimer);
+              slot.debounceTimer = undefined;
+              const waiters = slot.debounceResolvers.splice(0);
+              const promise = this.requestSync(slot.sessionId, {
+                scope: slot.scope,
+                localScopeVerified: slot.localScopeVerified,
+                expectedDestinationId: slot.pinnedDestinationId,
+                reportOnDrain: true,
+              });
+              if (waiters.length > 0) {
+                void promise.then(
+                  (outcome) => {
+                    for (const waiter of waiters) waiter.resolve(outcome);
+                  },
+                  (error) => {
+                    for (const waiter of waiters) waiter.reject(error);
+                  },
+                );
+              }
+              syncTasks.push({ key, promise, slot });
+            } else if (slot.inFlight) {
+              slot.reportOnDrain = true;
+              syncTasks.push({ key, promise: slot.inFlight, slot });
+            }
+          }
+
+          const retryFailedUploads = firstIteration;
+          firstIteration = false;
+          const [syncResults, uploadResult] = await Promise.all([
+            Promise.allSettled(syncTasks.map((t) => t.promise)),
+            this.deps.attachmentSync.drainUploads({ retryFailed: retryFailedUploads }).then(
+              () => ({ status: 'fulfilled' as const }),
+              (reason) => ({ status: 'rejected' as const, reason }),
+            ),
+          ]);
+
+          for (let i = 0; i < syncResults.length; i++) {
+            const task = syncTasks[i];
+            const result = syncResults[i];
+            if (
+              !task.slot.inFlight &&
+              !task.slot.debounceTimer &&
+              task.slot.debounceResolvers.length === 0
+            ) {
+              if (this.slots.get(task.key) === task.slot) this.slots.delete(task.key);
+            }
+            if (result.status === 'rejected' && !this.failedSyncs.has(task.key)) {
+              failures.push(result.reason);
+              seenFailureKeys.add(task.key);
+            }
+          }
+
+          if (uploadResult.status === 'rejected') {
+            failures.push(uploadResult.reason);
+          }
+
+          // Continue draining if new timers, sync passes, attachment uploads, or unreported
+          // attachment upload failures arrived while awaiting.
+          const hasMoreWork =
+            [...this.slots.values()].some((slot) => Boolean(slot.debounceTimer || slot.inFlight)) ||
+            this.deps.attachmentSync.hasPendingUploads() ||
+            this.deps.attachmentSync.hasUnreportedFailures();
+          if (!hasMoreWork) break;
+        }
+
+        for (const [key, entry] of this.failedSyncs.entries()) {
+          if (entry.unreported) {
+            entry.unreported = false;
+            if (!seenFailureKeys.has(key)) failures.push(entry.error);
+          }
+        }
+
+        if (failures.length === 1) throw failures[0];
+        if (failures.length > 1) {
+          throw new AggregateError(failures, `Archive drain failed with ${failures.length} errors`);
+        }
       } finally {
+        // Cleared in the exact same continuation as `!hasMoreWork` (no extra await hop).
         settled = true;
         if (this.activeDrain === run) this.activeDrain = undefined;
       }
     })();
     if (!settled) this.activeDrain = run;
     return run;
-  }
-
-  private async runDrain(): Promise<void> {
-    const failures: unknown[] = [];
-    const seenFailureKeys = new Set<string>();
-
-    // Snapshot previously failed `reportOnDrain` syncs once per explicit drain so transient
-    // outages retry after recovery without spinning in a loop on persistent failures.
-    for (const [key, entry] of [...this.failedSyncs.entries()]) {
-      const existingSlot = this.slots.get(key);
-      if (existingSlot?.inFlight || existingSlot?.debounceTimer) continue;
-      this.failedSyncs.delete(key);
-      void this.requestSync(entry.sessionId, {
-        scope: entry.scope,
-        localScopeVerified: entry.localScopeVerified,
-        provenance: entry.provenance,
-        reportOnDrain: true,
-      }).catch(() => {});
-    }
-
-    let firstIteration = true;
-    for (;;) {
-      const syncTasks: Array<{
-        key: string;
-        promise: Promise<SyncSessionOutcome>;
-        slot: SyncSlot;
-      }> = [];
-      for (const [key, slot] of [...this.slots.entries()]) {
-        if (slot.debounceTimer) {
-          clearTimeout(slot.debounceTimer);
-          slot.debounceTimer = undefined;
-          const waiters = slot.debounceResolvers.splice(0);
-          const promise = this.requestSync(slot.sessionId, {
-            scope: slot.scope,
-            localScopeVerified: slot.localScopeVerified,
-            reportOnDrain: true,
-          });
-          if (waiters.length > 0) {
-            void promise.then(
-              (outcome) => {
-                for (const waiter of waiters) waiter.resolve(outcome);
-              },
-              (error) => {
-                for (const waiter of waiters) waiter.reject(error);
-              },
-            );
-          }
-          syncTasks.push({ key, promise, slot });
-        } else if (slot.inFlight) {
-          slot.reportOnDrain = true;
-          syncTasks.push({ key, promise: slot.inFlight, slot });
-        }
-      }
-
-      const retryFailedUploads = firstIteration;
-      firstIteration = false;
-      const [syncResults, uploadResult] = await Promise.all([
-        Promise.allSettled(syncTasks.map((t) => t.promise)),
-        this.deps.attachmentSync.drainUploads({ retryFailed: retryFailedUploads }).then(
-          () => ({ status: 'fulfilled' as const }),
-          (reason) => ({ status: 'rejected' as const, reason }),
-        ),
-      ]);
-
-      for (let i = 0; i < syncResults.length; i++) {
-        const task = syncTasks[i];
-        const result = syncResults[i];
-        if (
-          !task.slot.inFlight &&
-          !task.slot.debounceTimer &&
-          task.slot.debounceResolvers.length === 0
-        ) {
-          if (this.slots.get(task.key) === task.slot) this.slots.delete(task.key);
-        }
-        if (result.status === 'rejected' && !this.failedSyncs.has(task.key)) {
-          failures.push(result.reason);
-          seenFailureKeys.add(task.key);
-        }
-      }
-
-      if (uploadResult.status === 'rejected') {
-        failures.push(uploadResult.reason);
-      }
-
-      // Continue draining if new timers, sync passes, attachment uploads, or unreported
-      // attachment upload failures arrived while awaiting.
-      const hasMoreWork =
-        [...this.slots.values()].some((slot) => Boolean(slot.debounceTimer || slot.inFlight)) ||
-        this.deps.attachmentSync.hasPendingUploads() ||
-        this.deps.attachmentSync.hasUnreportedFailures();
-      if (!hasMoreWork) break;
-    }
-
-    for (const [key, entry] of this.failedSyncs.entries()) {
-      if (entry.unreported) {
-        entry.unreported = false;
-        if (!seenFailureKeys.has(key)) failures.push(entry.error);
-      }
-    }
-
-    if (failures.length === 1) throw failures[0];
-    if (failures.length > 1) {
-      throw new AggregateError(failures, `Archive drain failed with ${failures.length} errors`);
-    }
   }
 
   private getOrCreateSlot(
@@ -438,6 +446,10 @@ export class SessionArchiveWorker {
               scope,
               provenance,
               slot.localScopeVerified,
+              slot.pinnedDestinationId,
+              (resolvedDestId) => {
+                if (!slot.pinnedDestinationId) slot.pinnedDestinationId = resolvedDestId;
+              },
             );
             if (outcome.status === 'committed' || outcome.status === 'unchanged') {
               this.failedSyncs.delete(key);
@@ -451,6 +463,7 @@ export class SessionArchiveWorker {
                   sessionId,
                   localScopeVerified: slot.localScopeVerified,
                   provenance,
+                  pinnedDestinationId: slot.pinnedDestinationId,
                   error: new Error(`Archive sync did not commit for ${key}: ${detail}`),
                   unreported: true,
                 });
@@ -465,6 +478,7 @@ export class SessionArchiveWorker {
                 sessionId,
                 localScopeVerified: slot.localScopeVerified,
                 provenance,
+                pinnedDestinationId: slot.pinnedDestinationId,
                 error,
                 unreported: true,
               });
@@ -492,6 +506,8 @@ export class SessionArchiveWorker {
     scope: StorageScope | undefined,
     provenance: 'native' | 'sql-seed',
     localScopeVerified: boolean,
+    pinnedDestinationId?: string,
+    onDestinationResolved?: (destinationId: string) => void,
     signal?: AbortSignal,
   ): Promise<SyncSessionOutcome> {
     const persistence = this.deps.getPersistence();
@@ -622,9 +638,14 @@ export class SessionArchiveWorker {
     const expectedRevision = existing?.revision ?? 0;
 
     // 2. Object storage lease only: verify attachments, upload candidate object, verify checksum.
+    const expectedDestinationId =
+      existing && existing.revision > 0 && existing.destinationId
+        ? existing.destinationId
+        : pinnedDestinationId;
     const uploadPhase = await this.deps.destinationRouter.withDestination(
       scope,
       async (destination) => {
+        onDestinationResolved?.(destination.destinationId);
         // Reuse verified manifest attachment entries from the same destination before
         // requiring local bytes (supports continuation after ephemeral local cache wipe).
         const syncedAttachments = await this.deps.attachmentSync.syncReferences(
@@ -698,10 +719,8 @@ export class SessionArchiveWorker {
           syncedAttachments,
         };
       },
-      // Pin logical destination across updates only when a committed revision already exists.
-      existing && existing.revision > 0 && existing.destinationId
-        ? { expectedDestinationId: existing.destinationId }
-        : undefined,
+      // Pin logical destination across updates AND first-revision retries (allowing fresh credentials for the same destination).
+      expectedDestinationId ? { expectedDestinationId } : undefined,
     );
 
     if (uploadPhase.unchanged) {

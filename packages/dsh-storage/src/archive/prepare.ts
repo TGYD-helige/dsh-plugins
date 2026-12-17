@@ -288,9 +288,9 @@ export class SessionPreparer {
     const localBefore = await persistence.stat(sessionId as any, { signal });
 
     // Query scoped SQL for archive manifest + session row (fail closed if archive status is unknown).
-    const { archive, sessionRow } = await this.deps.backendRouter.withBackend(
+    const { archive, sessionRow, targetId } = await this.deps.backendRouter.withBackend(
       scope,
-      async (backend) => {
+      async (backend, resolvedTargetId) => {
         if (!backend.readArchive) {
           throw new Error('Storage backend does not support archive manifest reads');
         }
@@ -298,7 +298,7 @@ export class SessionPreparer {
           backend.readArchive(archiveScope, sessionId),
           backend.readSession?.(sessionId) ?? Promise.resolve(null),
         ]);
-        return { archive: foundArchive, sessionRow: foundSession };
+        return { archive: foundArchive, sessionRow: foundSession, targetId: resolvedTargetId };
       },
     );
 
@@ -415,15 +415,24 @@ export class SessionPreparer {
         );
       }
 
-      // Recheck manifest revision and local state right before installing so a late download
-      // never overwrites a live writer or a newer revision.
+      // Recheck manifest revision, target identity, and object digest right before installing
+      // so a late download or mid-GET database reroute never installs mismatched bytes.
       this.assertLocalScopeOwnership(sessionId, scope);
-      const latestArchive = await this.deps.backendRouter.withBackend(scope, async (backend) =>
-        backend.readArchive?.(archiveScope, sessionId),
+      const latestArchive = await this.deps.backendRouter.withBackend(
+        scope,
+        async (backend) => backend.readArchive?.(archiveScope, sessionId),
+        { expectedTargetId: targetId },
       );
-      if (!latestArchive || latestArchive.revision !== archive.revision) {
+      if (
+        !latestArchive ||
+        latestArchive.revision !== archive.revision ||
+        latestArchive.destinationId !== archive.destinationId ||
+        latestArchive.objectKey !== archive.objectKey ||
+        latestArchive.sha256 !== archive.sha256 ||
+        latestArchive.sizeBytes !== archive.sizeBytes
+      ) {
         throw new Error(
-          `Archive manifest revision changed during restore for '${sessionId}' (expected ${archive.revision})`,
+          `Archive manifest changed during restore for '${sessionId}' (expected revision ${archive.revision})`,
         );
       }
 

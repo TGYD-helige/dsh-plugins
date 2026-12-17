@@ -234,14 +234,15 @@ export class AttachmentSyncManager {
   private readonly inFlightUploads = new Set<string>();
   /**
    * Unresolved event-driven upload failures per `(scope, kind, attachmentId)`.
-   * Cleared automatically as soon as a subsequent sync or manifest verification succeeds,
-   * and retried once per explicit `drainUploads()` or re-admission.
+   * Kept separate from the evictable `uploaded` dedup cache so pending retries are
+   * never silently dropped; pins `expectedDestinationId` once a destination was resolved.
    */
   private readonly failedUploads = new Map<
     string,
     {
       scope: StorageScope | undefined;
       item: TypedAttachmentRef;
+      expectedDestinationId?: string;
       error: unknown;
       unreported: boolean;
     }
@@ -285,17 +286,22 @@ export class AttachmentSyncManager {
     scope: StorageScope | undefined,
     item: TypedAttachmentRef,
     error: unknown,
+    expectedDestinationId?: string,
   ): void {
-    if (!this.failedUploads.has(key) && this.failedUploads.size >= UPLOADED_CACHE_LIMIT) {
-      const oldest = this.failedUploads.keys().next().value;
-      if (oldest !== undefined) this.failedUploads.delete(oldest);
-    }
-    this.failedUploads.set(key, { scope, item, error, unreported: true });
+    const prevDestinationId = this.failedUploads.get(key)?.expectedDestinationId;
+    this.failedUploads.set(key, {
+      scope,
+      item,
+      expectedDestinationId: expectedDestinationId ?? prevDestinationId,
+      error,
+      unreported: true,
+    });
   }
 
   private enqueueUploadBatch(
     scope: StorageScope | undefined,
     items: readonly TypedAttachmentRef[],
+    expectedDestinationId?: string,
   ): void {
     if (items.length === 0) return;
     const keys = items.map((item) => this.errorKey(scope, item.kind, item.ref.attachmentId));
@@ -305,25 +311,29 @@ export class AttachmentSyncManager {
     }
 
     const job = this.destinations
-      .withDestination(scope, async (destination) => {
-        // Upload each attachment independently so a single failure does not
-        // taint sibling attachments that succeeded with stale drain errors.
-        for (let i = 0; i < items.length; i++) {
-          const item = items[i];
-          const key = keys[i];
-          try {
-            await this.syncReferences(scope, [item], destination);
-            this.failedUploads.delete(key);
-          } catch (error) {
-            console.error('[dsh-storage] attachment upload error:', error);
-            this.rememberUploadFailure(key, scope, item, error);
+      .withDestination(
+        scope,
+        async (destination) => {
+          // Upload each attachment independently so a single failure does not
+          // taint sibling attachments that succeeded with stale drain errors.
+          for (let i = 0; i < items.length; i++) {
+            const item = items[i];
+            const key = keys[i];
+            try {
+              await this.syncReferences(scope, [item], destination);
+              this.failedUploads.delete(key);
+            } catch (error) {
+              console.error('[dsh-storage] attachment upload error:', error);
+              this.rememberUploadFailure(key, scope, item, error, destination.destinationId);
+            }
           }
-        }
-      })
+        },
+        expectedDestinationId ? { expectedDestinationId } : undefined,
+      )
       .catch((error) => {
         console.error('[dsh-storage] attachment upload error:', error);
         for (let i = 0; i < items.length; i++) {
-          this.rememberUploadFailure(keys[i], scope, items[i], error);
+          this.rememberUploadFailure(keys[i], scope, items[i], error, expectedDestinationId);
         }
       })
       .finally(() => {
@@ -371,7 +381,7 @@ export class AttachmentSyncManager {
     if (refs.length === 0) return;
     this.authorizeSessionReferences(scope, sessionId, refs);
 
-    const toUpload: TypedAttachmentRef[] = [];
+    const byPinnedDestination = new Map<string | undefined, TypedAttachmentRef[]>();
     const seenBatch = new Set<string>();
     for (const item of refs) {
       const uploadKey = this.errorKey(scope, item.kind, item.ref.attachmentId);
@@ -379,9 +389,14 @@ export class AttachmentSyncManager {
         continue;
       }
       seenBatch.add(uploadKey);
-      toUpload.push(item);
+      const pinnedDest = this.failedUploads.get(uploadKey)?.expectedDestinationId;
+      const group = byPinnedDestination.get(pinnedDest) ?? [];
+      group.push(item);
+      byPinnedDestination.set(pinnedDest, group);
     }
-    this.enqueueUploadBatch(scope, toUpload);
+    for (const [pinnedDest, items] of byPinnedDestination.entries()) {
+      this.enqueueUploadBatch(scope, items, pinnedDest);
+    }
   }
 
   /** Check whether an attachment reference was admitted for `(scope, sessionId)` in live events. */
@@ -423,15 +438,27 @@ export class AttachmentSyncManager {
         // Snapshot previously failed admissions once per explicit drain so transient outages
         // retry after recovery without spinning in a loop on persistent failures.
         if (retryFailed && this.failedUploads.size > 0) {
-          const byScope = new Map<StorageScope | undefined, TypedAttachmentRef[]>();
+          const byGroup = new Map<
+            string,
+            {
+              scope: StorageScope | undefined;
+              expectedDestinationId?: string;
+              items: TypedAttachmentRef[];
+            }
+          >();
           for (const [key, entry] of [...this.failedUploads.entries()]) {
             if (this.inFlightUploads.has(key)) continue;
-            const list = byScope.get(entry.scope) ?? [];
-            list.push(entry.item);
-            byScope.set(entry.scope, list);
+            const groupKey = JSON.stringify([entry.scope ?? '', entry.expectedDestinationId ?? '']);
+            const group = byGroup.get(groupKey) ?? {
+              scope: entry.scope,
+              expectedDestinationId: entry.expectedDestinationId,
+              items: [],
+            };
+            group.items.push(entry.item);
+            byGroup.set(groupKey, group);
           }
-          for (const [scope, items] of byScope.entries()) {
-            this.enqueueUploadBatch(scope, items);
+          for (const group of byGroup.values()) {
+            this.enqueueUploadBatch(group.scope, group.items, group.expectedDestinationId);
           }
         }
 

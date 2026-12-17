@@ -2012,4 +2012,195 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
     await service.drainArchive();
     expect(transport.putObject).not.toHaveBeenCalled();
   });
+
+  it('pins destination across retries, waits on concurrent drain after empty drain, rejects SQL target switch during cold restore, and never evicts pending attachment retries', async () => {
+    const persistenceRoot = join(tempRoot, 'pinning', 'sessions');
+    const attachmentRoot = join(tempRoot, 'pinning', 'att');
+    const { mkdir } = await import('node:fs/promises');
+    await jsonl.apply(ctx, { root: persistenceRoot, compression: 'none' });
+    const persistence = ctx.get('sessionPersistence')!;
+    const attStore = createDiskAttachmentStore(attachmentRoot);
+
+    const fileBytes = new Uint8Array(Buffer.from('pin-dest-attachment'));
+    const fileId = sha256(fileBytes);
+    const fileRef = { attachmentId: fileId, name: 'pin.txt', bytes: fileBytes.byteLength };
+    await mkdir(join(attachmentRoot, 'attachments', 'v1', 'files'), { recursive: true });
+    await writeFile(attStore.fileHostPath(fileRef)!, fileBytes);
+
+    const backendA = createArchiveMemoryBackend('db-1');
+    const backendB = createArchiveMemoryBackend('db-2');
+    const transportA = createMemoryTransport();
+    const transportB = createMemoryTransport();
+
+    let activeDb: 'db-1' | 'db-2' = 'db-1';
+    let activeDest: 'dest-a' | 'dest-b' = 'dest-a';
+    let failPutA = true;
+    const origPutA = transportA.putObject.getMockImplementation()!;
+    transportA.putObject.mockImplementation(async (params) => {
+      if (failPutA) throw new Error('transient outage on dest-a');
+      return origPutA(params);
+    });
+
+    ctx.provide('attachments' as any, attStore);
+    ctx.provide('dshStorageResolver', {
+      leaseBackend: vi.fn(async () => ({
+        backend: activeDb === 'db-1' ? backendA : backendB,
+        targetId: activeDb,
+        release: vi.fn(),
+      })),
+    } satisfies DshStorageResolverService);
+    ctx.provide('dshArchiveResolver', {
+      leaseDestination: vi.fn(async () => ({
+        destinationId: activeDest,
+        prefix: `${activeDest}/`,
+        transport: activeDest === 'dest-a' ? transportA : transportB,
+      })),
+    } satisfies DshArchiveResolverService);
+
+    apply(ctx, {
+      enabled: true,
+      database: { enabled: false, provider: 'sqlite', url: '' },
+      archive: { enabled: true, provider: 'custom', persistenceRoot },
+    });
+
+    const service = ctx.get('dshStorage')!;
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    // 1. P1: Failed PUT to dest-a (both attachment & first-revision session) must pin dest-a on retry.
+    const sessId = SessionId('pin-dest-sess');
+    const built = await buildNativeSession(sessId, tempRoot, (session) => {
+      session.append(
+        'user/message',
+        {
+          id: 'p1' as any,
+          role: 'user',
+          content: [{ type: 'file', attachment: fileRef }],
+          source: { kind: 'user' },
+        } as any,
+        { surfaceOp: 'append' },
+      );
+    });
+    const h = await persistence.create(built.header);
+    await h.append(built.events);
+    await h.flush();
+    await h.close();
+
+    const liveSess = { id: sessId, header: { parentSession: 'parent-pin' } };
+    service.bindSession(liveSess, 'scope-a');
+    ctx.emit(
+      'session/event',
+      liveSess as any,
+      {
+        type: 'user/message',
+        seq: 0,
+        time: 100,
+        data: {
+          id: 'p1',
+          role: 'user',
+          content: [{ type: 'file', attachment: fileRef }],
+          source: { kind: 'user' },
+        },
+      } as any,
+    );
+    ctx.emit(
+      'session/event',
+      liveSess as any,
+      { type: 'turn/end', seq: 1, time: 101, data: {} } as any,
+    );
+    const firstErr = await service.drainArchive().catch((e) => e);
+    expect(firstErr).toBeInstanceOf(AggregateError);
+    expect(
+      (firstErr as AggregateError).errors
+        .map(String)
+        .every((s) => /transient outage on dest-a/i.test(s)),
+    ).toBe(true);
+
+    // Reroute resolver to dest-b -> retry MUST fail closed and write 0 bytes to dest-b.
+    activeDest = 'dest-b';
+    const mismatchErr = await service.drainArchive().catch((e) => e);
+    expect(mismatchErr).toBeInstanceOf(AggregateError);
+    expect(
+      (mismatchErr as AggregateError).errors
+        .map(String)
+        .every((s) => /destination mismatch/i.test(s)),
+    ).toBe(true);
+    expect(transportB.putObject).not.toHaveBeenCalled();
+
+    // Return to dest-a with recovered transport (fresh credentials) -> retry succeeds!
+    activeDest = 'dest-a';
+    failPutA = false;
+    await service.drainArchive();
+    expect(backendA.archives.get(`scope-a\0${sessId}`)?.revision).toBe(1);
+
+    // 2. P1: Empty drain followed by microtasks + new sync held on flush -> second drain MUST wait.
+    let releaseFlush!: () => void;
+    const holdFlush = new Promise<void>((resolve) => {
+      releaseFlush = resolve;
+    });
+    const flushSpy = vi.spyOn(persistence, 'flush').mockImplementationOnce(async () => {
+      await holdFlush;
+    });
+    const emptyDrain = service.drainArchive();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    const pendingSync = service.requestSync(sessId, { scope: 'scope-a' });
+    let secondDrainSettled = false;
+    const secondDrain = service.drainArchive().then(() => {
+      secondDrainSettled = true;
+    });
+    await emptyDrain;
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(secondDrainSettled).toBe(false);
+    releaseFlush();
+    await Promise.all([pendingSync, secondDrain]);
+    expect(secondDrainSettled).toBe(true);
+    flushSpy.mockRestore();
+
+    // 3. P1: Cold restore rejects when SQL target switches during GET (even with equal revision 1).
+    const stat = await persistence.stat(sessId);
+    await unlink(stat!.location!.path);
+    const rev1 = backendA.archives.get(`scope-a\0${sessId}`)!;
+    backendB.archives.set(`scope-a\0${sessId}`, {
+      ...rev1,
+      objectKey: 'different-object-key-on-db-2',
+      sha256: '0'.repeat(64),
+    });
+    const origGetA = transportA.getObject.getMockImplementation()!;
+    transportA.getObject.mockImplementationOnce(async (params) => {
+      activeDb = 'db-2';
+      return origGetA(params);
+    });
+    await expect(
+      service.prepareSession(sessId, { scope: 'scope-a', maxDownloadRetries: 0 }),
+    ).rejects.toThrow(/target|mismatch|changed/i);
+    expect(await persistence.stat(sessId)).toBeUndefined();
+    activeDb = 'db-1';
+
+    // 4. P2: Unresolved attachment failures are never silently evicted at 4096.
+    const { AttachmentSyncManager } = await import('./attachments.js');
+    const { ArchiveDestinationRouter } = await import('./transport.js');
+    let failCount = 4097;
+    const dummyTransport = createMemoryTransport();
+    const router4097 = new ArchiveDestinationRouter({
+      resolver: {
+        leaseDestination: async () => {
+          if (failCount > 0) {
+            failCount--;
+            throw new Error('bulk outage');
+          }
+          return { destinationId: 'dest-bulk', transport: dummyTransport };
+        },
+      },
+    });
+    const mgr = new AttachmentSyncManager(() => attStore, router4097);
+    const bulkRefs = Array.from({ length: 4097 }, (_, i) => ({
+      kind: 'file' as const,
+      ref: { attachmentId: `bulk-id-${i}`, name: `f${i}.txt`, bytes: 1 },
+    }));
+    mgr.admitEventReferences('scope-bulk', 'sess-bulk', bulkRefs);
+    await expect(mgr.drainUploads()).rejects.toThrow();
+    expect((mgr as any).failedUploads.size).toBe(4097);
+  });
 });
