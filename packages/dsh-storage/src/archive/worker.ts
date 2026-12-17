@@ -280,10 +280,17 @@ export class SessionArchiveWorker {
   /** Flush every debounced, in-flight, and previously failed `reportOnDrain` sync job (plus event-driven attachment uploads). */
   drain(): Promise<void> {
     if (this.activeDrain) return this.activeDrain;
-    const run = this.runDrain().finally(() => {
-      if (this.activeDrain === run) this.activeDrain = undefined;
-    });
-    this.activeDrain = run;
+    let settled = false;
+    let run!: Promise<void>;
+    run = (async () => {
+      try {
+        await this.runDrain();
+      } finally {
+        settled = true;
+        if (this.activeDrain === run) this.activeDrain = undefined;
+      }
+    })();
+    if (!settled) this.activeDrain = run;
     return run;
   }
 
@@ -369,10 +376,12 @@ export class SessionArchiveWorker {
         failures.push(uploadResult.reason);
       }
 
-      // Continue draining if new timers, sync passes, or attachment uploads arrived while awaiting.
+      // Continue draining if new timers, sync passes, attachment uploads, or unreported
+      // attachment upload failures arrived while awaiting.
       const hasMoreWork =
         [...this.slots.values()].some((slot) => Boolean(slot.debounceTimer || slot.inFlight)) ||
-        this.deps.attachmentSync.hasPendingUploads();
+        this.deps.attachmentSync.hasPendingUploads() ||
+        this.deps.attachmentSync.hasUnreportedFailures();
       if (!hasMoreWork) break;
     }
 
