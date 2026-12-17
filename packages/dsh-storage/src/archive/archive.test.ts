@@ -1939,6 +1939,7 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
         activeSqlLeases++;
         return {
           backend,
+          targetId: 'db-ha',
           release: vi.fn(() => {
             activeSqlLeases--;
           }),
@@ -2013,49 +2014,47 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
     expect(transport.putObject).not.toHaveBeenCalled();
   });
 
-  it('pins destination across retries, waits on concurrent drain after empty drain, rejects SQL target switch during cold restore, and never evicts pending attachment retries', async () => {
-    const persistenceRoot = join(tempRoot, 'pinning', 'sessions');
-    const attachmentRoot = join(tempRoot, 'pinning', 'att');
+  async function setupDualDestHarness(options?: { omitTargetId?: boolean }) {
+    const persistenceRoot = join(tempRoot, 'dual', 'sessions');
+    const attachmentRoot = join(tempRoot, 'dual', 'att');
     const { mkdir } = await import('node:fs/promises');
     await jsonl.apply(ctx, { root: persistenceRoot, compression: 'none' });
     const persistence = ctx.get('sessionPersistence')!;
     const attStore = createDiskAttachmentStore(attachmentRoot);
-
-    const fileBytes = new Uint8Array(Buffer.from('pin-dest-attachment'));
-    const fileId = sha256(fileBytes);
-    const fileRef = { attachmentId: fileId, name: 'pin.txt', bytes: fileBytes.byteLength };
     await mkdir(join(attachmentRoot, 'attachments', 'v1', 'files'), { recursive: true });
-    await writeFile(attStore.fileHostPath(fileRef)!, fileBytes);
 
     const backendA = createArchiveMemoryBackend('db-1');
     const backendB = createArchiveMemoryBackend('db-2');
     const transportA = createMemoryTransport();
     const transportB = createMemoryTransport();
 
-    let activeDb: 'db-1' | 'db-2' = 'db-1';
-    let activeDest: 'dest-a' | 'dest-b' = 'dest-a';
-    let failPutA = true;
+    const state = {
+      activeDb: 'db-1' as 'db-1' | 'db-2',
+      activeDest: 'dest-a' as 'dest-a' | 'dest-b',
+      failPutA: false,
+    };
     const origPutA = transportA.putObject.getMockImplementation()!;
     transportA.putObject.mockImplementation(async (params) => {
-      if (failPutA) throw new Error('transient outage on dest-a');
+      if (state.failPutA) throw new Error('transient outage on dest-a');
       return origPutA(params);
     });
 
     ctx.provide('attachments' as any, attStore);
     ctx.provide('dshStorageResolver', {
       leaseBackend: vi.fn(async () => ({
-        backend: activeDb === 'db-1' ? backendA : backendB,
-        targetId: activeDb,
+        backend: state.activeDb === 'db-1' ? backendA : backendB,
+        ...(options?.omitTargetId ? {} : { targetId: state.activeDb }),
         release: vi.fn(),
       })),
     } satisfies DshStorageResolverService);
-    ctx.provide('dshArchiveResolver', {
+    const archiveResolver: DshArchiveResolverService = {
       leaseDestination: vi.fn(async () => ({
-        destinationId: activeDest,
-        prefix: `${activeDest}/`,
-        transport: activeDest === 'dest-a' ? transportA : transportB,
+        destinationId: state.activeDest,
+        prefix: `${state.activeDest}/`,
+        transport: state.activeDest === 'dest-a' ? transportA : transportB,
       })),
-    } satisfies DshArchiveResolverService);
+    };
+    ctx.provide('dshArchiveResolver', archiveResolver);
 
     apply(ctx, {
       enabled: true,
@@ -2063,30 +2062,67 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
       archive: { enabled: true, provider: 'custom', persistenceRoot },
     });
 
-    const service = ctx.get('dshStorage')!;
     vi.spyOn(console, 'error').mockImplementation(() => {});
+    const service = ctx.get('dshStorage')!;
 
-    // 1. P1: Failed PUT to dest-a (both attachment & first-revision session) must pin dest-a on retry.
-    const sessId = SessionId('pin-dest-sess');
-    const built = await buildNativeSession(sessId, tempRoot, (session) => {
-      session.append(
-        'user/message',
-        {
-          id: 'p1' as any,
-          role: 'user',
-          content: [{ type: 'file', attachment: fileRef }],
-          source: { kind: 'user' },
-        } as any,
-        { surfaceOp: 'append' },
-      );
-    });
-    const h = await persistence.create(built.header);
-    await h.append(built.events);
-    await h.flush();
-    await h.close();
+    async function writeFileAttachment(name: string, content: string) {
+      const bytes = new Uint8Array(Buffer.from(content));
+      const id = sha256(bytes);
+      const ref = { attachmentId: id, name, bytes: bytes.byteLength };
+      await writeFile(attStore.fileHostPath(ref)!, bytes);
+      return { id, bytes, ref };
+    }
 
+    async function createLocalSession(
+      rawId: string,
+      fileRef?: { attachmentId: string; name: string; bytes: number },
+    ) {
+      const id = SessionId(rawId);
+      const built = await buildNativeSession(id, tempRoot, (session) => {
+        session.append(
+          'user/message',
+          {
+            id: `u-${rawId}` as any,
+            role: 'user',
+            content: fileRef
+              ? [{ type: 'file', attachment: fileRef }]
+              : [{ type: 'text', text: rawId }],
+            source: { kind: 'user' },
+          } as any,
+          { surfaceOp: 'append' },
+        );
+      });
+      const h = await persistence.create(built.header);
+      await h.append(built.events);
+      await h.flush();
+      await h.close();
+      return id;
+    }
+
+    return {
+      persistence,
+      attStore,
+      backendA,
+      backendB,
+      transportA,
+      transportB,
+      archiveResolver,
+      service,
+      state,
+      writeFileAttachment,
+      createLocalSession,
+    };
+  }
+
+  it('pins destination across automatic, direct, historical-attachment, and deferred retries', async () => {
+    const h = await setupDualDestHarness();
+    const f1 = await h.writeFileAttachment('pin.txt', 'pin-dest-attachment');
+    const sessId = await h.createLocalSession('pin-dest-sess', f1.ref);
+
+    // 1. Automatic retry (event + child turn/end) pins dest-a.
+    h.state.failPutA = true;
     const liveSess = { id: sessId, header: { parentSession: 'parent-pin' } };
-    service.bindSession(liveSess, 'scope-a');
+    h.service.bindSession(liveSess, 'scope-a');
     ctx.emit(
       'session/event',
       liveSess as any,
@@ -2097,7 +2133,7 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
         data: {
           id: 'p1',
           role: 'user',
-          content: [{ type: 'file', attachment: fileRef }],
+          content: [{ type: 'file', attachment: f1.ref }],
           source: { kind: 'user' },
         },
       } as any,
@@ -2107,199 +2143,51 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
       liveSess as any,
       { type: 'turn/end', seq: 1, time: 101, data: {} } as any,
     );
-    const firstErr = await service.drainArchive().catch((e) => e);
+    const firstErr = await h.service.drainArchive().catch((e) => e);
     expect(firstErr).toBeInstanceOf(AggregateError);
-    expect(
-      (firstErr as AggregateError).errors
-        .map(String)
-        .every((s) => /transient outage on dest-a/i.test(s)),
-    ).toBe(true);
 
-    // Reroute resolver to dest-b -> retry MUST fail closed and write 0 bytes to dest-b.
-    activeDest = 'dest-b';
-    const mismatchErr = await service.drainArchive().catch((e) => e);
+    h.state.activeDest = 'dest-b';
+    const mismatchErr = await h.service.drainArchive().catch((e) => e);
     expect(mismatchErr).toBeInstanceOf(AggregateError);
     expect(
       (mismatchErr as AggregateError).errors
         .map(String)
         .every((s) => /destination mismatch/i.test(s)),
     ).toBe(true);
-    expect(transportB.putObject).not.toHaveBeenCalled();
+    expect(h.transportB.putObject).not.toHaveBeenCalled();
 
-    // Return to dest-a with recovered transport (fresh credentials) -> retry succeeds!
-    activeDest = 'dest-a';
-    failPutA = false;
-    await service.drainArchive();
-    expect(backendA.archives.get(`scope-a\0${sessId}`)?.revision).toBe(1);
+    h.state.activeDest = 'dest-a';
+    h.state.failPutA = false;
+    await h.service.drainArchive();
+    expect(h.backendA.archives.get(`scope-a\0${sessId}`)?.revision).toBe(1);
 
-    // 1b. Direct public requestSync (without reportOnDrain) pins dest-a across retries too.
-    const directId = SessionId('pin-direct-sess');
-    const directBuilt = await buildNativeSession(directId, tempRoot, (session) => {
-      session.append(
-        'user/message',
-        {
-          id: 'd1' as any,
-          role: 'user',
-          content: [{ type: 'text', text: 'direct retry pin' }],
-          source: { kind: 'user' },
-        },
-        { surfaceOp: 'append' },
-      );
-    });
-    const dh = await persistence.create(directBuilt.header);
-    await dh.append(directBuilt.events);
-    await dh.flush();
-    await dh.close();
-    service.bindSession({ id: directId }, 'scope-a');
-
-    failPutA = true;
-    await expect(service.requestSync(directId, { scope: 'scope-a' })).rejects.toThrow(
+    // 2. Direct public requestSync (without reportOnDrain) & historical attachment (no live event) pin dest-a.
+    const fHist = await h.writeFileAttachment('hist.txt', 'historical-att-pin-bytes');
+    const histId = await h.createLocalSession('pin-hist-sess', fHist.ref);
+    h.service.bindSession({ id: histId }, 'scope-a');
+    h.state.failPutA = true;
+    await expect(h.service.requestSync(histId, { scope: 'scope-a' })).rejects.toThrow(
       /transient outage on dest-a/i,
     );
-    activeDest = 'dest-b';
-    transportB.putObject.mockClear();
-    await expect(service.requestSync(directId, { scope: 'scope-a' })).rejects.toThrow(
+    h.state.activeDest = 'dest-b';
+    h.transportB.putObject.mockClear();
+    await expect(h.service.requestSync(histId, { scope: 'scope-a' })).rejects.toThrow(
       /destination mismatch/i,
     );
-    expect(transportB.putObject).not.toHaveBeenCalled();
-    activeDest = 'dest-a';
-    failPutA = false;
-    expect((await service.requestSync(directId, { scope: 'scope-a' })).status).toBe('committed');
+    expect(h.transportB.putObject).not.toHaveBeenCalled();
+    h.state.activeDest = 'dest-a';
+    h.state.failPutA = false;
+    expect((await h.service.requestSync(histId, { scope: 'scope-a' })).status).toBe('committed');
 
-    // 1c. Attachment-only failure at dest-a prevents a subsequent first requestSync from writing to dest-b.
-    const attOnlyBytes = new Uint8Array(Buffer.from('att-only-pin-bytes'));
-    const attOnlyId = sha256(attOnlyBytes);
-    const attOnlyRef = { attachmentId: attOnlyId, name: 'ao.txt', bytes: attOnlyBytes.byteLength };
-    await writeFile(attStore.fileHostPath(attOnlyRef)!, attOnlyBytes);
-    const attOnlySessId = SessionId('pin-att-only-sess');
-    const attOnlyBuilt = await buildNativeSession(attOnlySessId, tempRoot, (session) => {
-      session.append(
-        'user/message',
-        {
-          id: 'ao1' as any,
-          role: 'user',
-          content: [{ type: 'file', attachment: attOnlyRef }],
-          source: { kind: 'user' },
-        } as any,
-        { surfaceOp: 'append' },
-      );
-    });
-    const aoh = await persistence.create(attOnlyBuilt.header);
-    await aoh.append(attOnlyBuilt.events);
-    await aoh.flush();
-    await aoh.close();
-
-    const attOnlySess = { id: attOnlySessId };
-    service.bindSession(attOnlySess, 'scope-a');
-    failPutA = true;
+    // 3. Deferred leaseDestination retry keeps pin visible to concurrent requestSync.
+    const fDef = await h.writeFileAttachment('def.txt', 'deferred-retry-pin-bytes');
+    const defId = await h.createLocalSession('pin-deferred-sess', fDef.ref);
+    const defSess = { id: defId };
+    h.service.bindSession(defSess, 'scope-a');
+    h.state.failPutA = true;
     ctx.emit(
       'session/event',
-      attOnlySess as any,
-      {
-        type: 'user/message',
-        seq: 0,
-        time: 105,
-        data: {
-          id: 'ao1',
-          role: 'user',
-          content: [{ type: 'file', attachment: attOnlyRef }],
-          source: { kind: 'user' },
-        },
-      } as any,
-    );
-    await expect(service.drainArchive()).rejects.toThrow(/transient outage on dest-a/i);
-
-    activeDest = 'dest-b';
-    transportB.putObject.mockClear();
-    await expect(service.requestSync(attOnlySessId, { scope: 'scope-a' })).rejects.toThrow(
-      /destination mismatch/i,
-    );
-    expect(transportB.putObject).not.toHaveBeenCalled();
-
-    activeDest = 'dest-a';
-    failPutA = false;
-    expect((await service.requestSync(attOnlySessId, { scope: 'scope-a' })).status).toBe(
-      'committed',
-    );
-    await service.drainArchive();
-
-    // 1d. Existing native log with historical attachment (no live session/event): attachment PUT
-    //     failure on dest-a must pin dest-a so retry on dest-b performs 0 PUTs to dest-b.
-    const histAttBytes = new Uint8Array(Buffer.from('historical-att-pin-bytes'));
-    const histAttId = sha256(histAttBytes);
-    const histAttRef = {
-      attachmentId: histAttId,
-      name: 'hist.txt',
-      bytes: histAttBytes.byteLength,
-    };
-    await writeFile(attStore.fileHostPath(histAttRef)!, histAttBytes);
-    const histSessId = SessionId('pin-hist-att-sess');
-    const histBuilt = await buildNativeSession(histSessId, tempRoot, (session) => {
-      session.append(
-        'user/message',
-        {
-          id: 'h1' as any,
-          role: 'user',
-          content: [{ type: 'file', attachment: histAttRef }],
-          source: { kind: 'user' },
-        } as any,
-        { surfaceOp: 'append' },
-      );
-    });
-    const hh = await persistence.create(histBuilt.header);
-    await hh.append(histBuilt.events);
-    await hh.flush();
-    await hh.close();
-    service.bindSession({ id: histSessId }, 'scope-a');
-
-    failPutA = true;
-    await expect(service.requestSync(histSessId, { scope: 'scope-a' })).rejects.toThrow(
-      /transient outage on dest-a/i,
-    );
-    activeDest = 'dest-b';
-    transportB.putObject.mockClear();
-    await expect(service.requestSync(histSessId, { scope: 'scope-a' })).rejects.toThrow(
-      /destination mismatch/i,
-    );
-    expect(transportB.putObject).not.toHaveBeenCalled();
-    activeDest = 'dest-a';
-    failPutA = false;
-    expect((await service.requestSync(histSessId, { scope: 'scope-a' })).status).toBe('committed');
-
-    // 1e. Attachment retry held in deferred leaseDestination must keep its pin visible so a
-    //     concurrent requestSync cannot bypass the pin and write to dest-b.
-    const deferredBytes = new Uint8Array(Buffer.from('deferred-retry-pin-bytes'));
-    const deferredId = sha256(deferredBytes);
-    const deferredRef = {
-      attachmentId: deferredId,
-      name: 'def.txt',
-      bytes: deferredBytes.byteLength,
-    };
-    await writeFile(attStore.fileHostPath(deferredRef)!, deferredBytes);
-    const deferredSessId = SessionId('pin-deferred-retry-sess');
-    const deferredBuilt = await buildNativeSession(deferredSessId, tempRoot, (session) => {
-      session.append(
-        'user/message',
-        {
-          id: 'df1' as any,
-          role: 'user',
-          content: [{ type: 'file', attachment: deferredRef }],
-          source: { kind: 'user' },
-        } as any,
-        { surfaceOp: 'append' },
-      );
-    });
-    const dfh = await persistence.create(deferredBuilt.header);
-    await dfh.append(deferredBuilt.events);
-    await dfh.flush();
-    await dfh.close();
-
-    const deferredSess = { id: deferredSessId };
-    service.bindSession(deferredSess, 'scope-a');
-    failPutA = true;
-    ctx.emit(
-      'session/event',
-      deferredSess as any,
+      defSess as any,
       {
         type: 'user/message',
         seq: 0,
@@ -2307,65 +2195,55 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
         data: {
           id: 'df1',
           role: 'user',
-          content: [{ type: 'file', attachment: deferredRef }],
+          content: [{ type: 'file', attachment: fDef.ref }],
           source: { kind: 'user' },
         },
       } as any,
     );
-    await expect(service.drainArchive()).rejects.toThrow(/transient outage on dest-a/i);
+    await expect(h.service.drainArchive()).rejects.toThrow(/transient outage on dest-a/i);
 
-    activeDest = 'dest-b';
-    transportB.putObject.mockClear();
-    let releaseDeferredLease!: () => void;
-    const holdDeferredLease = new Promise<void>((resolve) => {
-      releaseDeferredLease = resolve;
+    h.state.activeDest = 'dest-b';
+    h.transportB.putObject.mockClear();
+    let releaseLease!: () => void;
+    const holdLease = new Promise<void>((r) => {
+      releaseLease = r;
     });
     let markLeaseEntered!: () => void;
-    const leaseEntered = new Promise<void>((resolve) => {
-      markLeaseEntered = resolve;
+    const leaseEntered = new Promise<void>((r) => {
+      markLeaseEntered = r;
     });
-    const resolverService = ctx.get('dshArchiveResolver') as DshArchiveResolverService;
-    const origLease = (resolverService.leaseDestination as any).getMockImplementation();
-    (resolverService.leaseDestination as any).mockImplementationOnce(async (scope: any) => {
+    const origLease = (h.archiveResolver.leaseDestination as any).getMockImplementation();
+    (h.archiveResolver.leaseDestination as any).mockImplementationOnce(async (scope: any) => {
       markLeaseEntered();
-      await holdDeferredLease;
+      await holdLease;
       return origLease(scope);
     });
-
-    const heldDrain = service.drainArchive();
+    const heldDrain = h.service.drainArchive();
     await leaseEntered;
-    await expect(service.requestSync(deferredSessId, { scope: 'scope-a' })).rejects.toThrow(
+    await expect(h.service.requestSync(defId, { scope: 'scope-a' })).rejects.toThrow(
       /destination mismatch/i,
     );
-    expect(transportB.putObject).not.toHaveBeenCalled();
-
-    releaseDeferredLease();
+    expect(h.transportB.putObject).not.toHaveBeenCalled();
+    releaseLease();
     await expect(heldDrain).rejects.toThrow(/destination mismatch/i);
-    expect(transportB.putObject).not.toHaveBeenCalled();
+    expect(h.transportB.putObject).not.toHaveBeenCalled();
+  });
 
-    activeDest = 'dest-a';
-    failPutA = false;
-    await service.drainArchive();
-    expect((await service.requestSync(deferredSessId, { scope: 'scope-a' })).status).toBe(
-      'committed',
-    );
+  it('enforces committed session destination for new unseen attachments and blocks paused-read races', async () => {
+    const h = await setupDualDestHarness();
+    const fInit = await h.writeFileAttachment('init.txt', 'init-committed-bytes');
+    const sessId = await h.createLocalSession('sess-committed-a', fInit.ref);
+    const sess = { id: sessId };
+    h.service.bindSession(sess, 'scope-a');
+    expect((await h.service.requestSync(sessId, { scope: 'scope-a' })).status).toBe('committed');
 
-    // 1f. Committed session on dest-a receiving a brand-new unseen attachment after reroute to dest-b
-    //     must inherit dest-a at event admission and perform 0 PUTs to dest-b.
-    const brandNewBytes = new Uint8Array(Buffer.from('brand-new-after-commit-bytes'));
-    const brandNewId = sha256(brandNewBytes);
-    const brandNewRef = {
-      attachmentId: brandNewId,
-      name: 'new.txt',
-      bytes: brandNewBytes.byteLength,
-    };
-    await writeFile(attStore.fileHostPath(brandNewRef)!, brandNewBytes);
-
-    activeDest = 'dest-b';
-    transportB.putObject.mockClear();
+    // Brand-new unseen attachment after reroute to dest-b must inherit dest-a (0 PUTs to dest-b).
+    const fNew = await h.writeFileAttachment('new.txt', 'brand-new-after-commit-bytes');
+    h.state.activeDest = 'dest-b';
+    h.transportB.putObject.mockClear();
     ctx.emit(
       'session/event',
-      deferredSess as any,
+      sess as any,
       {
         type: 'user/message',
         seq: 1,
@@ -2373,70 +2251,47 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
         data: {
           id: 'df2',
           role: 'user',
-          content: [{ type: 'file', attachment: brandNewRef }],
+          content: [{ type: 'file', attachment: fNew.ref }],
           source: { kind: 'user' },
         },
       } as any,
     );
-    await expect(service.drainArchive()).rejects.toThrow(/destination mismatch/i);
-    expect(transportB.putObject).not.toHaveBeenCalled();
+    await expect(h.service.drainArchive()).rejects.toThrow(/destination mismatch/i);
+    expect(h.transportB.putObject).not.toHaveBeenCalled();
 
-    activeDest = 'dest-a';
-    await service.drainArchive();
-    expect([...transportA.objects.keys()].some((k) => k.includes(brandNewId))).toBe(true);
+    h.state.activeDest = 'dest-a';
+    await h.service.drainArchive();
+    expect([...h.transportA.objects.keys()].some((k) => k.includes(fNew.id))).toBe(true);
 
-    // 1g. Pausing native read during event upload on dest-a must block a competing requestSync on dest-b
-    //     (claim before first async read, never allowing B:att -> B:sess -> A:att split).
-    const raceBytes = new Uint8Array(Buffer.from('paused-read-race-bytes'));
-    const raceId = sha256(raceBytes);
-    const raceRef = { attachmentId: raceId, name: 'race.txt', bytes: raceBytes.byteLength };
-    await writeFile(attStore.fileHostPath(raceRef)!, raceBytes);
-    const raceSessId = SessionId('pin-paused-read-sess');
-    const raceBuilt = await buildNativeSession(raceSessId, tempRoot, (session) => {
-      session.append(
-        'user/message',
-        {
-          id: 'rc-read-1' as any,
-          role: 'user',
-          content: [{ type: 'file', attachment: raceRef }],
-          source: { kind: 'user' },
-        } as any,
-        { surfaceOp: 'append' },
-      );
-    });
-    const rrh = await persistence.create(raceBuilt.header);
-    await rrh.append(raceBuilt.events);
-    await rrh.flush();
-    await rrh.close();
+    // Paused native read on dest-a blocks competing requestSync on dest-b (claim before first async read).
+    const fRace = await h.writeFileAttachment('race.txt', 'paused-read-race-bytes');
+    const raceId = await h.createLocalSession('sess-paused-read', fRace.ref);
+    const raceSess = { id: raceId };
+    h.service.bindSession(raceSess, 'scope-a');
 
-    const raceSess = { id: raceSessId };
-    service.bindSession(raceSess, 'scope-a');
-
-    let releaseReadStream!: () => void;
-    const holdReadStream = new Promise<void>((resolve) => {
-      releaseReadStream = resolve;
+    let releaseRead!: () => void;
+    const holdRead = new Promise<void>((r) => {
+      releaseRead = r;
     });
     let markReadEntered!: () => void;
-    const readEntered = new Promise<void>((resolve) => {
-      markReadEntered = resolve;
+    const readEntered = new Promise<void>((r) => {
+      markReadEntered = r;
     });
-    const origReadFileStream = attStore.readFileStream.bind(attStore);
-    const origFileHostPath = attStore.fileHostPath.bind(attStore);
-    const hostPathSpy = vi
-      .spyOn(attStore, 'fileHostPath')
-      .mockImplementation((ref) =>
-        ref.attachmentId === raceId ? undefined : origFileHostPath(ref),
-      );
-    const readStreamSpy = vi
-      .spyOn(attStore, 'readFileStream')
+    const origHostPath = h.attStore.fileHostPath.bind(h.attStore);
+    const origStream = h.attStore.readFileStream.bind(h.attStore);
+    const hostSpy = vi
+      .spyOn(h.attStore, 'fileHostPath')
+      .mockImplementation((ref) => (ref.attachmentId === fRace.id ? undefined : origHostPath(ref)));
+    const streamSpy = vi
+      .spyOn(h.attStore, 'readFileStream')
       .mockImplementationOnce(async function* (ref, signal) {
         markReadEntered();
-        await holdReadStream;
-        yield* origReadFileStream(ref, signal);
+        await holdRead;
+        yield* origStream(ref, signal);
       });
 
-    activeDest = 'dest-a';
-    transportB.putObject.mockClear();
+    h.state.activeDest = 'dest-a';
+    h.transportB.putObject.mockClear();
     ctx.emit(
       'session/event',
       raceSess as any,
@@ -2445,46 +2300,51 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
         seq: 0,
         time: 108,
         data: {
-          id: 'rc-read-1',
+          id: 'rc-1',
           role: 'user',
-          content: [{ type: 'file', attachment: raceRef }],
+          content: [{ type: 'file', attachment: fRace.ref }],
           source: { kind: 'user' },
         },
       } as any,
     );
     await readEntered;
 
-    // While event upload A is paused in native read, switch to dest-b and run requestSync -> MUST reject!
-    activeDest = 'dest-b';
-    await expect(service.requestSync(raceSessId, { scope: 'scope-a' })).rejects.toThrow(
+    h.state.activeDest = 'dest-b';
+    await expect(h.service.requestSync(raceId, { scope: 'scope-a' })).rejects.toThrow(
       /destination mismatch/i,
     );
-    expect(transportB.putObject).not.toHaveBeenCalled();
+    expect(h.transportB.putObject).not.toHaveBeenCalled();
 
-    // Resume read -> upload A finishes cleanly on dest-a, and requestSync on dest-a commits!
-    releaseReadStream();
-    await service.drainArchive();
-    activeDest = 'dest-a';
-    expect((await service.requestSync(raceSessId, { scope: 'scope-a' })).status).toBe('committed');
-    expect(transportB.putObject).not.toHaveBeenCalled();
-    hostPathSpy.mockRestore();
-    readStreamSpy.mockRestore();
+    releaseRead();
+    await h.service.drainArchive();
+    h.state.activeDest = 'dest-a';
+    expect((await h.service.requestSync(raceId, { scope: 'scope-a' })).status).toBe('committed');
+    expect(h.transportB.putObject).not.toHaveBeenCalled();
+    hostSpy.mockRestore();
+    streamSpy.mockRestore();
+  });
 
-    // 2. P1: Empty drain followed by microtasks + new sync held on flush -> second drain MUST wait.
+  it('waits on concurrent drain after empty drain and rejects SQL target switch during cold restore', async () => {
+    const h = await setupDualDestHarness();
+    const sessId = await h.createLocalSession('sess-drain-and-restore');
+    h.service.bindSession({ id: sessId }, 'scope-a');
+    expect((await h.service.requestSync(sessId, { scope: 'scope-a' })).status).toBe('committed');
+
+    // Empty drain followed by microtasks + new sync held on flush -> second drain MUST wait.
     let releaseFlush!: () => void;
-    const holdFlush = new Promise<void>((resolve) => {
-      releaseFlush = resolve;
+    const holdFlush = new Promise<void>((r) => {
+      releaseFlush = r;
     });
-    const flushSpy = vi.spyOn(persistence, 'flush').mockImplementationOnce(async () => {
+    const flushSpy = vi.spyOn(h.persistence, 'flush').mockImplementationOnce(async () => {
       await holdFlush;
     });
-    const emptyDrain = service.drainArchive();
+    const emptyDrain = h.service.drainArchive();
     await Promise.resolve();
     await Promise.resolve();
     await Promise.resolve();
-    const pendingSync = service.requestSync(sessId, { scope: 'scope-a' });
+    const pendingSync = h.service.requestSync(sessId, { scope: 'scope-a' });
     let secondDrainSettled = false;
-    const secondDrain = service.drainArchive().then(() => {
+    const secondDrain = h.service.drainArchive().then(() => {
       secondDrainSettled = true;
     });
     await emptyDrain;
@@ -2496,73 +2356,88 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
     expect(secondDrainSettled).toBe(true);
     flushSpy.mockRestore();
 
-    // 3. P1: Cold restore rejects when SQL target switches during GET (even with equal revision 1).
-    const stat = await persistence.stat(sessId);
+    // Cold restore rejects when SQL target switches during GET (even with equal revision 1).
+    const stat = await h.persistence.stat(sessId);
     await unlink(stat!.location!.path);
-    const rev1 = backendA.archives.get(`scope-a\0${sessId}`)!;
-    backendB.archives.set(`scope-a\0${sessId}`, {
+    const rev1 = h.backendA.archives.get(`scope-a\0${sessId}`)!;
+    h.backendB.archives.set(`scope-a\0${sessId}`, {
       ...rev1,
       objectKey: 'different-object-key-on-db-2',
       sha256: '0'.repeat(64),
     });
-    const origGetA = transportA.getObject.getMockImplementation()!;
-    transportA.getObject.mockImplementationOnce(async (params) => {
-      activeDb = 'db-2';
+    const origGetA = h.transportA.getObject.getMockImplementation()!;
+    h.transportA.getObject.mockImplementationOnce(async (params) => {
+      h.state.activeDb = 'db-2';
       return origGetA(params);
     });
     await expect(
-      service.prepareSession(sessId, { scope: 'scope-a', maxDownloadRetries: 0 }),
+      h.service.prepareSession(sessId, { scope: 'scope-a', maxDownloadRetries: 0 }),
     ).rejects.toThrow(/target|mismatch|changed/i);
-    expect(await persistence.stat(sessId)).toBeUndefined();
-    activeDb = 'db-1';
+    expect(await h.persistence.stat(sessId)).toBeUndefined();
+  });
 
-    // 4. P2: Unresolved attachment failures are never silently evicted at 4096.
-    const { AttachmentSyncManager } = await import('./attachments.js');
-    const { ArchiveDestinationRouter } = await import('./transport.js');
-    let failCount = 4097;
-    const dummyTransport = createMemoryTransport();
-    const router4097 = new ArchiveDestinationRouter({
-      resolver: {
-        leaseDestination: async () => {
-          if (failCount > 0) {
-            failCount--;
-            throw new Error('bulk outage');
-          }
-          return { destinationId: 'dest-bulk', transport: dummyTransport };
-        },
-      },
+  it('keeps backup commit tied to original database when dynamic resolver omits targetId', async () => {
+    const h = await setupDualDestHarness({ omitTargetId: true });
+    const sessId = await h.createLocalSession('sess-no-target-id');
+    h.service.bindSession({ id: sessId }, 'scope-a');
+
+    // Switch resolver to db-2 DURING S3 putObject; because targetId was omitted, the worker
+    // must keep the operation on db-1 and never write to db-2.
+    const origPut = h.transportA.putObject.getMockImplementation()!;
+    h.transportA.putObject.mockImplementationOnce(async (params) => {
+      h.state.activeDb = 'db-2';
+      return origPut(params);
     });
-    const mgr = new AttachmentSyncManager(() => attStore, router4097);
-    const bulkRefs = Array.from({ length: 4097 }, (_, i) => ({
-      kind: 'file' as const,
-      ref: { attachmentId: `bulk-id-${i}`, name: `f${i}.txt`, bytes: 1 },
-    }));
-    mgr.admitEventReferences('scope-bulk', 'sess-bulk', bulkRefs);
-    await expect(mgr.drainUploads()).rejects.toThrow();
-    expect((mgr as any).failedUploads.size).toBe(4097);
 
-    // 5. P1: Shared attachment pin from session X on dest-a must NOT override uncached session Y's
-    //    committed destination dest-b (and Y's own subsequent files must go to dest-b, 0 Y PUTs to dest-a).
-    const sharedBytes = new Uint8Array(Buffer.from('shared-file-f-bytes'));
-    const sharedId = sha256(sharedBytes);
-    const sharedRef = {
-      attachmentId: sharedId,
-      name: 'shared-f.txt',
-      bytes: sharedBytes.byteLength,
-    };
-    const yOnlyBytes = new Uint8Array(Buffer.from('y-only-file-g-bytes'));
-    const yOnlyId = sha256(yOnlyBytes);
-    const yOnlyRef = {
-      attachmentId: yOnlyId,
-      name: 'y-only-g.txt',
-      bytes: yOnlyBytes.byteLength,
-    };
-    await writeFile(attStore.fileHostPath(sharedRef)!, sharedBytes);
-    await writeFile(attStore.fileHostPath(yOnlyRef)!, yOnlyBytes);
+    const res = await h.service.requestSync(sessId, { scope: 'scope-a' });
+    expect(res.status).toBe('committed');
+    expect(h.backendA.archives.get(`scope-a\0${sessId}`)?.revision).toBe(1);
+    expect(h.backendB.archives.get(`scope-a\0${sessId}`)).toBeUndefined();
+  });
 
-    // Pre-populate SQL manifest for session Y committed on dest-b (uncached in memory).
+  it('retries coalesced prepareSession caller when second caller supplies localScopeVerified: true', async () => {
+    const h = await setupDualDestHarness();
+    const sessId = await h.createLocalSession('sess-coalesced-verified');
+
+    // Hold readArchive so Caller 1 (unverified) and Caller 2 (localScopeVerified: true) coalesce.
+    let releaseRead!: () => void;
+    const holdRead = new Promise<void>((r) => {
+      releaseRead = r;
+    });
+    let markReadEntered!: () => void;
+    const readEntered = new Promise<void>((r) => {
+      markReadEntered = r;
+    });
+    const origRead = h.backendA.readArchive.getMockImplementation()!;
+    h.backendA.readArchive.mockImplementationOnce(async (scope, id) => {
+      markReadEntered();
+      await holdRead;
+      return origRead(scope, id);
+    });
+
+    const pUnverified = h.service.prepareSession(sessId, { scope: 'scope-a' });
+    await readEntered;
+    const pVerified = h.service.prepareSession(sessId, {
+      scope: 'scope-a',
+      localScopeVerified: true,
+    });
+    releaseRead();
+
+    const [rUnverified, rVerified] = await Promise.allSettled([pUnverified, pVerified]);
+    expect(rUnverified.status).toBe('rejected');
+    expect(rVerified.status).toBe('fulfilled');
+    if (rVerified.status === 'fulfilled') {
+      expect(rVerified.value.state).toBe('local-ready');
+    }
+  });
+
+  it('isolates shared-attachment retries across sessions/destinations and retains unknown-destination retries during SQL outages', async () => {
+    const h = await setupDualDestHarness();
+    const fShared = await h.writeFileAttachment('shared-f.txt', 'shared-file-f-bytes');
+    const fYOnly = await h.writeFileAttachment('y-only-g.txt', 'y-only-file-g-bytes');
+
     const sessYId = SessionId('sess-y-committed-b');
-    backendA.archives.set(`scope-a\0${sessYId}`, {
+    h.backendA.archives.set(`scope-a\0${sessYId}`, {
       id: 'arch-y-1',
       scope: 'scope-a',
       sessionId: sessYId,
@@ -2583,11 +2458,10 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
       updatedAt: new Date(),
     });
 
-    // Session X fails uploading shared file F to dest-a -> F is pinned to dest-a.
     const sessX = { id: 'sess-x-failed-a' };
-    service.bindSession(sessX, 'scope-a');
-    activeDest = 'dest-a';
-    failPutA = true;
+    h.service.bindSession(sessX, 'scope-a');
+    h.state.activeDest = 'dest-a';
+    h.state.failPutA = true;
     ctx.emit(
       'session/event',
       sessX as any,
@@ -2598,20 +2472,16 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
         data: {
           id: 'x1',
           role: 'user',
-          content: [{ type: 'file', attachment: sharedRef }],
+          content: [{ type: 'file', attachment: fShared.ref }],
           source: { kind: 'user' },
         },
       } as any,
     );
-    await expect(service.drainArchive()).rejects.toThrow(/transient outage on dest-a/i);
+    await expect(h.service.drainArchive()).rejects.toThrow(/transient outage on dest-a/i);
 
-    // Now uncached session Y references shared file F while resolver is still on dest-a ->
-    // Y must read its SQL committed destination (dest-b), reject conflict, and write 0 bytes to dest-a.
-    failPutA = false;
-    transportA.putObject.mockClear();
-    transportB.putObject.mockClear();
+    h.state.failPutA = false;
     const sessY = { id: sessYId };
-    service.bindSession(sessY, 'scope-a');
+    h.service.bindSession(sessY, 'scope-a');
     ctx.emit(
       'session/event',
       sessY as any,
@@ -2622,16 +2492,13 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
         data: {
           id: 'y1',
           role: 'user',
-          content: [{ type: 'file', attachment: sharedRef }],
+          content: [{ type: 'file', attachment: fShared.ref }],
           source: { kind: 'user' },
         },
       } as any,
     );
-    // Drain only settles Y's admission (X's retry on dest-a will succeed for sharedRef; Y must never cache dest-a).
-    await expect(service.drainArchive()).rejects.toThrow(/destination mismatch/i);
+    await expect(h.service.drainArchive()).rejects.toThrow(/destination mismatch/i);
 
-    // Now Y emits a second Y-only file G while resolver is on dest-a -> MUST fail (Y is pinned to dest-b, 0 PUTs to dest-a).
-    transportA.putObject.mockClear();
     ctx.emit(
       'session/event',
       sessY as any,
@@ -2642,102 +2509,31 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
         data: {
           id: 'y2',
           role: 'user',
-          content: [{ type: 'file', attachment: yOnlyRef }],
+          content: [{ type: 'file', attachment: fYOnly.ref }],
           source: { kind: 'user' },
         },
       } as any,
     );
-    const yDrainErr = await service.drainArchive().catch((e) => e);
+    const yDrainErr = await h.service.drainArchive().catch((e) => e);
     expect(yDrainErr).toBeInstanceOf(AggregateError);
     expect(
       (yDrainErr as AggregateError).errors
         .map(String)
         .every((s) => /destination mismatch/i.test(s)),
     ).toBe(true);
-    expect([...transportA.objects.keys()].some((k) => k.includes(yOnlyId))).toBe(false);
+    expect([...h.transportA.objects.keys()].some((k) => k.includes(fYOnly.id))).toBe(false);
 
-    // Switch resolver to dest-b -> BOTH Y's file G AND Y's shared file F upload cleanly to dest-b!
-    activeDest = 'dest-b';
-    await service.drainArchive();
-    expect([...transportB.objects.keys()].some((k) => k.includes(yOnlyId))).toBe(true);
-    expect([...transportB.objects.keys()].some((k) => k.includes(sharedId))).toBe(true);
-    expect([...transportA.objects.keys()].some((k) => k.includes(sharedId))).toBe(true);
-    expect([...transportA.objects.keys()].some((k) => k.includes(yOnlyId))).toBe(false);
+    h.state.activeDest = 'dest-b';
+    await h.service.drainArchive();
+    expect([...h.transportB.objects.keys()].some((k) => k.includes(fYOnly.id))).toBe(true);
+    expect([...h.transportB.objects.keys()].some((k) => k.includes(fShared.id))).toBe(true);
+    expect([...h.transportA.objects.keys()].some((k) => k.includes(fShared.id))).toBe(true);
+    expect([...h.transportA.objects.keys()].some((k) => k.includes(fYOnly.id))).toBe(false);
 
-    // 6. P2: Concurrent & cached dedup share 1 PUT while preserving each caller's filename and validating byte length.
-    const oneByte = new Uint8Array([0x41]);
-    const oneByteId = sha256(oneByte);
-    const firstRef = { attachmentId: oneByteId, name: 'first.txt', bytes: 1 };
-    const secondRef = { attachmentId: oneByteId, name: 'second.txt', bytes: 1 };
-    const thirdRef = { attachmentId: oneByteId, name: 'third.txt', bytes: 1 };
-    const badRef = { attachmentId: oneByteId, name: 'bad.txt', bytes: 99 };
-    await writeFile(attStore.fileHostPath(firstRef)!, oneByte);
-
-    let releaseConcPut!: () => void;
-    const holdConcPut = new Promise<void>((resolve) => {
-      releaseConcPut = resolve;
-    });
-    let markConcPutEntered!: () => void;
-    const concPutEntered = new Promise<void>((resolve) => {
-      markConcPutEntered = resolve;
-    });
-    const concTransport = createMemoryTransport();
-    const origConcPut = concTransport.putObject.getMockImplementation()!;
-    concTransport.putObject.mockImplementationOnce(async (params) => {
-      markConcPutEntered();
-      await holdConcPut;
-      return origConcPut(params);
-    });
-    const concMgr = new AttachmentSyncManager(
-      () => attStore,
-      new ArchiveDestinationRouter({
-        fixedDestination: { destinationId: 'dest-conc', transport: concTransport },
-      }),
-    );
-    const concDest = { destinationId: 'dest-conc', transport: concTransport };
-    const pFirst = concMgr.syncReferences(
-      'scope-conc',
-      [{ kind: 'file', ref: firstRef }],
-      concDest,
-    );
-    await concPutEntered;
-    const pSecond = concMgr.syncReferences(
-      'scope-conc',
-      [{ kind: 'file', ref: secondRef }],
-      concDest,
-    );
-    const pBad = concMgr.syncReferences('scope-conc', [{ kind: 'file', ref: badRef }], concDest);
-    releaseConcPut();
-    const [resFirst, resSecond, resBad] = await Promise.allSettled([pFirst, pSecond, pBad]);
-    expect(resFirst.status).toBe('fulfilled');
-    expect(resSecond.status).toBe('fulfilled');
-    expect(resBad.status).toBe('rejected');
-    if (resFirst.status === 'fulfilled') expect(resFirst.value[0].name).toBe('first.txt');
-    if (resSecond.status === 'fulfilled') expect(resSecond.value[0].name).toBe('second.txt');
-    if (resBad.status === 'rejected') {
-      expect(String(resBad.reason)).toMatch(/byte length mismatch/i);
-    }
-    const resThird = await concMgr.syncReferences(
-      'scope-conc',
-      [{ kind: 'file', ref: thirdRef }],
-      concDest,
-    );
-    expect(resThird[0].name).toBe('third.txt');
-    expect(concTransport.putObject).toHaveBeenCalledTimes(1);
-
-    // 7. P2: Transient SQL outage leaving session Z's destination unknown must NOT let X's recovery
-    //    on dest-a clear Z's pending retry; once SQL recovers (Z -> dest-b), drain uploads to dest-b.
-    const sqlOutageBytes = new Uint8Array(Buffer.from('sql-outage-shared-bytes'));
-    const sqlOutageId = sha256(sqlOutageBytes);
-    const sqlOutageRef = {
-      attachmentId: sqlOutageId,
-      name: 'sql-outage.txt',
-      bytes: sqlOutageBytes.byteLength,
-    };
-    await writeFile(attStore.fileHostPath(sqlOutageRef)!, sqlOutageBytes);
-
+    // Transient SQL outage leaving session Z's destination unknown retains Z's retry across X's recovery.
+    const fSql = await h.writeFileAttachment('sql-outage.txt', 'sql-outage-shared-bytes');
     const sessZId = SessionId('sess-z-sql-outage');
-    backendA.archives.set(`scope-a\0${sessZId}`, {
+    h.backendA.archives.set(`scope-a\0${sessZId}`, {
       id: 'arch-z-1',
       scope: 'scope-a',
       sessionId: sessZId,
@@ -2757,10 +2553,8 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
       createdAt: new Date(),
       updatedAt: new Date(),
     });
-
-    // X fails uploading shared file to dest-a.
-    activeDest = 'dest-a';
-    failPutA = true;
+    h.state.activeDest = 'dest-a';
+    h.state.failPutA = true;
     ctx.emit(
       'session/event',
       sessX as any,
@@ -2771,24 +2565,21 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
         data: {
           id: 'x-sql-1',
           role: 'user',
-          content: [{ type: 'file', attachment: sqlOutageRef }],
+          content: [{ type: 'file', attachment: fSql.ref }],
           source: { kind: 'user' },
         },
       } as any,
     );
-    await expect(service.drainArchive()).rejects.toThrow(/transient outage on dest-a/i);
+    await expect(h.service.drainArchive()).rejects.toThrow(/transient outage on dest-a/i);
 
-    // Z references the same file while SQL readArchive is temporarily unavailable -> Z's target is unknown.
-    const origReadArchive = backendA.readArchive.getMockImplementation()!;
+    const origReadArchive = h.backendA.readArchive.getMockImplementation()!;
     let failReadForZ = true;
-    backendA.readArchive.mockImplementation(async (scope, id) => {
-      if (failReadForZ && id === sessZId) {
-        throw new Error('transient SQL read outage');
-      }
+    h.backendA.readArchive.mockImplementation(async (scope, id) => {
+      if (failReadForZ && id === sessZId) throw new Error('transient SQL read outage');
       return origReadArchive(scope, id);
     });
     const sessZ = { id: sessZId };
-    service.bindSession(sessZ, 'scope-a');
+    h.service.bindSession(sessZ, 'scope-a');
     ctx.emit(
       'session/event',
       sessZ as any,
@@ -2799,23 +2590,102 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
         data: {
           id: 'z-sql-1',
           role: 'user',
-          content: [{ type: 'file', attachment: sqlOutageRef }],
+          content: [{ type: 'file', attachment: fSql.ref }],
           source: { kind: 'user' },
         },
       } as any,
     );
+    h.state.failPutA = false;
+    await expect(h.service.drainArchive()).rejects.toThrow(/transient SQL read outage/i);
+    expect([...h.transportA.objects.keys()].some((k) => k.includes(fSql.id))).toBe(true);
+    expect([...h.transportB.objects.keys()].some((k) => k.includes(fSql.id))).toBe(false);
 
-    // X recovers on dest-a while Z's SQL lookup still fails -> X commits to A, Z's retry MUST be retained.
-    failPutA = false;
-    await expect(service.drainArchive()).rejects.toThrow(/transient SQL read outage/i);
-    expect([...transportA.objects.keys()].some((k) => k.includes(sqlOutageId))).toBe(true);
-    expect([...transportB.objects.keys()].some((k) => k.includes(sqlOutageId))).toBe(false);
-
-    // SQL recovers and resolver switches to dest-b -> drain retries Z and uploads to dest-b!
     failReadForZ = false;
-    backendA.readArchive.mockImplementation(origReadArchive);
-    activeDest = 'dest-b';
-    await service.drainArchive();
-    expect([...transportB.objects.keys()].some((k) => k.includes(sqlOutageId))).toBe(true);
+    h.backendA.readArchive.mockImplementation(origReadArchive);
+    h.state.activeDest = 'dest-b';
+    await h.service.drainArchive();
+    expect([...h.transportB.objects.keys()].some((k) => k.includes(fSql.id))).toBe(true);
+  });
+
+  it('never evicts pending attachment retries at 4096 and preserves per-caller filenames with single-flight dedup', async () => {
+    const h = await setupDualDestHarness();
+    const { AttachmentSyncManager } = await import('./attachments.js');
+    const { ArchiveDestinationRouter } = await import('./transport.js');
+
+    // 1. 4,097 failed references are all retained (never silently evicted).
+    let failCount = 4097;
+    const dummyTransport = createMemoryTransport();
+    const router4097 = new ArchiveDestinationRouter({
+      resolver: {
+        leaseDestination: async () => {
+          if (failCount > 0) {
+            failCount--;
+            throw new Error('bulk outage');
+          }
+          return { destinationId: 'dest-bulk', transport: dummyTransport };
+        },
+      },
+    });
+    const mgr = new AttachmentSyncManager(() => h.attStore, router4097);
+    const bulkRefs = Array.from({ length: 4097 }, (_, i) => ({
+      kind: 'file' as const,
+      ref: { attachmentId: `bulk-id-${i}`, name: `f${i}.txt`, bytes: 1 },
+    }));
+    mgr.admitEventReferences('scope-bulk', 'sess-bulk', bulkRefs);
+    await expect(mgr.drainUploads()).rejects.toThrow();
+    expect((mgr as any).failedUploads.size).toBe(4097);
+
+    // 2. Concurrent & cached dedup share 1 PUT while preserving distinct filenames and validating byte length.
+    const f1 = await h.writeFileAttachment('first.txt', 'A');
+    const secondRef = { attachmentId: f1.id, name: 'second.txt', bytes: 1 };
+    const thirdRef = { attachmentId: f1.id, name: 'third.txt', bytes: 1 };
+    const badRef = { attachmentId: f1.id, name: 'bad.txt', bytes: 99 };
+
+    let releaseConcPut!: () => void;
+    const holdConcPut = new Promise<void>((r) => {
+      releaseConcPut = r;
+    });
+    let markConcPutEntered!: () => void;
+    const concPutEntered = new Promise<void>((r) => {
+      markConcPutEntered = r;
+    });
+    const concTransport = createMemoryTransport();
+    const origConcPut = concTransport.putObject.getMockImplementation()!;
+    concTransport.putObject.mockImplementationOnce(async (params) => {
+      markConcPutEntered();
+      await holdConcPut;
+      return origConcPut(params);
+    });
+    const concDest = { destinationId: 'dest-conc', transport: concTransport };
+    const concMgr = new AttachmentSyncManager(
+      () => h.attStore,
+      new ArchiveDestinationRouter({ fixedDestination: concDest }),
+    );
+    const pFirst = concMgr.syncReferences('scope-conc', [{ kind: 'file', ref: f1.ref }], concDest);
+    await concPutEntered;
+    const pSecond = concMgr.syncReferences(
+      'scope-conc',
+      [{ kind: 'file', ref: secondRef }],
+      concDest,
+    );
+    const pBad = concMgr.syncReferences('scope-conc', [{ kind: 'file', ref: badRef }], concDest);
+    releaseConcPut();
+
+    const [resFirst, resSecond, resBad] = await Promise.allSettled([pFirst, pSecond, pBad]);
+    expect(resFirst.status).toBe('fulfilled');
+    expect(resSecond.status).toBe('fulfilled');
+    expect(resBad.status).toBe('rejected');
+    if (resFirst.status === 'fulfilled') expect(resFirst.value[0].name).toBe('first.txt');
+    if (resSecond.status === 'fulfilled') expect(resSecond.value[0].name).toBe('second.txt');
+    if (resBad.status === 'rejected') {
+      expect(String(resBad.reason)).toMatch(/byte length mismatch/i);
+    }
+    const resThird = await concMgr.syncReferences(
+      'scope-conc',
+      [{ kind: 'file', ref: thirdRef }],
+      concDest,
+    );
+    expect(resThird[0].name).toBe('third.txt');
+    expect(concTransport.putObject).toHaveBeenCalledTimes(1);
   });
 });

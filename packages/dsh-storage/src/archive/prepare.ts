@@ -139,7 +139,10 @@ function verifyTranscriptMatchesSeed(
 
 export class SessionPreparer {
   /** Coalesce concurrent preparations per `(scope, sessionId)` while validating caller expectations individually. */
-  private readonly inFlight = new Map<string, Promise<SharedPrepareOutcome>>();
+  private readonly inFlight = new Map<
+    string,
+    { promise: Promise<SharedPrepareOutcome>; localScopeVerified: boolean }
+  >();
 
   constructor(
     private readonly deps: {
@@ -177,9 +180,9 @@ export class SessionPreparer {
 
     try {
       const key = scopedSessionKey(scope, sessionId);
-      let shared = this.inFlight.get(key);
-      const joinedExisting = Boolean(shared);
-      if (!shared) {
+      let entry = this.inFlight.get(key);
+      const joinedExisting = Boolean(entry);
+      if (!entry) {
         // Hold a separate claim for the shared background work so it remains protected even if
         // Caller 1 aborts early while `runPrepare` is still finishing.
         const releaseSharedClaim =
@@ -187,14 +190,31 @@ export class SessionPreparer {
         // Do not bind the shared work to Caller 1's AbortSignal; each caller races its own signal.
         const sharedOptions: PrepareSessionOptions = { ...options, scope, signal: undefined };
         const work = this.runPrepare(sessionId, sharedOptions).finally(() => {
-          if (this.inFlight.get(key) === work) this.inFlight.delete(key);
+          if (this.inFlight.get(key)?.promise === work) this.inFlight.delete(key);
           releaseSharedClaim();
         });
-        this.inFlight.set(key, work);
-        shared = work;
+        entry = { promise: work, localScopeVerified: Boolean(options?.localScopeVerified) };
+        this.inFlight.set(key, entry);
       }
 
-      const outcome = await raceAbort(shared, options?.signal);
+      let outcome: SharedPrepareOutcome;
+      try {
+        outcome = await raceAbort(entry.promise, options?.signal);
+      } catch (error) {
+        // If this caller joined an unverified preparation that failed local ownership proof,
+        // retry with this caller's own `localScopeVerified: true` attestation.
+        if (
+          joinedExisting &&
+          !entry.localScopeVerified &&
+          options?.localScopeVerified === true &&
+          !options?.signal?.aborted &&
+          error instanceof Error &&
+          /ownership.*unproven/i.test(error.message)
+        ) {
+          return this.prepareSession(sessionId, options);
+        }
+        throw error;
+      }
 
       // If this caller joined an earlier preparation that lacked a SQL seed loader and found no local
       // or archived session, run this caller's own SQL seed loader now that the shared slot settled.
@@ -260,7 +280,7 @@ export class SessionPreparer {
   /** Wait for all in-flight preparations to settle (used during plugin shutdown). */
   async drain(): Promise<void> {
     while (this.inFlight.size > 0) {
-      await Promise.allSettled([...this.inFlight.values()]);
+      await Promise.allSettled([...this.inFlight.values()].map((entry) => entry.promise));
     }
   }
 
@@ -289,9 +309,8 @@ export class SessionPreparer {
     const localBefore = await persistence.stat(sessionId as any, { signal });
 
     // Query scoped SQL for archive manifest + session row (fail closed if archive status is unknown).
-    const { archive, sessionRow, targetId } = await this.deps.backendRouter.withBackend(
-      scope,
-      async (backend, resolvedTargetId) => {
+    const { archive, sessionRow, targetId, initialBackend } =
+      await this.deps.backendRouter.withBackend(scope, async (backend, resolvedTargetId) => {
         if (!backend.readArchive) {
           throw new Error('Storage backend does not support archive manifest reads');
         }
@@ -299,9 +318,13 @@ export class SessionPreparer {
           backend.readArchive(archiveScope, sessionId),
           backend.readSession?.(sessionId) ?? Promise.resolve(null),
         ]);
-        return { archive: foundArchive, sessionRow: foundSession, targetId: resolvedTargetId };
-      },
-    );
+        return {
+          archive: foundArchive,
+          sessionRow: foundSession,
+          targetId: resolvedTargetId,
+          initialBackend: backend,
+        };
+      });
 
     const sqlParent =
       typeof sessionRow?.metadata?.['dsh-storage:parentSessionId'] === 'string'
@@ -424,8 +447,15 @@ export class SessionPreparer {
       this.assertLocalScopeOwnership(sessionId, scope);
       const latestArchive = await this.deps.backendRouter.withBackend(
         scope,
-        async (backend) => backend.readArchive?.(archiveScope, sessionId),
-        { expectedTargetId: targetId },
+        async (backend) => {
+          if (this.deps.backendRouter.isDynamic && !targetId && backend !== initialBackend) {
+            throw new Error(
+              `Storage target changed during restore for '${sessionId}' without a stable targetId`,
+            );
+          }
+          return backend.readArchive?.(archiveScope, sessionId);
+        },
+        targetId ? { expectedTargetId: targetId } : undefined,
       );
       if (
         !latestArchive ||

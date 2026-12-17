@@ -598,7 +598,168 @@ export class SessionArchiveWorker {
     const relativePath = safeRelativePath(this.deps.persistenceRoot, stableSnapshot.location!.path);
     const sha256 = sha256Hex(bytes);
 
-    // 1. Short SQL lease: read existing manifest (never hold the DB lease across S3 I/O).
+    const runUploadAndCommit = async (
+      existing: Awaited<
+        ReturnType<NonNullable<import('../types.js').StorageBackend['readArchive']>>
+      >,
+      commitOnBackend: (
+        input: Parameters<
+          NonNullable<import('../types.js').StorageBackend['commitArchiveRevision']>
+        >[0],
+      ) => Promise<
+        Awaited<
+          ReturnType<NonNullable<import('../types.js').StorageBackend['commitArchiveRevision']>>
+        >
+      >,
+    ): Promise<SyncSessionOutcome> => {
+      const expectedRevision = existing?.revision ?? 0;
+
+      // 2. Object storage lease: verify attachments, upload candidate object, verify checksum.
+      if (existing && existing.revision > 0 && existing.destinationId) {
+        this.sessionDestinations.set(scopedKey, existing.destinationId);
+      }
+      const expectedDestinationId =
+        existing && existing.revision > 0 && existing.destinationId
+          ? existing.destinationId
+          : this.sessionDestinations.get(scopedKey);
+      const uploadPhase = await this.deps.destinationRouter.withDestination(
+        scope,
+        async (destination) => {
+          // 1. Re-check session destination after `leaseDestination` (no await between check and set)
+          //    and validate any existing attachment destination pins BEFORE sending any bytes.
+          const existingSessionDest = this.sessionDestinations.get(scopedKey);
+          if (existingSessionDest && existingSessionDest !== destination.destinationId) {
+            throw new Error(
+              `Archive destination mismatch for session '${sessionId}': expected '${existingSessionDest}', got '${destination.destinationId}'`,
+            );
+          }
+          const sameDestManifest =
+            existing && existing.destinationId === destination.destinationId
+              ? existing.attachments
+              : undefined;
+          this.deps.attachmentSync.assertPinnedDestinations(
+            scope,
+            attachmentRefs,
+            destination.destinationId,
+            sameDestManifest,
+          );
+          // 2. Record this session's logical destination BEFORE the first attachment or session
+          //    transfer so retries and subsequent event admissions inherit the exact same target.
+          if (!existingSessionDest) {
+            this.sessionDestinations.set(scopedKey, destination.destinationId);
+          }
+
+          // Reuse verified manifest attachment entries from the same destination before
+          // requiring local bytes (supports continuation after ephemeral local cache wipe).
+          const syncedAttachments = await this.deps.attachmentSync.syncReferences(
+            scope,
+            attachmentRefs,
+            destination,
+            {
+              existingManifestAttachments: sameDestManifest,
+              signal,
+            },
+          );
+
+          // Skip redundant uploads only when the file digest, path, destination, AND every
+          // verified attachment identity/key/version/digest are unchanged.
+          if (
+            existing &&
+            existing.status === 'committed' &&
+            existing.sha256 === sha256 &&
+            existing.relativePath === relativePath &&
+            existing.destinationId === destination.destinationId &&
+            existing.coveredSeq >= coveredSeq &&
+            attachmentsManifestEqual(existing.attachments, syncedAttachments)
+          ) {
+            return {
+              unchanged: true as const,
+              revision: existing.revision,
+            };
+          }
+
+          // Use a unique candidate object key per revision so failed CAS never clobbers committed objects.
+          const candidateKey = joinObjectKey(
+            destination.prefix,
+            'sessions',
+            encodeURIComponent(archiveScope || 'default'),
+            encodeURIComponent(sessionId),
+            `rev-${expectedRevision + 1}-${randomUUID()}`,
+            relativePath,
+          );
+
+          const put = await destination.transport.putObject({
+            key: candidateKey,
+            body: bytes,
+            contentType: 'application/octet-stream',
+            sha256,
+            signal,
+          });
+
+          // Require backend-validated SHA-256 or full readback checksum verification before CAS.
+          const verified = await verifyStoredObjectChecksum(destination.transport, {
+            key: candidateKey,
+            versionId: put.versionId,
+            expectedSha256: sha256,
+            expectedSizeBytes: bytes.byteLength,
+            putSha256: put.sha256,
+            signal,
+          });
+          if (!verified.verified) {
+            throw new Error(
+              `Uploaded archive object failed checksum verification: '${candidateKey}'`,
+            );
+          }
+
+          return {
+            unchanged: false as const,
+            destinationId: destination.destinationId,
+            candidateKey,
+            objectVersion: verified.versionId ?? put.versionId,
+            syncedAttachments,
+          };
+        },
+        // Pin logical destination across updates AND first-revision retries (allowing fresh credentials for the same destination).
+        expectedDestinationId ? { expectedDestinationId } : undefined,
+      );
+
+      if (uploadPhase.unchanged) {
+        return { status: 'unchanged', revision: uploadPhase.revision };
+      }
+
+      const commit = await commitOnBackend({
+        scope: archiveScope,
+        sessionId,
+        expectedRevision,
+        destinationId: uploadPhase.destinationId,
+        objectKey: uploadPhase.candidateKey,
+        objectVersion: uploadPhase.objectVersion,
+        relativePath,
+        sha256,
+        sizeBytes: bytes.byteLength,
+        coveredSeq,
+        formatGeneration: stableSnapshot.formatStatus ?? 'current',
+        attachments: uploadPhase.syncedAttachments,
+        provenance: effectiveProvenance,
+      });
+
+      if (!commit.committed) {
+        return { status: 'conflict' };
+      }
+
+      this.deps.localOwnership?.confirm(sessionId, scope);
+      this.deps.pendingSqlSeedProvenance?.delete(scopedKey);
+      return {
+        status: 'committed',
+        revision: commit.revision,
+        objectKey: uploadPhase.candidateKey,
+      };
+    };
+
+    // 1. Read existing manifest. Only split read and commit into separate SQL leases when we
+    //    have a stable database identity (fixed backend or dynamic lease with `targetId`);
+    //    otherwise keep the upload + CAS tied to the original leased backend so a dynamic
+    //    resolver without `targetId` can never reroute the commit to another database.
     const readPhase = await this.deps.backendRouter.withBackend(
       scope,
       async (backend, targetId) => {
@@ -610,169 +771,36 @@ export class SessionArchiveWorker {
         if (existing && existing.revision > 0 && coveredSeq < existing.coveredSeq) {
           const reason = `Local session log (seq ${coveredSeq}) is behind committed archive (seq ${existing.coveredSeq})`;
           await backend.recordArchiveBlocked?.(archiveScope, sessionId, reason);
-          return { blocked: reason } as const;
+          return { done: { status: 'blocked', reason } as SyncSessionOutcome };
         }
-        return { existing, targetId } as const;
+        if (this.deps.backendRouter.isDynamic && !targetId) {
+          const outcome = await runUploadAndCommit(existing, (input) =>
+            backend.commitArchiveRevision!(input),
+          );
+          return { done: outcome };
+        }
+        return { existing, targetId };
       },
     );
 
-    if (readPhase.blocked !== undefined) {
-      return { status: 'blocked', reason: readPhase.blocked };
+    if ('done' in readPhase && readPhase.done !== undefined) {
+      return readPhase.done;
     }
 
     const { existing, targetId } = readPhase;
-    const expectedRevision = existing?.revision ?? 0;
-
-    // 2. Object storage lease only: verify attachments, upload candidate object, verify checksum.
-    if (existing && existing.revision > 0 && existing.destinationId) {
-      this.sessionDestinations.set(scopedKey, existing.destinationId);
-    }
-    const expectedDestinationId =
-      existing && existing.revision > 0 && existing.destinationId
-        ? existing.destinationId
-        : this.sessionDestinations.get(scopedKey);
-    const uploadPhase = await this.deps.destinationRouter.withDestination(
-      scope,
-      async (destination) => {
-        // 1. Re-check session destination after `leaseDestination` (no await between check and set)
-        //    and validate any existing attachment destination pins BEFORE sending any bytes.
-        const existingSessionDest = this.sessionDestinations.get(scopedKey);
-        if (existingSessionDest && existingSessionDest !== destination.destinationId) {
-          throw new Error(
-            `Archive destination mismatch for session '${sessionId}': expected '${existingSessionDest}', got '${destination.destinationId}'`,
-          );
-        }
-        const sameDestManifest =
-          existing && existing.destinationId === destination.destinationId
-            ? existing.attachments
-            : undefined;
-        this.deps.attachmentSync.assertPinnedDestinations(
-          scope,
-          attachmentRefs,
-          destination.destinationId,
-          sameDestManifest,
-        );
-        // 2. Record this session's logical destination BEFORE the first attachment or session
-        //    transfer so retries and subsequent event admissions inherit the exact same target.
-        if (!existingSessionDest) {
-          this.sessionDestinations.set(scopedKey, destination.destinationId);
-        }
-
-        // Reuse verified manifest attachment entries from the same destination before
-        // requiring local bytes (supports continuation after ephemeral local cache wipe).
-        const syncedAttachments = await this.deps.attachmentSync.syncReferences(
-          scope,
-          attachmentRefs,
-          destination,
-          {
-            existingManifestAttachments: sameDestManifest,
-            signal,
-          },
-        );
-
-        // Skip redundant uploads only when the file digest, path, destination, AND every
-        // verified attachment identity/key/version/digest are unchanged.
-        if (
-          existing &&
-          existing.status === 'committed' &&
-          existing.sha256 === sha256 &&
-          existing.relativePath === relativePath &&
-          existing.destinationId === destination.destinationId &&
-          existing.coveredSeq >= coveredSeq &&
-          attachmentsManifestEqual(existing.attachments, syncedAttachments)
-        ) {
-          return {
-            unchanged: true as const,
-            revision: existing.revision,
-          };
-        }
-
-        // Use a unique candidate object key per revision so failed CAS never clobbers committed objects.
-        const candidateKey = joinObjectKey(
-          destination.prefix,
-          'sessions',
-          encodeURIComponent(archiveScope || 'default'),
-          encodeURIComponent(sessionId),
-          `rev-${expectedRevision + 1}-${randomUUID()}`,
-          relativePath,
-        );
-
-        const put = await destination.transport.putObject({
-          key: candidateKey,
-          body: bytes,
-          contentType: 'application/octet-stream',
-          sha256,
-          signal,
-        });
-
-        // Require backend-validated SHA-256 or full readback checksum verification before CAS.
-        const verified = await verifyStoredObjectChecksum(destination.transport, {
-          key: candidateKey,
-          versionId: put.versionId,
-          expectedSha256: sha256,
-          expectedSizeBytes: bytes.byteLength,
-          putSha256: put.sha256,
-          signal,
-        });
-        if (!verified.verified) {
-          throw new Error(
-            `Uploaded archive object failed checksum verification: '${candidateKey}'`,
-          );
-        }
-
-        return {
-          unchanged: false as const,
-          destinationId: destination.destinationId,
-          candidateKey,
-          objectVersion: verified.versionId ?? put.versionId,
-          syncedAttachments,
-        };
-      },
-      // Pin logical destination across updates AND first-revision retries (allowing fresh credentials for the same destination).
-      expectedDestinationId ? { expectedDestinationId } : undefined,
-    );
-
-    if (uploadPhase.unchanged) {
-      return { status: 'unchanged', revision: uploadPhase.revision };
-    }
-
     // 3. Short SQL lease pinned to the read target: publish the new revision via scalar CAS.
-    const commit = await this.deps.backendRouter.withBackend(
-      scope,
-      async (backend) => {
-        if (!backend.commitArchiveRevision) {
-          throw new Error('Storage backend does not support archive manifest operations');
-        }
-        return backend.commitArchiveRevision({
-          scope: archiveScope,
-          sessionId,
-          expectedRevision,
-          destinationId: uploadPhase.destinationId,
-          objectKey: uploadPhase.candidateKey,
-          objectVersion: uploadPhase.objectVersion,
-          relativePath,
-          sha256,
-          sizeBytes: bytes.byteLength,
-          coveredSeq,
-          formatGeneration: stableSnapshot.formatStatus ?? 'current',
-          attachments: uploadPhase.syncedAttachments,
-          provenance: effectiveProvenance,
-        });
-      },
-      { expectedTargetId: targetId },
+    return runUploadAndCommit(existing, (input) =>
+      this.deps.backendRouter.withBackend(
+        scope,
+        async (backend) => {
+          if (!backend.commitArchiveRevision) {
+            throw new Error('Storage backend does not support archive manifest operations');
+          }
+          return backend.commitArchiveRevision(input);
+        },
+        targetId ? { expectedTargetId: targetId } : undefined,
+      ),
     );
-
-    if (!commit.committed) {
-      return { status: 'conflict' };
-    }
-
-    this.deps.localOwnership?.confirm(sessionId, scope);
-    this.deps.pendingSqlSeedProvenance?.delete(scopedKey);
-    return {
-      status: 'committed',
-      revision: commit.revision,
-      objectKey: uploadPhase.candidateKey,
-    };
   }
 
   private async inspectNativeEvents(

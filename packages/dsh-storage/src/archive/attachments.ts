@@ -275,6 +275,8 @@ export class AttachmentSyncManager {
       unreported: boolean;
     }
   >();
+  /** Secondary index `errorKey -> Set<failedKey>` so `clearSatisfiedFailures` is O(k), not O(N). */
+  private readonly failedKeysByAttachment = new Map<string, Set<string>>();
 
   /** Active coalesced drain promise so concurrent callers share the exact same result/error. */
   private activeDrain?: Promise<void>;
@@ -329,13 +331,13 @@ export class AttachmentSyncManager {
     id: string,
     destinationId: string,
   ): void {
-    const scopeVal = scope ?? '';
-    for (const [fKey, entry] of [...this.failedUploads.entries()]) {
-      if (
-        (entry.scope ?? '') !== scopeVal ||
-        entry.item.kind !== kind ||
-        entry.item.ref.attachmentId !== id
-      ) {
+    const pinKey = this.errorKey(scope, kind, id);
+    const fKeys = this.failedKeysByAttachment.get(pinKey);
+    if (!fKeys) return;
+    for (const fKey of [...fKeys]) {
+      const entry = this.failedUploads.get(fKey);
+      if (!entry) {
+        fKeys.delete(fKey);
         continue;
       }
       const entryDest = this.sessionDestinations.get(
@@ -343,7 +345,11 @@ export class AttachmentSyncManager {
       );
       if (entryDest === destinationId) {
         this.failedUploads.delete(fKey);
+        fKeys.delete(fKey);
       }
+    }
+    if (fKeys.size === 0) {
+      this.failedKeysByAttachment.delete(pinKey);
     }
   }
 
@@ -366,6 +372,12 @@ export class AttachmentSyncManager {
       error,
       unreported: true,
     });
+    let bucket = this.failedKeysByAttachment.get(pinKey);
+    if (!bucket) {
+      bucket = new Set();
+      this.failedKeysByAttachment.set(pinKey, bucket);
+    }
+    bucket.add(fKey);
   }
 
   private enqueueUploadBatch(
