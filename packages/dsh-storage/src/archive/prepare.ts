@@ -454,10 +454,18 @@ export class SessionPreparer {
         if (!backend.readArchive) {
           throw new Error('Storage backend does not support archive manifest reads');
         }
-        const [foundArchive, foundSession] = await Promise.all([
-          backend.readArchive(archiveScope, sessionId),
-          backend.readSession?.(sessionId) ?? Promise.resolve(null),
+        const [archiveResult, sessionResult] = await Promise.allSettled([
+          Promise.resolve().then(() => backend.readArchive!(archiveScope, sessionId)),
+          Promise.resolve().then(() => backend.readSession?.(sessionId) ?? null),
         ]);
+        if (archiveResult.status === 'rejected') {
+          throw archiveResult.reason;
+        }
+        if (sessionResult.status === 'rejected') {
+          throw sessionResult.reason;
+        }
+        const foundArchive = archiveResult.value;
+        const foundSession = sessionResult.value;
         const sqlParent =
           typeof foundSession?.metadata?.['dsh-storage:parentSessionId'] === 'string'
             ? (foundSession.metadata['dsh-storage:parentSessionId'] as string)

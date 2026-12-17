@@ -2701,4 +2701,89 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
     expect(resThird[0].name).toBe('third.txt');
     expect(concTransport.putObject).toHaveBeenCalledTimes(1);
   });
+
+  it('waits for both parallel SQL queries to settle before releasing the database lease on prepareSession failure', async () => {
+    await jsonl.apply(ctx, { root: tempRoot, compression: 'none' });
+    const transport = createMemoryTransport();
+
+    let mode: 'archive-fails' | 'session-fails' = 'archive-fails';
+    let finishSlowQuery!: () => void;
+    let slowQueryDone = new Promise<void>((r) => {
+      finishSlowQuery = r;
+    });
+    let order: string[] = [];
+
+    const resolver: DshStorageResolverService = {
+      leaseBackend: async () => {
+        const currentMode = mode;
+        const currentDone = slowQueryDone;
+        const currentOrder = order;
+        const backend: StorageBackend = {
+          ...createArchiveMemoryBackend('db-parallel-lease'),
+          readArchive: async () => {
+            if (currentMode === 'archive-fails') {
+              currentOrder.push('readArchive-reject');
+              throw new Error('readArchive failed');
+            }
+            currentOrder.push('readArchive-start');
+            await currentDone;
+            currentOrder.push('readArchive-end');
+            return null;
+          },
+          readSession: async () => {
+            if (currentMode === 'session-fails') {
+              currentOrder.push('readSession-reject');
+              throw new Error('readSession failed');
+            }
+            currentOrder.push('readSession-start');
+            await currentDone;
+            currentOrder.push('readSession-end');
+            return null;
+          },
+        };
+        return {
+          backend,
+          targetId: 'db-parallel-lease',
+          release: () => {
+            currentOrder.push('lease-release');
+          },
+        };
+      },
+    };
+
+    ctx.provide('dshStorageResolver', resolver);
+    ctx.provide('dshArchiveResolver', {
+      leaseDestination: async () => ({
+        destinationId: 'dest-parallel-lease',
+        transport,
+      }),
+    });
+    apply(ctx, {
+      enabled: true,
+      database: { enabled: false, provider: 'sqlite', url: '' },
+      archive: { enabled: true, provider: 'custom', persistenceRoot: tempRoot },
+    });
+    const service = ctx.get('dshStorage')!;
+
+    // Direction 1: readArchive rejects while readSession is still pending.
+    const p1 = service.prepareSession('sess-1', { scope: 'scope-1' });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(order).not.toContain('lease-release');
+    finishSlowQuery();
+    await expect(p1).rejects.toThrow(/readArchive failed/);
+    expect(order.indexOf('readSession-end')).toBeLessThan(order.indexOf('lease-release'));
+
+    // Direction 2: readSession rejects while readArchive is still pending.
+    mode = 'session-fails';
+    order = [];
+    slowQueryDone = new Promise<void>((r) => {
+      finishSlowQuery = r;
+    });
+    const p2 = service.prepareSession('sess-2', { scope: 'scope-2' });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(order).not.toContain('lease-release');
+    finishSlowQuery();
+    await expect(p2).rejects.toThrow(/readSession failed/);
+    expect(order.indexOf('readArchive-end')).toBeLessThan(order.indexOf('lease-release'));
+  });
 });
