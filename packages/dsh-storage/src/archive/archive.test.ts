@@ -3147,6 +3147,7 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
       const prunesBefore = backendB.pruneArchivedMessages.mock.calls.length;
       await service.archiveSession(unpinnedSessId, { scope: 'scope-r' });
       await expect(service.drainArchive()).rejects.toThrow(/omitted targetId/i);
+      await expect(service.drainArchive()).resolves.toBeUndefined();
       expect(backendB.commitArchiveRevision).toHaveBeenCalledTimes(commitsBefore);
       expect(backendB.pruneArchivedMessages).toHaveBeenCalledTimes(prunesBefore);
     } finally {

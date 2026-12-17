@@ -472,10 +472,13 @@ export class SessionArchiveWorker {
           if (!hasMoreWork) break;
         }
 
-        for (const [key, entry] of this.failedSyncs.entries()) {
+        for (const [key, entry] of [...this.failedSyncs.entries()]) {
           if (entry.unreported) {
             entry.unreported = false;
             if (!seenFailureKeys.has(key)) failures.push(entry.error);
+          }
+          if (entry.mode === 'report-only' && !entry.unreported) {
+            this.failedSyncs.delete(key);
           }
         }
 
