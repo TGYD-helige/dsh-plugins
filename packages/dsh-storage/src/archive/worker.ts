@@ -31,6 +31,7 @@ import {
 import {
   type ArchiveDestinationRouter,
   joinObjectKey,
+  type LocalSessionOwnership,
   verifyStoredObjectChecksum,
 } from './transport.js';
 
@@ -44,6 +45,11 @@ export type SyncSessionOutcome =
 export interface SyncSessionOptions {
   readonly scope?: StorageScope;
   readonly provenance?: 'native' | 'sql-seed';
+  /**
+   * Set true when the host isolates `SessionPersistence` roots per scope so a local
+   * artifact on restart is already proven to belong to `scope`.
+   */
+  readonly localScopeVerified?: boolean;
   readonly signal?: AbortSignal;
   /** Internal: mark fire-and-forget event/rollover triggers so failures surface on `drain()`. */
   readonly reportOnDrain?: boolean;
@@ -53,6 +59,7 @@ interface SyncSlot {
   inFlight?: Promise<SyncSessionOutcome>;
   rerun: boolean;
   pendingProvenance: 'native' | 'sql-seed';
+  localScopeVerified: boolean;
   reportOnDrain: boolean;
   debounceTimer?: ReturnType<typeof setTimeout>;
   debounceResolvers: Array<{
@@ -137,7 +144,7 @@ export class SessionArchiveWorker {
       readonly attachmentSync: AttachmentSyncManager;
       readonly getPersistence: () => SessionPersistence | undefined;
       readonly persistenceRoot?: string;
-      readonly localOwners?: Map<string, StorageScope>;
+      readonly localOwnership?: LocalSessionOwnership;
       readonly pendingSqlSeedProvenance?: Set<string>;
     },
   ) {}
@@ -208,17 +215,12 @@ export class SessionArchiveWorker {
    * (scheduling a follow-up pass if writes arrived mid-upload).
    */
   async requestSync(sessionId: string, options?: SyncSessionOptions): Promise<SyncSessionOutcome> {
+    // Reject pre-aborted callers before touching slots, claims, or starting work.
+    options?.signal?.throwIfAborted();
     const scope = this.requireValidScopeIfDynamic(options?.scope);
 
-    // Reject cross-scope access BEFORE mutating any slot, timer, or debounced waiters.
-    if (scope !== undefined && this.deps.localOwners) {
-      const owner = this.deps.localOwners.get(sessionId);
-      if (owner !== undefined && owner !== scope) {
-        throw new Error(
-          `Local session '${sessionId}' belongs to a different storage scope; refusing cross-scope sync`,
-        );
-      }
-    }
+    // Synchronously claim in-flight ownership BEFORE mutating any slot, timer, or waiters.
+    const releaseClaim = this.deps.localOwnership?.claimInFlight(sessionId, scope) ?? (() => {});
 
     const key = scopedSessionKey(scope, sessionId);
     const slot = this.getOrCreateSlot(key);
@@ -229,6 +231,7 @@ export class SessionArchiveWorker {
     }
     const pendingWaiters = slot.debounceResolvers.splice(0);
     if (options?.provenance === 'sql-seed') slot.pendingProvenance = 'sql-seed';
+    if (options?.localScopeVerified) slot.localScopeVerified = true;
     if (options?.reportOnDrain) slot.reportOnDrain = true;
 
     let run: Promise<SyncSessionOutcome>;
@@ -239,6 +242,8 @@ export class SessionArchiveWorker {
       // Do not bind the shared pass to Caller 1's AbortSignal; each caller races its own signal.
       run = this.startPass(key, slot, sessionId, scope);
     }
+
+    void run.then(releaseClaim, releaseClaim);
 
     if (pendingWaiters.length > 0) {
       void run.then(
@@ -331,6 +336,7 @@ export class SessionArchiveWorker {
       slot = {
         rerun: false,
         pendingProvenance: 'native',
+        localScopeVerified: false,
         reportOnDrain: false,
         debounceResolvers: [],
       };
@@ -351,7 +357,12 @@ export class SessionArchiveWorker {
         const provenance = slot.pendingProvenance;
         slot.pendingProvenance = 'native';
         try {
-          const outcome = await this.executeOnce(sessionId, scope, provenance);
+          const outcome = await this.executeOnce(
+            sessionId,
+            scope,
+            provenance,
+            slot.localScopeVerified,
+          );
           if (outcome.status === 'committed' || outcome.status === 'unchanged') {
             this.unreportedErrors.delete(key);
           } else {
@@ -392,6 +403,7 @@ export class SessionArchiveWorker {
     sessionId: string,
     scope: StorageScope | undefined,
     provenance: 'native' | 'sql-seed',
+    localScopeVerified: boolean,
     signal?: AbortSignal,
   ): Promise<SyncSessionOutcome> {
     const persistence = this.deps.getPersistence();
@@ -402,14 +414,16 @@ export class SessionArchiveWorker {
     const archiveScope = this.archiveScopeOf(scope);
     const scopedKey = scopedSessionKey(scope, sessionId);
 
-    // Reject cross-scope access when a local session file is already owned by another scope.
-    if (scope !== undefined && this.deps.localOwners) {
-      const owner = this.deps.localOwners.get(sessionId);
-      if (owner !== undefined && owner !== scope) {
-        throw new Error(
-          `Local session '${sessionId}' belongs to a different storage scope; refusing cross-scope sync`,
-        );
-      }
+    // Require proven local store ownership before reading/uploading on a shared store.
+    if (
+      scope !== undefined &&
+      this.deps.localOwnership &&
+      !this.deps.localOwnership.isConfirmed(sessionId, scope) &&
+      !localScopeVerified
+    ) {
+      throw new Error(
+        `Local session '${sessionId}' ownership for scope '${scope}' is unproven; refusing sync on shared store`,
+      );
     }
 
     const effectiveProvenance: 'native' | 'sql-seed' =
@@ -596,7 +610,7 @@ export class SessionArchiveWorker {
             return { status: 'conflict' } satisfies SyncSessionOutcome;
           }
 
-          if (scope !== undefined) this.deps.localOwners?.set(sessionId, scope);
+          this.deps.localOwnership?.confirm(sessionId, scope);
           this.deps.pendingSqlSeedProvenance?.delete(scopedKey);
           return {
             status: 'committed',

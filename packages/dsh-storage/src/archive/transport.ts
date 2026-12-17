@@ -101,6 +101,82 @@ export interface ArchivePluginConfig {
   };
 }
 
+/**
+ * Shared local-store ownership coordinator for `SessionPreparer` and `SessionArchiveWorker`.
+ * Prevents concurrent cross-scope prepare/sync races on a shared native `SessionPersistence`
+ * store and tracks which scope has proven ownership of a local session artifact.
+ */
+export class LocalSessionOwnership {
+  private readonly confirmed = new Map<string, StorageScope>();
+  private readonly inFlight = new Map<string, { scope: StorageScope; count: number }>();
+
+  /**
+   * Synchronously verify that `sessionId` is neither confirmed nor in-flight under a
+   * different scope, and acquire an in-flight claim for `scope` until the returned
+   * releaser runs.
+   */
+  claimInFlight(sessionId: string, scope: StorageScope | undefined): () => void {
+    if (scope === undefined) return () => {};
+    const owner = this.confirmed.get(sessionId);
+    if (owner !== undefined && owner !== scope) {
+      throw new Error(
+        `Local session '${sessionId}' belongs to a different storage scope; refusing cross-scope access`,
+      );
+    }
+    const active = this.inFlight.get(sessionId);
+    if (active && active.scope !== scope) {
+      throw new Error(
+        `Local session '${sessionId}' is currently in use by a different storage scope`,
+      );
+    }
+    if (active) {
+      active.count++;
+    } else {
+      this.inFlight.set(sessionId, { scope, count: 1 });
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const current = this.inFlight.get(sessionId);
+      if (!current || current.scope !== scope) return;
+      current.count--;
+      if (current.count <= 0) this.inFlight.delete(sessionId);
+    };
+  }
+
+  assertOwner(sessionId: string, scope: StorageScope | undefined): void {
+    if (scope === undefined) return;
+    const owner = this.confirmed.get(sessionId);
+    if (owner !== undefined && owner !== scope) {
+      throw new Error(
+        `Local session '${sessionId}' belongs to a different storage scope; refusing cross-scope access`,
+      );
+    }
+    const active = this.inFlight.get(sessionId);
+    if (active && active.scope !== scope) {
+      throw new Error(
+        `Local session '${sessionId}' is currently in use by a different storage scope`,
+      );
+    }
+  }
+
+  isConfirmed(sessionId: string, scope: StorageScope): boolean {
+    return this.confirmed.get(sessionId) === scope;
+  }
+
+  confirm(sessionId: string, scope: StorageScope | undefined): void {
+    if (scope === undefined) return;
+    this.assertOwner(sessionId, scope);
+    this.confirmed.set(sessionId, scope);
+  }
+
+  clear(): void {
+    this.confirmed.clear();
+    this.inFlight.clear();
+  }
+}
+
 /** Normalize a key prefix so joins never produce double slashes or leading slashes. */
 export function joinObjectKey(prefix: string | undefined, ...segments: string[]): string {
   const parts = [prefix ?? '', ...segments]

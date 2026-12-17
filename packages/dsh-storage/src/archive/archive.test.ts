@@ -347,6 +347,7 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
     const originalHash = sha256(originalBytes);
 
     const service = ctx.get('dshStorage')!;
+    service.bindSession({ id: sessionId }, 'scope-a');
 
     // First sync commits revision 1.
     const sync1 = await service.requestSync(sessionId, { scope: 'scope-a' });
@@ -465,6 +466,7 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
     await handle.close();
 
     const service = ctx.get('dshStorage')!;
+    service.bindSession({ id: sessionId }, 'scope-att');
     const synced = await service.requestSync(sessionId, { scope: 'scope-att' });
     expect(synced.status).toBe('committed');
 
@@ -590,9 +592,9 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
     const service = ctx.get('dshStorage')!;
 
     // Unresolved archive scope fails closed and never falls back to default bucket.
-    await expect(service.requestSync(sessionId, { scope: 'scope-missing' })).rejects.toThrow(
-      /no destination/i,
-    );
+    await expect(
+      service.requestSync(sessionId, { scope: 'scope-missing', localScopeVerified: true }),
+    ).rejects.toThrow(/no destination/i);
 
     // Simulate a competing revision committing right before CAS update.
     const originalCommit = backend.commitArchiveRevision.getMockImplementation()!;
@@ -603,7 +605,10 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
       return originalCommit(input);
     });
 
-    const outcome = await service.requestSync(sessionId, { scope: 'scope-ok' });
+    const outcome = await service.requestSync(sessionId, {
+      scope: 'scope-ok',
+      localScopeVerified: true,
+    });
     expect(outcome).toEqual({ status: 'conflict' });
     // Committed winner pointer remains intact.
     expect(backend.archives.get('scope-ok\0sess-cas')?.objectKey).toBe('winner-key-rev-1');
@@ -722,6 +727,7 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
     await handle.close();
 
     const service = ctx.get('dshStorage')!;
+    service.bindSession({ id: sessionId }, 'scope-a');
     const committed = await service.requestSync(sessionId, { scope: 'scope-a' });
     expect(committed.status).toBe('committed');
 
@@ -817,6 +823,7 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
     await handle.close();
 
     const service = ctx.get('dshStorage')!;
+    service.bindSession({ id: sessionId }, 'scope-a');
     const p1 = service.requestSync(sessionId, { scope: 'scope-a' });
     await firstPutEntered;
     // Concurrent request while pass 1 is mid-upload sets rerun on the same tracked pass.
@@ -911,6 +918,7 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
     await h1.flush();
     await h1.close();
 
+    ctx1.get('dshStorage')!.bindSession({ id: sessionId }, 'scope-a');
     const sync1 = await ctx1.get('dshStorage')!.requestSync(sessionId, { scope: 'scope-a' });
     expect(sync1.status).toBe('committed');
 
@@ -1048,6 +1056,7 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
     });
     // Triggering drainArchive on a CAS conflict must surface the failure.
     const service4 = ctx4.get('dshStorage')!;
+    service4.bindSession({ id: sessionId }, 'scope-a');
     await expect(service4.requestSync(sessionId, { scope: 'scope-a' })).rejects.toThrow(
       /checksum verification/i,
     );
@@ -1157,6 +1166,7 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
     await h.flush();
     await h.close();
 
+    service.bindSession({ id: repairId }, 'scope-a');
     const s1 = await service.requestSync(repairId, { scope: 'scope-a' });
     expect(s1.status).toBe('committed');
     const rev1Entry = backend.archives.get(`scope-a\0${repairId}`)!.attachments[0];
@@ -1173,14 +1183,23 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
 
     // 4. SQL write failure on turn/end must NOT block archive trigger, and immediate drainArchive()
     //    observes the scheduled job right after emit.
-    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    backend.readArchive.mockClear();
+    backend.upsertEvent.mockClear();
     backend.upsertEvent.mockRejectedValueOnce(new Error('transient SQL failure'));
     const live = { id: repairId };
     service.bindSession(live, 'scope-a');
     ctx.emit('session/event', live as any, { type: 'turn/end', seq: 5, time: 1, data: {} } as any);
     // Call drainArchive immediately without waiting for SQL queue first.
     await service.drainArchive();
-    expect(backend.readArchive).toHaveBeenCalled();
+    expect(backend.readArchive).toHaveBeenCalledWith('scope-a', repairId);
+    // Wait for the SQL mirror queue and confirm the injected SQL failure actually ran and logged.
+    await ctx.parallel('session/flush', live as any);
+    expect(backend.upsertEvent).toHaveBeenCalledTimes(1);
+    expect(errorSpy).toHaveBeenCalledWith(
+      expect.stringContaining('[dsh-storage]'),
+      expect.objectContaining({ message: 'transient SQL failure' }),
+    );
 
     // 5. Event-driven attachment PUT failure stays non-throwing on emit, but surfaces in drainArchive().
     const failingFileBytes = new Uint8Array(Buffer.from('fail-att-put'));
@@ -1209,5 +1228,90 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
       } as any,
     );
     await expect(service.drainArchive()).rejects.toThrow(/attachment S3 outage/i);
+  });
+
+  it('requires proven ownership before requestSync, blocks concurrent cross-scope requestSync, and rejects pre-aborted signals before starting work', async () => {
+    const persistenceRoot = join(tempRoot, 'ownership', 'sessions');
+    await jsonl.apply(ctx, { root: persistenceRoot, compression: 'none' });
+    const persistence = ctx.get('sessionPersistence')!;
+
+    const backend = createArchiveMemoryBackend('ownership');
+    const transportA = createMemoryTransport();
+    const transportB = createMemoryTransport();
+    const archiveResolver: DshArchiveResolverService = {
+      leaseDestination: vi.fn(async (scope) => ({
+        destinationId: scope === 'scope-a' ? 'dest-a' : 'dest-b',
+        prefix: `${scope}/`,
+        transport: scope === 'scope-a' ? transportA : transportB,
+      })),
+    };
+
+    ctx.provide('dshStorageResolver', {
+      leaseBackend: vi.fn(async () => ({ backend, release: vi.fn() })),
+    } satisfies DshStorageResolverService);
+    ctx.provide('dshArchiveResolver', archiveResolver);
+
+    apply(ctx, {
+      enabled: true,
+      database: { enabled: false, provider: 'sqlite', url: '' },
+      archive: { enabled: true, provider: 'custom', persistenceRoot },
+    });
+
+    const sessionId = SessionId('sess-cross-sync');
+    const built = await buildNativeSession(sessionId, tempRoot, (session) => {
+      session.append(
+        'user/message',
+        {
+          id: 'u1' as any,
+          role: 'user',
+          content: [{ type: 'text', text: 'ownership-guard' }],
+          source: { kind: 'user' },
+        },
+        { surfaceOp: 'append' },
+      );
+    });
+    const h = await persistence.create(built.header);
+    await h.append(built.events);
+    await h.flush();
+    await h.close();
+
+    const service = ctx.get('dshStorage')!;
+
+    // 1. Direct requestSync without proven ownership fails closed before reading/uploading.
+    await expect(service.requestSync(sessionId, { scope: 'scope-a' })).rejects.toThrow(/unproven/i);
+    expect(transportA.putObject).not.toHaveBeenCalled();
+
+    // 2. Concurrent first requestSync for scopes A and B on the same session ID must reject the second scope
+    //    synchronously and upload to only one destination.
+    const syncRace = await Promise.allSettled([
+      service.requestSync(sessionId, { scope: 'scope-a', localScopeVerified: true }),
+      service.requestSync(sessionId, { scope: 'scope-b', localScopeVerified: true }),
+    ]);
+    expect(syncRace.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    expect(syncRace.filter((r) => r.status === 'rejected')).toHaveLength(1);
+    expect(transportA.putObject.mock.calls.length + transportB.putObject.mock.calls.length).toBe(1);
+    expect(transportB.putObject).not.toHaveBeenCalled();
+
+    // 3. Pre-aborted signals reject before starting any sync pass or cold restore download.
+    transportA.putObject.mockClear();
+    transportA.getObject.mockClear();
+    const preAborted = AbortSignal.abort(new Error('caller-already-aborted'));
+
+    await expect(
+      service.requestSync(sessionId, { scope: 'scope-a', signal: preAborted }),
+    ).rejects.toThrow(/caller-already-aborted/);
+    expect(transportA.putObject).not.toHaveBeenCalled();
+
+    const stat = await persistence.stat(sessionId);
+    await unlink(stat!.location!.path);
+    await expect(
+      service.prepareSession(sessionId, { scope: 'scope-a', signal: preAborted }),
+    ).rejects.toThrow(/caller-already-aborted/);
+    expect(transportA.getObject).not.toHaveBeenCalled();
+
+    // No detached background work was scheduled by the pre-aborted calls.
+    await service.drainArchive();
+    expect(transportA.putObject).not.toHaveBeenCalled();
+    expect(transportA.getObject).not.toHaveBeenCalled();
   });
 });

@@ -27,7 +27,7 @@ import type {
 import { type BackendRouter, normalizeScope, scopedSessionKey } from '../backend-router.js';
 import type { SessionArchiveRecord, StorageScope } from '../types.js';
 import { atomicWriteFile, extractAttachmentRefsFromEvent, sha256Hex } from './attachments.js';
-import type { ArchiveDestinationRouter } from './transport.js';
+import type { ArchiveDestinationRouter, LocalSessionOwnership } from './transport.js';
 
 export interface SqlReconstructionCandidate {
   readonly header: SessionHeader;
@@ -157,8 +157,6 @@ async function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<
 export class SessionPreparer {
   /** Coalesce concurrent preparations per `(scope, sessionId)` while validating caller expectations individually. */
   private readonly inFlight = new Map<string, Promise<SharedPrepareOutcome>>();
-  /** Synchronous in-flight scope guard per `sessionId` to prevent concurrent cross-scope races on a shared local store. */
-  private readonly activeScopeBySessionId = new Map<string, StorageScope>();
 
   constructor(
     private readonly deps: {
@@ -166,7 +164,7 @@ export class SessionPreparer {
       readonly destinationRouter: ArchiveDestinationRouter;
       readonly getPersistence: () => SessionPersistence | undefined;
       readonly persistenceRoot?: string;
-      readonly localOwners?: Map<string, StorageScope>;
+      readonly localOwnership?: LocalSessionOwnership;
       readonly pendingSqlSeedProvenance?: Set<string>;
     },
   ) {}
@@ -175,46 +173,32 @@ export class SessionPreparer {
     sessionId: string,
     options?: PrepareSessionOptions,
   ): Promise<PrepareSessionResult> {
+    // Reject pre-aborted callers before touching claims, slots, or starting work.
+    options?.signal?.throwIfAborted();
+
     const needsScope = this.deps.backendRouter.isDynamic || this.deps.destinationRouter.isDynamic;
     const scope = needsScope ? normalizeScope(options?.scope) : options?.scope;
     if (needsScope && !scope) {
       throw new Error('Explicit storage scope is required for prepareSession in dynamic mode');
     }
 
-    // Synchronous cross-scope ownership check BEFORE any await.
-    if (scope !== undefined) {
-      const existingOwner = this.deps.localOwners?.get(sessionId);
-      if (existingOwner !== undefined && existingOwner !== scope) {
-        throw new Error(
-          `Local session '${sessionId}' belongs to a different storage scope; refusing cross-scope reuse`,
-        );
-      }
-      const inFlightScope = this.activeScopeBySessionId.get(sessionId);
-      if (inFlightScope !== undefined && inFlightScope !== scope) {
-        throw new Error(
-          `Local session '${sessionId}' is currently being prepared for a different storage scope`,
-        );
-      }
-    }
+    // Synchronous cross-scope ownership claim BEFORE any await or slot creation.
+    const releaseClaim = this.deps.localOwnership?.claimInFlight(sessionId, scope) ?? (() => {});
 
     const key = scopedSessionKey(scope, sessionId);
     let shared = this.inFlight.get(key);
     const joinedExisting = Boolean(shared);
     if (!shared) {
-      if (scope !== undefined) {
-        this.activeScopeBySessionId.set(sessionId, scope);
-      }
       // Do not bind the shared work to Caller 1's AbortSignal; each caller races its own signal.
       const sharedOptions: PrepareSessionOptions = { ...options, scope, signal: undefined };
       const work = this.runPrepare(sessionId, sharedOptions).finally(() => {
         if (this.inFlight.get(key) === work) this.inFlight.delete(key);
-        if (scope !== undefined && this.activeScopeBySessionId.get(sessionId) === scope) {
-          this.activeScopeBySessionId.delete(sessionId);
-        }
       });
       this.inFlight.set(key, work);
       shared = work;
     }
+
+    void shared.then(releaseClaim, releaseClaim);
 
     const outcome = await raceAbort(shared, options?.signal);
 
@@ -229,7 +213,7 @@ export class SessionPreparer {
     let verifiedParent = outcome.verifiedParent;
     if (outcome.absentEverywhere) {
       if (options?.isKnownNewSession === true) {
-        if (scope !== undefined) this.deps.localOwners?.set(sessionId, scope);
+        this.deps.localOwnership?.confirm(sessionId, scope);
         result = { state: 'new-session' };
         verifiedParent = options.expectedParentSessionId;
       } else {
@@ -266,13 +250,7 @@ export class SessionPreparer {
   }
 
   private assertLocalScopeOwnership(sessionId: string, scope: StorageScope | undefined): void {
-    if (scope === undefined || !this.deps.localOwners) return;
-    const owner = this.deps.localOwners.get(sessionId);
-    if (owner !== undefined && owner !== scope) {
-      throw new Error(
-        `Local session '${sessionId}' belongs to a different storage scope; refusing cross-scope reuse`,
-      );
-    }
+    this.deps.localOwnership?.assertOwner(sessionId, scope);
   }
 
   private async runPrepare(
@@ -322,8 +300,8 @@ export class SessionPreparer {
       // committed archive's SHA-256 for this scope.
       if (
         scope !== undefined &&
-        this.deps.localOwners &&
-        this.deps.localOwners.get(sessionId) !== scope &&
+        this.deps.localOwnership &&
+        !this.deps.localOwnership.isConfirmed(sessionId, scope) &&
         !options?.localScopeVerified
       ) {
         let proven = false;
@@ -339,7 +317,7 @@ export class SessionPreparer {
           );
         }
       }
-      if (scope !== undefined) this.deps.localOwners?.set(sessionId, scope);
+      this.deps.localOwnership?.confirm(sessionId, scope);
       const localHandle = await persistence.open(sessionId as any, 'read', { signal });
       let localMaxSeq = -1;
       let localParent: string | undefined;
@@ -462,7 +440,7 @@ export class SessionPreparer {
             maxSeq: currentMaxSeq,
           };
         }
-        if (scope !== undefined) this.deps.localOwners?.set(sessionId, scope);
+        this.deps.localOwnership?.confirm(sessionId, scope);
         return {
           result: { state: 'local-ready', archive },
           verifiedParent: currentParent ?? sqlParent,
@@ -521,7 +499,7 @@ export class SessionPreparer {
         throw error;
       }
 
-      if (scope !== undefined) this.deps.localOwners?.set(sessionId, scope);
+      this.deps.localOwnership?.confirm(sessionId, scope);
       return {
         result: { state: 'restored-from-archive', archive },
         verifiedParent: restoredParent ?? sqlParent,
@@ -643,7 +621,7 @@ export class SessionPreparer {
         throw error;
       }
 
-      if (scope !== undefined) this.deps.localOwners?.set(sessionId, scope);
+      this.deps.localOwnership?.confirm(sessionId, scope);
       this.deps.pendingSqlSeedProvenance?.add(scopedKey);
       return {
         result: { state: 'reconstructed-from-sql' },

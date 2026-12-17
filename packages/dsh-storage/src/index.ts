@@ -46,6 +46,7 @@ import {
   type GetObjectResult,
   type HeadObjectParams,
   type HeadObjectResult,
+  LocalSessionOwnership,
   type ObjectStorageTransport,
   type PutObjectParams,
   type PutObjectResult,
@@ -331,7 +332,7 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
   let attachmentSync: AttachmentSyncManager | undefined;
   let archiveWorker: SessionArchiveWorker | undefined;
   let sessionPreparer: SessionPreparer | undefined;
-  const localSessionOwners = new Map<string, StorageScope>();
+  const localOwnership = new LocalSessionOwnership();
   const pendingSqlSeedProvenance = new Set<string>();
 
   const archiveTriggers = {
@@ -394,7 +395,7 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       get persistenceRoot() {
         return resolveRoot();
       },
-      localOwners: localSessionOwners,
+      localOwnership,
       pendingSqlSeedProvenance,
     });
     sessionPreparer = new SessionPreparer({
@@ -404,7 +405,7 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       get persistenceRoot() {
         return resolveRoot();
       },
-      localOwners: localSessionOwners,
+      localOwnership,
       pendingSqlSeedProvenance,
     });
   }
@@ -537,7 +538,7 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       }
       sessions.clear();
       toolCallMessages.clear();
-      localSessionOwners.clear();
+      localOwnership.clear();
       pendingSqlSeedProvenance.clear();
       await destinationRouter?.close();
       await router.shutdown();
@@ -546,7 +547,15 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
 
   ctx.provide('dshStorage', {
     bindSession(session: object, scope: StorageScope): () => void {
-      return scopeRegistry.bind(session, scope);
+      const validScope = normalizeScope(scope);
+      if (!validScope) {
+        return scopeRegistry.bind(session, scope);
+      }
+      const id = (session as { id?: unknown }).id;
+      if (archiveEnabled && typeof id === 'string' && id) {
+        localOwnership.confirm(id, validScope);
+      }
+      return scopeRegistry.bind(session, validScope);
     },
     getSessionScope(session: object): StorageScope | undefined {
       return scopeRegistry.getBoundScope(session);
