@@ -57,3 +57,40 @@ export interface StorageBackend {
   archiveSession(sessionId: string): Promise<string | null>;
   close?(): Promise<void>;
 }
+
+/** Opaque, stable storage scope supplied by the host for multi-tenant isolation. */
+export type StorageScope = string;
+
+/** Host-owned backend lease for one authorized scope. */
+export interface StorageBackendLease {
+  readonly backend: StorageBackend;
+  /**
+   * Optional stable logical database identity used to reject cleanup or retries
+   * if a scope resolves to a different logical database. Never store credentials here.
+   */
+  readonly targetId?: string;
+  /** Release the lease back to the host pool after pending operations settle. */
+  release(): Promise<void> | void;
+}
+
+/** Optional Cordis service (`dshStorageResolver`) supplied by dynamically routed hosts. */
+export interface DshStorageResolverService {
+  /**
+   * Optional fallback scope resolver for a live Session when the host has not
+   * explicitly called `dshStorage.bindSession(session, scope)`.
+   */
+  resolveSessionScope?(session: unknown): StorageScope | undefined;
+  /**
+   * Lease an initialized backend for an authorized scope.
+   * Return null/undefined or reject to fail closed.
+   */
+  leaseBackend(scope: StorageScope): Promise<StorageBackendLease | null | undefined>;
+}
+
+/** Options for explicit storage operations without a live Session. */
+export interface ScopedOperationOptions {
+  /** Authorized opaque scope; required in dynamic mode. */
+  scope?: StorageScope;
+  /** Expected logical database identity; rejects if the leased backend differs. */
+  expectedTargetId?: string;
+}
