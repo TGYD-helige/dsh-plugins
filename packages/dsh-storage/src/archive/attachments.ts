@@ -12,11 +12,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { scopedSessionKey } from '../backend-router.js';
 import type { ArchivedAttachmentEntry, StorageScope } from '../types.js';
 import {
   type ArchiveDestination,
   type ArchiveDestinationRouter,
   joinObjectKey,
+  raceAbort,
   verifyStoredObjectChecksum,
 } from './transport.js';
 
@@ -232,9 +234,14 @@ export class AttachmentSyncManager {
   private readonly pendingUploads = new Set<Promise<void>>();
   /** Attachments currently being uploaded via event-driven admission (`errorKey`). */
   private readonly inFlightUploads = new Set<string>();
+  /** Single-flight in-flight attachment transfers keyed by `errorKey` (claimed before first await). */
+  private readonly activeTransfers = new Map<
+    string,
+    { destinationId: string; promise: Promise<ArchivedAttachmentEntry> }
+  >();
   /**
    * Logical destination pinned for attachments with an in-flight or failed upload,
-   * set before any transfer bytes leave the process and cleared only on verified success.
+   * set before the first asynchronous read and cleared only after the transfer verifies.
    */
   private readonly pinnedDestinations = new Map<string, string>();
   /**
@@ -246,6 +253,7 @@ export class AttachmentSyncManager {
     string,
     {
       scope: StorageScope | undefined;
+      sessionId: string;
       item: TypedAttachmentRef;
       error: unknown;
       unreported: boolean;
@@ -258,6 +266,11 @@ export class AttachmentSyncManager {
   constructor(
     private readonly getAttachments: () => NativeAttachmentStoreLike | undefined,
     private readonly destinations: ArchiveDestinationRouter,
+    private readonly sessionDestinations: Map<string, string> = new Map(),
+    private readonly readCommittedDestination?: (
+      scope: StorageScope | undefined,
+      sessionId: string,
+    ) => Promise<string | undefined>,
   ) {}
 
   private dedupKey(
@@ -288,6 +301,7 @@ export class AttachmentSyncManager {
   private rememberUploadFailure(
     key: string,
     scope: StorageScope | undefined,
+    sessionId: string,
     item: TypedAttachmentRef,
     error: unknown,
     resolvedDestinationId?: string,
@@ -297,6 +311,7 @@ export class AttachmentSyncManager {
     }
     this.failedUploads.set(key, {
       scope,
+      sessionId,
       item,
       error,
       unreported: true,
@@ -305,6 +320,7 @@ export class AttachmentSyncManager {
 
   private enqueueUploadBatch(
     scope: StorageScope | undefined,
+    sessionId: string,
     items: readonly TypedAttachmentRef[],
     expectedDestinationId?: string,
   ): void {
@@ -314,36 +330,68 @@ export class AttachmentSyncManager {
       this.inFlightUploads.add(key);
     }
 
-    const job = this.destinations
-      .withDestination(
-        scope,
-        async (destination) => {
-          // Upload each attachment independently so a single failure does not
-          // taint sibling attachments that succeeded with stale drain errors.
-          for (let i = 0; i < items.length; i++) {
-            const item = items[i];
-            const key = keys[i];
-            try {
-              await this.syncReferences(scope, [item], destination);
-            } catch (error) {
-              console.error('[dsh-storage] attachment upload error:', error);
-              this.rememberUploadFailure(key, scope, item, error, destination.destinationId);
-            }
+    const sessionDestKey = scopedSessionKey(scope, sessionId);
+    let resolvedExpectedDest =
+      expectedDestinationId ?? this.sessionDestinations.get(sessionDestKey);
+
+    const job = (async () => {
+      try {
+        // Inherit the session's committed destination from SQL if not yet cached in memory
+        // (e.g. after a restart or before the first sync on a previously committed session).
+        if (!resolvedExpectedDest && this.readCommittedDestination) {
+          const committedDest = await this.readCommittedDestination(scope, sessionId);
+          if (committedDest) {
+            this.sessionDestinations.set(sessionDestKey, committedDest);
+            resolvedExpectedDest = committedDest;
           }
-        },
-        expectedDestinationId ? { expectedDestinationId } : undefined,
-      )
-      .catch((error) => {
+        }
+        await this.destinations.withDestination(
+          scope,
+          async (destination) => {
+            this.assertPinnedDestinations(scope, items, destination.destinationId);
+            if (!this.sessionDestinations.has(sessionDestKey)) {
+              this.sessionDestinations.set(sessionDestKey, destination.destinationId);
+            }
+            // Upload each attachment independently so a single failure does not
+            // taint sibling attachments that succeeded with stale drain errors.
+            for (let i = 0; i < items.length; i++) {
+              const item = items[i];
+              const key = keys[i];
+              try {
+                await this.syncReferences(scope, [item], destination);
+              } catch (error) {
+                console.error('[dsh-storage] attachment upload error:', error);
+                this.rememberUploadFailure(
+                  key,
+                  scope,
+                  sessionId,
+                  item,
+                  error,
+                  destination.destinationId,
+                );
+              }
+            }
+          },
+          resolvedExpectedDest ? { expectedDestinationId: resolvedExpectedDest } : undefined,
+        );
+      } catch (error) {
         console.error('[dsh-storage] attachment upload error:', error);
         for (let i = 0; i < items.length; i++) {
-          this.rememberUploadFailure(keys[i], scope, items[i], error, expectedDestinationId);
+          this.rememberUploadFailure(
+            keys[i],
+            scope,
+            sessionId,
+            items[i],
+            error,
+            resolvedExpectedDest,
+          );
         }
-      })
-      .finally(() => {
+      } finally {
         for (const key of keys) {
           this.inFlightUploads.delete(key);
         }
-      });
+      }
+    })();
     this.pendingUploads.add(job);
     void job.finally(() => this.pendingUploads.delete(job));
   }
@@ -384,6 +432,7 @@ export class AttachmentSyncManager {
     if (refs.length === 0) return;
     this.authorizeSessionReferences(scope, sessionId, refs);
 
+    const sessionDest = this.sessionDestinations.get(scopedSessionKey(scope, sessionId));
     const byPinnedDestination = new Map<string | undefined, TypedAttachmentRef[]>();
     const seenBatch = new Set<string>();
     for (const item of refs) {
@@ -392,13 +441,16 @@ export class AttachmentSyncManager {
         continue;
       }
       seenBatch.add(uploadKey);
-      const pinnedDest = this.pinnedDestinations.get(uploadKey);
+      const pinnedDest =
+        sessionDest ??
+        this.activeTransfers.get(uploadKey)?.destinationId ??
+        this.pinnedDestinations.get(uploadKey);
       const group = byPinnedDestination.get(pinnedDest) ?? [];
       group.push(item);
       byPinnedDestination.set(pinnedDest, group);
     }
     for (const [pinnedDest, items] of byPinnedDestination.entries()) {
-      this.enqueueUploadBatch(scope, items, pinnedDest);
+      this.enqueueUploadBatch(scope, sessionId, items, pinnedDest);
     }
   }
 
@@ -445,16 +497,21 @@ export class AttachmentSyncManager {
             string,
             {
               scope: StorageScope | undefined;
+              sessionId: string;
               expectedDestinationId?: string;
               items: TypedAttachmentRef[];
             }
           >();
           for (const [key, entry] of [...this.failedUploads.entries()]) {
             if (this.inFlightUploads.has(key)) continue;
-            const pinnedDest = this.pinnedDestinations.get(key);
-            const groupKey = JSON.stringify([entry.scope ?? '', pinnedDest ?? '']);
+            const pinnedDest =
+              this.sessionDestinations.get(scopedSessionKey(entry.scope, entry.sessionId)) ??
+              this.activeTransfers.get(key)?.destinationId ??
+              this.pinnedDestinations.get(key);
+            const groupKey = JSON.stringify([entry.scope ?? '', entry.sessionId, pinnedDest ?? '']);
             const group = byGroup.get(groupKey) ?? {
               scope: entry.scope,
+              sessionId: entry.sessionId,
               expectedDestinationId: pinnedDest,
               items: [],
             };
@@ -462,7 +519,12 @@ export class AttachmentSyncManager {
             byGroup.set(groupKey, group);
           }
           for (const group of byGroup.values()) {
-            this.enqueueUploadBatch(group.scope, group.items, group.expectedDestinationId);
+            this.enqueueUploadBatch(
+              group.scope,
+              group.sessionId,
+              group.items,
+              group.expectedDestinationId,
+            );
           }
         }
 
@@ -508,7 +570,9 @@ export class AttachmentSyncManager {
     for (const item of refs) {
       const id = item.ref.attachmentId;
       if (committedSet?.has(`${item.kind}:${id}`)) continue;
-      const pinnedDest = this.pinnedDestinations.get(this.errorKey(scope, item.kind, id));
+      const key = this.errorKey(scope, item.kind, id);
+      const pinnedDest =
+        this.activeTransfers.get(key)?.destinationId ?? this.pinnedDestinations.get(key);
       if (pinnedDest && pinnedDest !== destinationId) {
         throw new Error(
           `Archive destination mismatch for attachment '${id}': expected '${pinnedDest}', got '${destinationId}'`,
@@ -557,126 +621,170 @@ export class AttachmentSyncManager {
       if (seen.has(seenKey)) continue;
       seen.add(seenKey);
 
-      const cacheKey = this.dedupKey(scope, destination.destinationId, item.kind, id);
       const errKey = this.errorKey(scope, item.kind, id);
+      const isCommittedInManifest = manifestByKey.has(seenKey);
+
+      // Synchronously check in-flight single-flight transfers and pinned destinations BEFORE
+      // the first asynchronous read: share same-target in-flight work, reject cross-target races.
+      const active = this.activeTransfers.get(errKey);
+      if (active) {
+        if (active.destinationId === destination.destinationId) {
+          entries.push(await raceAbort(active.promise, signal));
+          continue;
+        }
+        if (!isCommittedInManifest) {
+          throw new Error(
+            `Archive destination mismatch for attachment '${id}': expected '${active.destinationId}', got '${destination.destinationId}'`,
+          );
+        }
+      }
+      const existingPin = this.pinnedDestinations.get(errKey);
+      if (existingPin && existingPin !== destination.destinationId && !isCommittedInManifest) {
+        throw new Error(
+          `Archive destination mismatch for attachment '${id}': expected '${existingPin}', got '${destination.destinationId}'`,
+        );
+      }
+
+      // Claim ownership synchronously before the first await (`verifyStoredObjectChecksum` /
+      // `readExactLocalBytes`) so no competing transfer can interleave or release the pin early.
+      const cacheKey = this.dedupKey(scope, destination.destinationId, item.kind, id);
       const reusable = this.uploaded.get(cacheKey) ?? manifestByKey.get(seenKey);
-      const reusableMatchesRef =
-        Boolean(reusable) &&
-        reusable!.sizeBytes === item.ref.bytes &&
-        (!SHA256_HEX.test(id) || reusable!.sha256.toLowerCase() === id.toLowerCase());
-      if (reusable && reusableMatchesRef) {
-        const check = await verifyStoredObjectChecksum(destination.transport, {
-          key: reusable.objectKey,
-          versionId: reusable.objectVersion,
-          expectedSha256: reusable.sha256,
-          expectedSizeBytes: reusable.sizeBytes,
-          signal,
-        });
-        if (check.verified) {
-          const verifiedEntry: ArchivedAttachmentEntry = {
-            ...reusable,
-            ...(check.versionId ? { objectVersion: check.versionId } : {}),
-          };
-          this.rememberUploaded(cacheKey, verifiedEntry);
+      if (!isCommittedInManifest && !existingPin) {
+        this.pinnedDestinations.set(errKey, destination.destinationId);
+      }
+
+      let settled = false;
+      let transferPromise!: Promise<ArchivedAttachmentEntry>;
+      transferPromise = (async (): Promise<ArchivedAttachmentEntry> => {
+        try {
+          const entry = await this.transferSingleAttachment(
+            scopeSegment,
+            item,
+            destination,
+            cacheKey,
+            reusable,
+          );
           const pinned = this.pinnedDestinations.get(errKey);
           if (!pinned || pinned === destination.destinationId) {
             this.failedUploads.delete(errKey);
             this.pinnedDestinations.delete(errKey);
           }
-          entries.push(verifiedEntry);
-          continue;
+          return entry;
+        } finally {
+          settled = true;
+          if (this.activeTransfers.get(errKey)?.promise === transferPromise) {
+            this.activeTransfers.delete(errKey);
+          }
         }
-        this.uploaded.delete(cacheKey);
-      } else if (reusable) {
-        this.uploaded.delete(cacheKey);
-      }
-
-      const attachments = this.getAttachments();
-      if (!attachments) {
-        throw new Error('Native AttachmentStore is required to sync referenced attachments');
-      }
-
-      const objectKey = joinObjectKey(
-        destination.prefix,
-        'attachments',
-        'v1',
-        encodeURIComponent(scopeSegment),
-        item.kind,
-        encodeURIComponent(id),
-      );
-
-      const bytes = await readExactLocalBytes(attachments, item, signal);
-      const digest = sha256Hex(bytes);
-      if (bytes.byteLength !== item.ref.bytes) {
-        throw new Error(
-          `Attachment byte length mismatch for '${id}': expected ${item.ref.bytes}, got ${bytes.byteLength}`,
-        );
-      }
-      if (SHA256_HEX.test(id) && digest !== id.toLowerCase()) {
-        throw new Error(`Attachment SHA-256 mismatch for '${id}'`);
-      }
-
-      // Synchronously verify-and-pin BEFORE sending any bytes (no `await` between check and set)
-      // so concurrent session syncs or retries cannot split this attachment across destinations.
-      const existingPin = this.pinnedDestinations.get(errKey);
-      if (existingPin && existingPin !== destination.destinationId && !manifestByKey.has(seenKey)) {
-        throw new Error(
-          `Archive destination mismatch for attachment '${id}': expected '${existingPin}', got '${destination.destinationId}'`,
-        );
-      }
-      if (!existingPin) {
-        this.pinnedDestinations.set(errKey, destination.destinationId);
-      }
-      const existingCheck = await verifyStoredObjectChecksum(destination.transport, {
-        key: objectKey,
-        expectedSha256: digest,
-        expectedSizeBytes: bytes.byteLength,
-        signal,
-      });
-
-      let objectVersion = existingCheck.versionId;
-      if (!existingCheck.verified) {
-        const put = await destination.transport.putObject({
-          key: objectKey,
-          body: bytes,
-          contentType: item.kind === 'image' ? item.ref.mediaType : 'application/octet-stream',
-          sha256: digest,
-          signal,
+      })();
+      if (!settled && !isCommittedInManifest) {
+        this.activeTransfers.set(errKey, {
+          destinationId: destination.destinationId,
+          promise: transferPromise,
         });
-        const uploadedCheck = await verifyStoredObjectChecksum(destination.transport, {
-          key: objectKey,
-          versionId: put.versionId,
-          expectedSha256: digest,
-          expectedSizeBytes: bytes.byteLength,
-          putSha256: put.sha256,
-          signal,
-        });
-        if (!uploadedCheck.verified) {
-          throw new Error(`Uploaded attachment failed checksum verification: '${objectKey}'`);
-        }
-        objectVersion = uploadedCheck.versionId ?? put.versionId;
       }
-
-      const entry: ArchivedAttachmentEntry = {
-        attachmentId: id,
-        kind: item.kind,
-        objectKey,
-        ...(objectVersion ? { objectVersion } : {}),
-        sha256: digest,
-        sizeBytes: bytes.byteLength,
-        ...(item.ref.name ? { name: item.ref.name } : {}),
-        ...(item.kind === 'image' ? { mediaType: item.ref.mediaType } : {}),
-      };
-      this.rememberUploaded(cacheKey, entry);
-      const pinned = this.pinnedDestinations.get(errKey);
-      if (!pinned || pinned === destination.destinationId) {
-        this.failedUploads.delete(errKey);
-        this.pinnedDestinations.delete(errKey);
-      }
-      entries.push(entry);
+      entries.push(await raceAbort(transferPromise, signal));
     }
 
     return entries;
+  }
+
+  private async transferSingleAttachment(
+    scopeSegment: string,
+    item: TypedAttachmentRef,
+    destination: ArchiveDestination,
+    cacheKey: string,
+    reusable: ArchivedAttachmentEntry | undefined,
+  ): Promise<ArchivedAttachmentEntry> {
+    const id = item.ref.attachmentId;
+    const reusableMatchesRef =
+      Boolean(reusable) &&
+      reusable!.sizeBytes === item.ref.bytes &&
+      (!SHA256_HEX.test(id) || reusable!.sha256.toLowerCase() === id.toLowerCase());
+    if (reusable && reusableMatchesRef) {
+      const check = await verifyStoredObjectChecksum(destination.transport, {
+        key: reusable.objectKey,
+        versionId: reusable.objectVersion,
+        expectedSha256: reusable.sha256,
+        expectedSizeBytes: reusable.sizeBytes,
+      });
+      if (check.verified) {
+        const verifiedEntry: ArchivedAttachmentEntry = {
+          ...reusable,
+          ...(check.versionId ? { objectVersion: check.versionId } : {}),
+        };
+        this.rememberUploaded(cacheKey, verifiedEntry);
+        return verifiedEntry;
+      }
+      this.uploaded.delete(cacheKey);
+    } else if (reusable) {
+      this.uploaded.delete(cacheKey);
+    }
+
+    const attachments = this.getAttachments();
+    if (!attachments) {
+      throw new Error('Native AttachmentStore is required to sync referenced attachments');
+    }
+
+    const objectKey = joinObjectKey(
+      destination.prefix,
+      'attachments',
+      'v1',
+      encodeURIComponent(scopeSegment),
+      item.kind,
+      encodeURIComponent(id),
+    );
+
+    const bytes = await readExactLocalBytes(attachments, item);
+    const digest = sha256Hex(bytes);
+    if (bytes.byteLength !== item.ref.bytes) {
+      throw new Error(
+        `Attachment byte length mismatch for '${id}': expected ${item.ref.bytes}, got ${bytes.byteLength}`,
+      );
+    }
+    if (SHA256_HEX.test(id) && digest !== id.toLowerCase()) {
+      throw new Error(`Attachment SHA-256 mismatch for '${id}'`);
+    }
+
+    const existingCheck = await verifyStoredObjectChecksum(destination.transport, {
+      key: objectKey,
+      expectedSha256: digest,
+      expectedSizeBytes: bytes.byteLength,
+    });
+
+    let objectVersion = existingCheck.versionId;
+    if (!existingCheck.verified) {
+      const put = await destination.transport.putObject({
+        key: objectKey,
+        body: bytes,
+        contentType: item.kind === 'image' ? item.ref.mediaType : 'application/octet-stream',
+        sha256: digest,
+      });
+      const uploadedCheck = await verifyStoredObjectChecksum(destination.transport, {
+        key: objectKey,
+        versionId: put.versionId,
+        expectedSha256: digest,
+        expectedSizeBytes: bytes.byteLength,
+        putSha256: put.sha256,
+      });
+      if (!uploadedCheck.verified) {
+        throw new Error(`Uploaded attachment failed checksum verification: '${objectKey}'`);
+      }
+      objectVersion = uploadedCheck.versionId ?? put.versionId;
+    }
+
+    const entry: ArchivedAttachmentEntry = {
+      attachmentId: id,
+      kind: item.kind,
+      objectKey,
+      ...(objectVersion ? { objectVersion } : {}),
+      sha256: digest,
+      sizeBytes: bytes.byteLength,
+      ...(item.ref.name ? { name: item.ref.name } : {}),
+      ...(item.kind === 'image' ? { mediaType: item.ref.mediaType } : {}),
+    };
+    this.rememberUploaded(cacheKey, entry);
+    return entry;
   }
 
   /**

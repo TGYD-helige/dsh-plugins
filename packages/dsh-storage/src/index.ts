@@ -334,6 +334,7 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
   let sessionPreparer: SessionPreparer | undefined;
   const localOwnership = new LocalSessionOwnership();
   const pendingSqlSeedProvenance = new Set<string>();
+  const sessionDestinations = new Map<string, string>();
   const pendingArchiveTriggers = new Set<Promise<void>>();
   const childSessions = new Set<string>();
   /** Changed child sessions not yet handed off to `archiveWorker` (worker owns retries once scheduled). */
@@ -413,6 +414,12 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
     attachmentSync = new AttachmentSyncManager(
       () => ctx.get('attachments') as NativeAttachmentStoreLike | undefined,
       destinationRouter,
+      sessionDestinations,
+      async (scope, sessionId) =>
+        router.withBackend(scope, async (backend) => {
+          const row = await backend.readArchive?.(scope ?? '', sessionId);
+          return row && row.revision > 0 && row.destinationId ? row.destinationId : undefined;
+        }),
     );
     archiveWorker = new SessionArchiveWorker({
       backendRouter: router,
@@ -424,6 +431,7 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       },
       localOwnership,
       pendingSqlSeedProvenance,
+      sessionDestinations,
     });
     sessionPreparer = new SessionPreparer({
       backendRouter: router,
@@ -434,6 +442,7 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       },
       localOwnership,
       pendingSqlSeedProvenance,
+      sessionDestinations,
       onVerifiedAttachments: (scope, sessionId, refs) => {
         attachmentSync?.authorizeSessionReferences(scope, sessionId, refs);
       },
@@ -581,6 +590,7 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       dirtyChildSessions.clear();
       localOwnership.clear();
       pendingSqlSeedProvenance.clear();
+      sessionDestinations.clear();
       await destinationRouter?.close();
       await router.shutdown();
     };

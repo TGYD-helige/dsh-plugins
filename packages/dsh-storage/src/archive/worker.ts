@@ -122,11 +122,8 @@ export class SessionArchiveWorker {
    * Retried once per explicit `drain()` after transient outages and cleared on commit/unchanged.
    */
   private readonly failedSyncs = new Map<string, FailedSyncEntry>();
-  /**
-   * Logical destination pinned for uncommitted sessions after a destination has been resolved,
-   * independent of `reportOnDrain` so both direct and automatic retries stay pinned until commit.
-   */
-  private readonly pinnedDestinations = new Map<string, string>();
+  /** Shared session destination ownership map (`scopedSessionKey -> destinationId`). */
+  private readonly sessionDestinations: Map<string, string>;
   /** Active coalesced drain promise so concurrent callers share the exact same result/error. */
   private activeDrain?: Promise<void>;
   private readonly maxStabilityRetries = 3;
@@ -140,8 +137,11 @@ export class SessionArchiveWorker {
       readonly persistenceRoot?: string;
       readonly localOwnership?: LocalSessionOwnership;
       readonly pendingSqlSeedProvenance?: Set<string>;
+      readonly sessionDestinations?: Map<string, string>;
     },
-  ) {}
+  ) {
+    this.sessionDestinations = deps.sessionDestinations ?? new Map();
+  }
 
   private archiveScopeOf(scope: StorageScope | undefined): string {
     return scope ?? '';
@@ -624,10 +624,13 @@ export class SessionArchiveWorker {
     const expectedRevision = existing?.revision ?? 0;
 
     // 2. Object storage lease only: verify attachments, upload candidate object, verify checksum.
+    if (existing && existing.revision > 0 && existing.destinationId) {
+      this.sessionDestinations.set(scopedKey, existing.destinationId);
+    }
     const expectedDestinationId =
       existing && existing.revision > 0 && existing.destinationId
         ? existing.destinationId
-        : this.pinnedDestinations.get(scopedKey);
+        : this.sessionDestinations.get(scopedKey);
     const uploadPhase = await this.deps.destinationRouter.withDestination(
       scope,
       async (destination) => {
@@ -643,11 +646,9 @@ export class SessionArchiveWorker {
           destination.destinationId,
           sameDestManifest,
         );
-        // 2. Pin this logical destination BEFORE the first attachment or session transfer
-        //    so first-revision retries stay pinned even if an attachment PUT fails.
-        if (!existing || existing.revision === 0) {
-          this.pinnedDestinations.set(scopedKey, destination.destinationId);
-        }
+        // 2. Record this session's logical destination BEFORE the first attachment or session
+        //    transfer so retries and subsequent event admissions inherit the exact same target.
+        this.sessionDestinations.set(scopedKey, destination.destinationId);
 
         // Reuse verified manifest attachment entries from the same destination before
         // requiring local bytes (supports continuation after ephemeral local cache wipe).
@@ -724,7 +725,6 @@ export class SessionArchiveWorker {
     );
 
     if (uploadPhase.unchanged) {
-      this.pinnedDestinations.delete(scopedKey);
       return { status: 'unchanged', revision: uploadPhase.revision };
     }
 
@@ -760,7 +760,6 @@ export class SessionArchiveWorker {
 
     this.deps.localOwnership?.confirm(sessionId, scope);
     this.deps.pendingSqlSeedProvenance?.delete(scopedKey);
-    this.pinnedDestinations.delete(scopedKey);
     return {
       status: 'committed',
       revision: commit.revision,

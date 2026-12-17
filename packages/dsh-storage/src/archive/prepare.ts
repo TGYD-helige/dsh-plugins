@@ -149,6 +149,7 @@ export class SessionPreparer {
       readonly persistenceRoot?: string;
       readonly localOwnership?: LocalSessionOwnership;
       readonly pendingSqlSeedProvenance?: Set<string>;
+      readonly sessionDestinations?: Map<string, string>;
       readonly onVerifiedAttachments?: (
         scope: StorageScope | undefined,
         sessionId: string,
@@ -307,6 +308,9 @@ export class SessionPreparer {
         ? (sessionRow.metadata['dsh-storage:parentSessionId'] as string)
         : undefined;
     const hasCommittedArchive = Boolean(archive && archive.revision > 0 && archive.objectKey);
+    if (hasCommittedArchive && archive?.destinationId) {
+      this.deps.sessionDestinations?.set(scopedKey, archive.destinationId);
+    }
 
     if (localBefore) {
       // In scoped mode, a pre-existing local file whose ownership is not yet proven in this process

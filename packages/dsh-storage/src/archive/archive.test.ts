@@ -2350,6 +2350,126 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
       'committed',
     );
 
+    // 1f. Committed session on dest-a receiving a brand-new unseen attachment after reroute to dest-b
+    //     must inherit dest-a at event admission and perform 0 PUTs to dest-b.
+    const brandNewBytes = new Uint8Array(Buffer.from('brand-new-after-commit-bytes'));
+    const brandNewId = sha256(brandNewBytes);
+    const brandNewRef = {
+      attachmentId: brandNewId,
+      name: 'new.txt',
+      bytes: brandNewBytes.byteLength,
+    };
+    await writeFile(attStore.fileHostPath(brandNewRef)!, brandNewBytes);
+
+    activeDest = 'dest-b';
+    transportB.putObject.mockClear();
+    ctx.emit(
+      'session/event',
+      deferredSess as any,
+      {
+        type: 'user/message',
+        seq: 1,
+        time: 107,
+        data: {
+          id: 'df2',
+          role: 'user',
+          content: [{ type: 'file', attachment: brandNewRef }],
+          source: { kind: 'user' },
+        },
+      } as any,
+    );
+    await expect(service.drainArchive()).rejects.toThrow(/destination mismatch/i);
+    expect(transportB.putObject).not.toHaveBeenCalled();
+
+    activeDest = 'dest-a';
+    await service.drainArchive();
+    expect([...transportA.objects.keys()].some((k) => k.includes(brandNewId))).toBe(true);
+
+    // 1g. Pausing native read during event upload on dest-a must block a competing requestSync on dest-b
+    //     (claim before first async read, never allowing B:att -> B:sess -> A:att split).
+    const raceBytes = new Uint8Array(Buffer.from('paused-read-race-bytes'));
+    const raceId = sha256(raceBytes);
+    const raceRef = { attachmentId: raceId, name: 'race.txt', bytes: raceBytes.byteLength };
+    await writeFile(attStore.fileHostPath(raceRef)!, raceBytes);
+    const raceSessId = SessionId('pin-paused-read-sess');
+    const raceBuilt = await buildNativeSession(raceSessId, tempRoot, (session) => {
+      session.append(
+        'user/message',
+        {
+          id: 'rc-read-1' as any,
+          role: 'user',
+          content: [{ type: 'file', attachment: raceRef }],
+          source: { kind: 'user' },
+        } as any,
+        { surfaceOp: 'append' },
+      );
+    });
+    const rrh = await persistence.create(raceBuilt.header);
+    await rrh.append(raceBuilt.events);
+    await rrh.flush();
+    await rrh.close();
+
+    const raceSess = { id: raceSessId };
+    service.bindSession(raceSess, 'scope-a');
+
+    let releaseReadStream!: () => void;
+    const holdReadStream = new Promise<void>((resolve) => {
+      releaseReadStream = resolve;
+    });
+    let markReadEntered!: () => void;
+    const readEntered = new Promise<void>((resolve) => {
+      markReadEntered = resolve;
+    });
+    const origReadFileStream = attStore.readFileStream.bind(attStore);
+    const origFileHostPath = attStore.fileHostPath.bind(attStore);
+    const hostPathSpy = vi
+      .spyOn(attStore, 'fileHostPath')
+      .mockImplementation((ref) =>
+        ref.attachmentId === raceId ? undefined : origFileHostPath(ref),
+      );
+    const readStreamSpy = vi
+      .spyOn(attStore, 'readFileStream')
+      .mockImplementationOnce(async function* (ref, signal) {
+        markReadEntered();
+        await holdReadStream;
+        yield* origReadFileStream(ref, signal);
+      });
+
+    activeDest = 'dest-a';
+    transportB.putObject.mockClear();
+    ctx.emit(
+      'session/event',
+      raceSess as any,
+      {
+        type: 'user/message',
+        seq: 0,
+        time: 108,
+        data: {
+          id: 'rc-read-1',
+          role: 'user',
+          content: [{ type: 'file', attachment: raceRef }],
+          source: { kind: 'user' },
+        },
+      } as any,
+    );
+    await readEntered;
+
+    // While event upload A is paused in native read, switch to dest-b and run requestSync -> MUST reject!
+    activeDest = 'dest-b';
+    await expect(service.requestSync(raceSessId, { scope: 'scope-a' })).rejects.toThrow(
+      /destination mismatch/i,
+    );
+    expect(transportB.putObject).not.toHaveBeenCalled();
+
+    // Resume read -> upload A finishes cleanly on dest-a, and requestSync on dest-a commits!
+    releaseReadStream();
+    await service.drainArchive();
+    activeDest = 'dest-a';
+    expect((await service.requestSync(raceSessId, { scope: 'scope-a' })).status).toBe('committed');
+    expect(transportB.putObject).not.toHaveBeenCalled();
+    hostPathSpy.mockRestore();
+    readStreamSpy.mockRestore();
+
     // 2. P1: Empty drain followed by microtasks + new sync held on flush -> second drain MUST wait.
     let releaseFlush!: () => void;
     const holdFlush = new Promise<void>((resolve) => {
