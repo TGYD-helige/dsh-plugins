@@ -1099,7 +1099,7 @@ async function backendOnlyLeg(dbProvider) {
               arguments: toolArgs,
             },
           ],
-          source: { kind: 'model', model: 'deepseek-v4-flash' },
+          source: { kind: 'model', provider: 'deepseek-official', model: 'deepseek-v4-flash' },
         },
         usage: { inputTokens: 10, outputTokens: 5 },
       },
