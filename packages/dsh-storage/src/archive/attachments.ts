@@ -345,11 +345,18 @@ export class AttachmentSyncManager {
             resolvedExpectedDest = committedDest;
           }
         }
+        resolvedExpectedDest ??= this.sessionDestinations.get(sessionDestKey);
         await this.destinations.withDestination(
           scope,
           async (destination) => {
+            const existingSessionDest = this.sessionDestinations.get(sessionDestKey);
+            if (existingSessionDest && existingSessionDest !== destination.destinationId) {
+              throw new Error(
+                `Archive destination mismatch for session '${sessionId}': expected '${existingSessionDest}', got '${destination.destinationId}'`,
+              );
+            }
             this.assertPinnedDestinations(scope, items, destination.destinationId);
-            if (!this.sessionDestinations.has(sessionDestKey)) {
+            if (!existingSessionDest) {
               this.sessionDestinations.set(sessionDestKey, destination.destinationId);
             }
             // Upload each attachment independently so a single failure does not
@@ -376,15 +383,10 @@ export class AttachmentSyncManager {
         );
       } catch (error) {
         console.error('[dsh-storage] attachment upload error:', error);
+        const pinnedSessionDest =
+          this.sessionDestinations.get(sessionDestKey) ?? resolvedExpectedDest;
         for (let i = 0; i < items.length; i++) {
-          this.rememberUploadFailure(
-            keys[i],
-            scope,
-            sessionId,
-            items[i],
-            error,
-            resolvedExpectedDest,
-          );
+          this.rememberUploadFailure(keys[i], scope, sessionId, items[i], error, pinnedSessionDest);
         }
       } finally {
         for (const key of keys) {

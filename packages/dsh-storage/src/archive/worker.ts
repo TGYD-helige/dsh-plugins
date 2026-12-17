@@ -634,8 +634,14 @@ export class SessionArchiveWorker {
     const uploadPhase = await this.deps.destinationRouter.withDestination(
       scope,
       async (destination) => {
-        // 1. Validate any existing attachment destination pins BEFORE binding the session
-        //    destination or sending any bytes.
+        // 1. Re-check session destination after `leaseDestination` (no await between check and set)
+        //    and validate any existing attachment destination pins BEFORE sending any bytes.
+        const existingSessionDest = this.sessionDestinations.get(scopedKey);
+        if (existingSessionDest && existingSessionDest !== destination.destinationId) {
+          throw new Error(
+            `Archive destination mismatch for session '${sessionId}': expected '${existingSessionDest}', got '${destination.destinationId}'`,
+          );
+        }
         const sameDestManifest =
           existing && existing.destinationId === destination.destinationId
             ? existing.attachments
@@ -648,7 +654,9 @@ export class SessionArchiveWorker {
         );
         // 2. Record this session's logical destination BEFORE the first attachment or session
         //    transfer so retries and subsequent event admissions inherit the exact same target.
-        this.sessionDestinations.set(scopedKey, destination.destinationId);
+        if (!existingSessionDest) {
+          this.sessionDestinations.set(scopedKey, destination.destinationId);
+        }
 
         // Reuse verified manifest attachment entries from the same destination before
         // requiring local bytes (supports continuation after ephemeral local cache wipe).
