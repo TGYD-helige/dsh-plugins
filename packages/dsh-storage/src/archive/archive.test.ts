@@ -1519,4 +1519,157 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
       ),
     ).rejects.toThrow(/not authorized/i);
   });
+
+  it('supports resolveSessionScope archival, isolates prepare vs sync concurrency, preserves child tracking across flush, and merges tool/result attachments', async () => {
+    const persistenceRoot = join(tempRoot, 'resolver-and-flush', 'sessions');
+    await jsonl.apply(ctx, { root: persistenceRoot, compression: 'none' });
+    const persistence = ctx.get('sessionPersistence')!;
+
+    const backend = createArchiveMemoryBackend('resolver-flush');
+    const transport = createMemoryTransport();
+    const sessionScopes = new WeakMap<object, string>();
+
+    ctx.provide('dshStorageResolver', {
+      leaseBackend: vi.fn(async () => ({ backend, release: vi.fn() })),
+      resolveSessionScope: (session) =>
+        session && typeof session === 'object' ? sessionScopes.get(session) : undefined,
+    } satisfies DshStorageResolverService);
+    ctx.provide('dshArchiveTransport', transport);
+
+    apply(ctx, {
+      enabled: true,
+      database: { enabled: false, provider: 'sqlite', url: '' },
+      archive: { enabled: true, provider: 'custom', persistenceRoot },
+    });
+
+    const service = ctx.get('dshStorage')!;
+
+    // 1. resolveSessionScope-authorized child session syncs automatically across session/flush + post-flush turn/end.
+    const childId = SessionId('child-via-resolver');
+    const childBuilt = await buildNativeSession(childId, tempRoot, (session) => {
+      session.append(
+        'user/message',
+        {
+          id: 'r1' as any,
+          role: 'user',
+          content: [{ type: 'text', text: 'turn 1' }],
+          source: { kind: 'user' },
+        },
+        { surfaceOp: 'append' },
+      );
+    });
+    const h = await persistence.create(childBuilt.header);
+    await h.append(childBuilt.events);
+    await h.flush();
+    await h.close();
+
+    const childSess = { id: childId };
+    sessionScopes.set(childSess, 'scope-resolver');
+    ctx.emit(
+      'session/event',
+      childSess as any,
+      {
+        type: 'subagent/descriptor',
+        seq: 1,
+        time: 100,
+        data: { version: 1, mode: 'subagent', provider: 'test', label: 'worker' },
+      } as any,
+    );
+    await ctx.parallel('session/flush', childSess as any);
+    await service.drainArchive();
+    expect(backend.archives.get(`scope-resolver\0${childId}`)?.revision).toBe(1);
+
+    // Append a second event locally and emit turn/end AFTER session/flush -> child tracking must survive flush.
+    const h2 = await persistence.open(childId, 'write');
+    await h2.append([
+      {
+        type: 'user/message',
+        seq: 1,
+        time: 200,
+        surfaceOp: 'append',
+        data: {
+          id: 'r2' as any,
+          role: 'user',
+          content: [{ type: 'text', text: 'turn 2 after flush' }],
+          source: { kind: 'user' },
+        },
+      } as any,
+    ]);
+    await h2.flush();
+    await h2.close();
+
+    ctx.emit(
+      'session/event',
+      childSess as any,
+      { type: 'turn/end', seq: 2, time: 201, data: {} } as any,
+    );
+    await service.drainArchive();
+    expect(backend.archives.get(`scope-resolver\0${childId}`)?.revision).toBe(2);
+
+    // 2. prepareSession returning `gap` due to expectedMinSeq does NOT confirm ownership for that scope.
+    const gapId = 'gap-no-owner';
+    const gapResult = await service.prepareSession(gapId, {
+      scope: 'scope-a',
+      isKnownNewSession: true,
+      expectedMinSeq: 0,
+    });
+    expect(gapResult.state).toBe('gap');
+    const otherScopeResult = await service.prepareSession(gapId, {
+      scope: 'scope-b',
+      isKnownNewSession: true,
+    });
+    expect(otherScopeResult).toEqual({ state: 'new-session' });
+
+    // 3. Same-scope concurrent prepareSession and requestSync are mutually exclusive.
+    let releaseRead!: () => void;
+    const blockRead = new Promise<void>((resolve) => {
+      releaseRead = resolve;
+    });
+    let markReadEntered!: () => void;
+    const readEntered = new Promise<void>((resolve) => {
+      markReadEntered = resolve;
+    });
+    const origReadArchive = backend.readArchive.getMockImplementation()!;
+    backend.readArchive.mockImplementationOnce(async (scope, id) => {
+      markReadEntered();
+      await blockRead;
+      return origReadArchive(scope, id);
+    });
+    const prepPromise = service.prepareSession(childId, { scope: 'scope-resolver' });
+    await readEntered;
+    await expect(service.requestSync(childId, { scope: 'scope-resolver' })).rejects.toThrow(
+      /currently running 'prepare'/i,
+    );
+    releaseRead();
+    expect((await prepPromise).state).toBe('local-ready');
+
+    // 4. Incremental mergeToolResult preserves typed attachment refs in metadata.attachments.
+    const { mergeToolResult } = await import('../projector.js');
+    const toolFileRef = { attachmentId: 'tool-att-1', name: 'out.csv', bytes: 128 };
+    const merged = mergeToolResult(
+      {
+        type: 'tool/result',
+        seq: 4,
+        time: 300,
+        data: {
+          message: {
+            toolCallId: 'call-1',
+            content: [{ type: 'file', attachment: toolFileRef }],
+          },
+        },
+      },
+      [
+        {
+          id: 'm1',
+          sessionId: childId,
+          historyId: null,
+          type: 'model',
+          content: '',
+          toolCalls: [{ id: 'call-1', name: 'export', args: {} }],
+          createdAt: new Date(100),
+        },
+      ],
+    );
+    expect(merged?.metadata?.attachments).toEqual([{ kind: 'file', ref: toolFileRef }]);
+  });
 });

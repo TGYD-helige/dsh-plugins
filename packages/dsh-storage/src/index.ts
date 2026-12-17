@@ -559,6 +559,11 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
         await Promise.allSettled([...pendingArchiveTriggers]);
       }
       scheduleDirtyChildren();
+      if (sessionPreparer) {
+        await sessionPreparer
+          .drain()
+          .catch((error) => console.error('[dsh-storage] archive prepare drain error:', error));
+      }
       if (archiveWorker) {
         await archiveWorker
           .drain()
@@ -583,9 +588,13 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       }
       const id = (session as { id?: unknown }).id;
       if (archiveEnabled && typeof id === 'string' && id) {
+        localOwnership.assertOwner(id, validScope);
+      }
+      const unbind = scopeRegistry.bind(session, validScope);
+      if (archiveEnabled && typeof id === 'string' && id) {
         localOwnership.confirm(id, validScope);
       }
-      return scopeRegistry.bind(session, validScope);
+      return unbind;
     },
     getSessionScope(session: object): StorageScope | undefined {
       return scopeRegistry.getBoundScope(session);
@@ -893,6 +902,14 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       console.error('[dsh-storage] unresolved storage scope for session:', sessionId);
       return;
     }
+    if (archiveEnabled && scope !== undefined) {
+      try {
+        localOwnership.confirm(sessionId, scope);
+      } catch (error) {
+        console.error('[dsh-storage] cross-scope local session conflict:', error);
+        return;
+      }
+    }
     // Queue event-driven attachment uploads on first authorized session reference.
     if (attachmentSync) {
       const eventRefs = extractAttachmentRefsFromEvent(event);
@@ -1015,7 +1032,6 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
     const scopedKey = scopedSessionKey(scope, sessionId);
     const dirtyChild = dirtyChildSessions.get(scopedKey);
     dirtyChildSessions.delete(scopedKey);
-    childSessions.delete(scopedKey);
     if (archiveWorker && dirtyChild) {
       void archiveWorker
         .requestSync(dirtyChild.sessionId, { scope: dirtyChild.scope, reportOnDrain: true })

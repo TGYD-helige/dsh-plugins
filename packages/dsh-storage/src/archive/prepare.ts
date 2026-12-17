@@ -207,71 +207,91 @@ export class SessionPreparer {
       throw new Error('Explicit storage scope is required for prepareSession in dynamic mode');
     }
 
-    // Synchronous cross-scope ownership claim BEFORE any await or slot creation.
-    const releaseClaim = this.deps.localOwnership?.claimInFlight(sessionId, scope) ?? (() => {});
+    // Synchronous cross-scope and prepare/sync ownership claim BEFORE any await or slot creation.
+    const releaseCallerClaim =
+      this.deps.localOwnership?.claimInFlight(sessionId, scope, 'prepare') ?? (() => {});
 
-    const key = scopedSessionKey(scope, sessionId);
-    let shared = this.inFlight.get(key);
-    const joinedExisting = Boolean(shared);
-    if (!shared) {
-      // Do not bind the shared work to Caller 1's AbortSignal; each caller races its own signal.
-      const sharedOptions: PrepareSessionOptions = { ...options, scope, signal: undefined };
-      const work = this.runPrepare(sessionId, sharedOptions).finally(() => {
-        if (this.inFlight.get(key) === work) this.inFlight.delete(key);
-      });
-      this.inFlight.set(key, work);
-      shared = work;
-    }
+    try {
+      const key = scopedSessionKey(scope, sessionId);
+      let shared = this.inFlight.get(key);
+      const joinedExisting = Boolean(shared);
+      if (!shared) {
+        // Hold a separate claim for the shared background work so it remains protected even if
+        // Caller 1 aborts early while `runPrepare` is still finishing.
+        const releaseSharedClaim =
+          this.deps.localOwnership?.claimInFlight(sessionId, scope, 'prepare') ?? (() => {});
+        // Do not bind the shared work to Caller 1's AbortSignal; each caller races its own signal.
+        const sharedOptions: PrepareSessionOptions = { ...options, scope, signal: undefined };
+        const work = this.runPrepare(sessionId, sharedOptions).finally(() => {
+          if (this.inFlight.get(key) === work) this.inFlight.delete(key);
+          releaseSharedClaim();
+        });
+        this.inFlight.set(key, work);
+        shared = work;
+      }
 
-    void shared.then(releaseClaim, releaseClaim);
+      const outcome = await raceAbort(shared, options?.signal);
 
-    const outcome = await raceAbort(shared, options?.signal);
+      // If this caller joined an earlier preparation that lacked a SQL seed loader and found no local
+      // or archived session, run this caller's own SQL seed loader now that the shared slot settled.
+      if (joinedExisting && outcome.unarchivedMissingLocal && options?.loadUnarchivedSqlSeed) {
+        return this.prepareSession(sessionId, options);
+      }
 
-    // If this caller joined an earlier preparation that lacked a SQL seed loader and found no local
-    // or archived session, run this caller's own SQL seed loader now that the shared slot settled.
-    if (joinedExisting && outcome.unarchivedMissingLocal && options?.loadUnarchivedSqlSeed) {
-      return this.prepareSession(sessionId, options);
-    }
+      // Validate caller-specific new-session attestation independently for every caller.
+      let result = outcome.result;
+      let verifiedParent = outcome.verifiedParent;
+      let confirmNewSessionOwner = false;
+      if (outcome.absentEverywhere) {
+        if (options?.isKnownNewSession === true) {
+          result = { state: 'new-session' };
+          verifiedParent = options.expectedParentSessionId;
+          confirmNewSessionOwner = true;
+        } else {
+          result = {
+            state: 'gap',
+            reason:
+              'Session continuity cannot be established without a committed archive, verified SQL seed, or host new-session attestation',
+          };
+        }
+      }
 
-    // Validate caller-specific new-session attestation independently for every caller.
-    let result = outcome.result;
-    let verifiedParent = outcome.verifiedParent;
-    if (outcome.absentEverywhere) {
-      if (options?.isKnownNewSession === true) {
-        this.deps.localOwnership?.confirm(sessionId, scope);
-        result = { state: 'new-session' };
-        verifiedParent = options.expectedParentSessionId;
-      } else {
-        result = {
+      // Validate caller-specific parent ownership independently for every caller (even coalesced ones).
+      if (options?.expectedParentSessionId !== undefined && result.state !== 'gap') {
+        if (verifiedParent !== options.expectedParentSessionId) {
+          throw new Error(
+            `Child session '${sessionId}' parent mismatch: expected '${options.expectedParentSessionId}', got '${verifiedParent ?? 'none'}'`,
+          );
+        }
+      }
+
+      // Validate caller-specific trusted write boundary independently for every caller.
+      if (
+        options?.expectedMinSeq !== undefined &&
+        result.state !== 'gap' &&
+        outcome.maxSeq < options.expectedMinSeq
+      ) {
+        return {
           state: 'gap',
-          reason:
-            'Session continuity cannot be established without a committed archive, verified SQL seed, or host new-session attestation',
+          reason: `Prepared session '${sessionId}' reaches seq ${outcome.maxSeq}, behind trusted boundary seq ${options.expectedMinSeq}`,
         };
       }
-    }
 
-    // Validate caller-specific parent ownership independently for every caller (even coalesced ones).
-    if (options?.expectedParentSessionId !== undefined && result.state !== 'gap') {
-      if (verifiedParent !== options.expectedParentSessionId) {
-        throw new Error(
-          `Child session '${sessionId}' parent mismatch: expected '${options.expectedParentSessionId}', got '${verifiedParent ?? 'none'}'`,
-        );
+      if (confirmNewSessionOwner) {
+        this.deps.localOwnership?.confirm(sessionId, scope);
       }
-    }
 
-    // Validate caller-specific trusted write boundary independently for every caller.
-    if (
-      options?.expectedMinSeq !== undefined &&
-      result.state !== 'gap' &&
-      outcome.maxSeq < options.expectedMinSeq
-    ) {
-      return {
-        state: 'gap',
-        reason: `Prepared session '${sessionId}' reaches seq ${outcome.maxSeq}, behind trusted boundary seq ${options.expectedMinSeq}`,
-      };
+      return result;
+    } finally {
+      releaseCallerClaim();
     }
+  }
 
-    return result;
+  /** Wait for all in-flight preparations to settle (used during plugin shutdown). */
+  async drain(): Promise<void> {
+    while (this.inFlight.size > 0) {
+      await Promise.allSettled([...this.inFlight.values()]);
+    }
   }
 
   private assertLocalScopeOwnership(sessionId: string, scope: StorageScope | undefined): void {

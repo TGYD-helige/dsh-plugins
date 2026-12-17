@@ -17,7 +17,10 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { extractAttachmentRefsFromContent } from './archive/attachments.js';
+import {
+  extractAttachmentRefsFromContent,
+  type TypedAttachmentRef,
+} from './archive/attachments.js';
 import type { MessageRow } from './types.js';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -167,8 +170,26 @@ export function mergeToolResult(event: any, rows: MessageRow[]): MessageRow | nu
         row.toolCalls.some((call: any) => call?.id === callId),
     );
   if (!model) return null;
+  const resultAttachments = extractAttachmentRefsFromContent(legacy ? legacy.content : content);
+  let mergedMetadata = model.metadata;
+  if (resultAttachments.length > 0) {
+    const existing = Array.isArray(model.metadata?.attachments)
+      ? (model.metadata.attachments as TypedAttachmentRef[])
+      : [];
+    const seen = new Set(existing.map((a) => `${a.kind}:${a.ref.attachmentId}`));
+    const combined = [...existing];
+    for (const item of resultAttachments) {
+      const k = `${item.kind}:${item.ref.attachmentId}`;
+      if (!seen.has(k)) {
+        seen.add(k);
+        combined.push(item);
+      }
+    }
+    mergedMetadata = { ...(model.metadata ?? {}), attachments: combined };
+  }
   return {
     ...model,
+    ...(mergedMetadata ? { metadata: mergedMetadata } : {}),
     toolCalls: (model.toolCalls as any[]).map((call) =>
       call?.id === callId
         ? {

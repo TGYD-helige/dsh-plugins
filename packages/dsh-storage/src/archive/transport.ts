@@ -106,40 +106,55 @@ export interface ArchivePluginConfig {
  * Prevents concurrent cross-scope prepare/sync races on a shared native `SessionPersistence`
  * store and tracks which scope has proven ownership of a local session artifact.
  */
+export type LocalSessionOperationMode = 'prepare' | 'sync';
+
 export class LocalSessionOwnership {
   private readonly confirmed = new Map<string, StorageScope>();
-  private readonly inFlight = new Map<string, { scope: StorageScope; count: number }>();
+  private readonly inFlight = new Map<
+    string,
+    { scope: StorageScope | undefined; mode: LocalSessionOperationMode; count: number }
+  >();
 
   /**
    * Synchronously verify that `sessionId` is neither confirmed nor in-flight under a
-   * different scope, and acquire an in-flight claim for `scope` until the returned
-   * releaser runs.
+   * different scope (or conflicting operation mode), and acquire an in-flight claim
+   * until the returned releaser runs.
    */
-  claimInFlight(sessionId: string, scope: StorageScope | undefined): () => void {
-    if (scope === undefined) return () => {};
-    const owner = this.confirmed.get(sessionId);
-    if (owner !== undefined && owner !== scope) {
-      throw new Error(
-        `Local session '${sessionId}' belongs to a different storage scope; refusing cross-scope access`,
-      );
+  claimInFlight(
+    sessionId: string,
+    scope: StorageScope | undefined,
+    mode: LocalSessionOperationMode = 'sync',
+  ): () => void {
+    if (scope !== undefined) {
+      const owner = this.confirmed.get(sessionId);
+      if (owner !== undefined && owner !== scope) {
+        throw new Error(
+          `Local session '${sessionId}' belongs to a different storage scope; refusing cross-scope access`,
+        );
+      }
     }
     const active = this.inFlight.get(sessionId);
-    if (active && active.scope !== scope) {
-      throw new Error(
-        `Local session '${sessionId}' is currently in use by a different storage scope`,
-      );
-    }
     if (active) {
+      if (active.scope !== scope) {
+        throw new Error(
+          `Local session '${sessionId}' is currently in use by a different storage scope`,
+        );
+      }
+      if (active.mode !== mode) {
+        throw new Error(
+          `Local session '${sessionId}' is currently running '${active.mode}'; refusing concurrent '${mode}'`,
+        );
+      }
       active.count++;
     } else {
-      this.inFlight.set(sessionId, { scope, count: 1 });
+      this.inFlight.set(sessionId, { scope, mode, count: 1 });
     }
     let released = false;
     return () => {
       if (released) return;
       released = true;
       const current = this.inFlight.get(sessionId);
-      if (!current || current.scope !== scope) return;
+      if (!current || current.scope !== scope || current.mode !== mode) return;
       current.count--;
       if (current.count <= 0) this.inFlight.delete(sessionId);
     };

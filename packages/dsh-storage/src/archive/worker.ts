@@ -184,6 +184,7 @@ export class SessionArchiveWorker {
     const key = scopedSessionKey(scope, sessionId);
     const slot = this.getOrCreateSlot(key);
     if (options?.provenance === 'sql-seed') slot.pendingProvenance = 'sql-seed';
+    if (options?.localScopeVerified) slot.localScopeVerified = true;
     if (options?.reportOnDrain) slot.reportOnDrain = true;
 
     return new Promise<SyncSessionOutcome>((resolvePromise, rejectPromise) => {
@@ -217,10 +218,20 @@ export class SessionArchiveWorker {
   async requestSync(sessionId: string, options?: SyncSessionOptions): Promise<SyncSessionOutcome> {
     // Reject pre-aborted callers before touching slots, claims, or starting work.
     options?.signal?.throwIfAborted();
-    const scope = this.requireValidScopeIfDynamic(options?.scope);
-
-    // Synchronously claim in-flight ownership BEFORE mutating any slot, timer, or waiters.
-    const releaseClaim = this.deps.localOwnership?.claimInFlight(sessionId, scope) ?? (() => {});
+    let scope: StorageScope | undefined;
+    let releaseClaim: () => void;
+    try {
+      scope = this.requireValidScopeIfDynamic(options?.scope);
+      // Synchronously claim in-flight ownership BEFORE mutating any slot, timer, or waiters.
+      releaseClaim =
+        this.deps.localOwnership?.claimInFlight(sessionId, scope, 'sync') ?? (() => {});
+    } catch (error) {
+      if (options?.reportOnDrain) {
+        const errKey = scopedSessionKey(options.scope, sessionId);
+        this.unreportedErrors.set(errKey, error);
+      }
+      throw error;
+    }
 
     const key = scopedSessionKey(scope, sessionId);
     const slot = this.getOrCreateSlot(key);
@@ -261,68 +272,82 @@ export class SessionArchiveWorker {
 
   /** Flush every debounced and in-flight sync job (plus event-driven attachment uploads) and report any failures. */
   async drain(): Promise<void> {
-    const syncTasks: Array<{
-      key: string;
-      promise: Promise<SyncSessionOutcome>;
-      waiters: SyncSlot['debounceResolvers'];
-      slot: SyncSlot;
-    }> = [];
-    for (const [key, slot] of [...this.slots.entries()]) {
-      if (slot.debounceTimer) {
-        clearTimeout(slot.debounceTimer);
-        slot.debounceTimer = undefined;
-        const waiters = slot.debounceResolvers.splice(0);
-        const { scope, sessionId } = parseScopedKey(key);
-        const promise = this.requestSync(sessionId, { scope, reportOnDrain: true });
-        if (waiters.length > 0) {
-          void promise.then(
-            (outcome) => {
-              for (const waiter of waiters) waiter.resolve(outcome);
-            },
-            (error) => {
-              for (const waiter of waiters) waiter.reject(error);
-            },
-          );
-        }
-        syncTasks.push({ key, promise, waiters, slot });
-      } else if (slot.inFlight) {
-        slot.reportOnDrain = true;
-        syncTasks.push({ key, promise: slot.inFlight, waiters: [], slot });
-      }
-    }
-
-    const [syncResults, uploadResult] = await Promise.all([
-      Promise.allSettled(syncTasks.map((t) => t.promise)),
-      this.deps.attachmentSync.drainUploads().then(
-        () => ({ status: 'fulfilled' as const }),
-        (reason) => ({ status: 'rejected' as const, reason }),
-      ),
-    ]);
-
     const failures: unknown[] = [];
     const seenFailureKeys = new Set<string>();
-    for (let i = 0; i < syncResults.length; i++) {
-      const task = syncTasks[i];
-      const result = syncResults[i];
-      if (
-        !task.slot.inFlight &&
-        !task.slot.debounceTimer &&
-        task.slot.debounceResolvers.length === 0
-      ) {
-        if (this.slots.get(task.key) === task.slot) this.slots.delete(task.key);
+
+    for (;;) {
+      const syncTasks: Array<{
+        key: string;
+        promise: Promise<SyncSessionOutcome>;
+        slot: SyncSlot;
+      }> = [];
+      for (const [key, slot] of [...this.slots.entries()]) {
+        if (slot.debounceTimer) {
+          clearTimeout(slot.debounceTimer);
+          slot.debounceTimer = undefined;
+          const waiters = slot.debounceResolvers.splice(0);
+          const { scope, sessionId } = parseScopedKey(key);
+          const promise = this.requestSync(sessionId, {
+            scope,
+            localScopeVerified: slot.localScopeVerified,
+            reportOnDrain: true,
+          });
+          if (waiters.length > 0) {
+            void promise.then(
+              (outcome) => {
+                for (const waiter of waiters) waiter.resolve(outcome);
+              },
+              (error) => {
+                for (const waiter of waiters) waiter.reject(error);
+              },
+            );
+          }
+          syncTasks.push({ key, promise, slot });
+        } else if (slot.inFlight) {
+          slot.reportOnDrain = true;
+          syncTasks.push({ key, promise: slot.inFlight, slot });
+        }
       }
-      if (result.status === 'rejected' && !this.unreportedErrors.has(task.key)) {
-        failures.push(result.reason);
-        seenFailureKeys.add(task.key);
+
+      const [syncResults, uploadResult] = await Promise.all([
+        Promise.allSettled(syncTasks.map((t) => t.promise)),
+        this.deps.attachmentSync.drainUploads().then(
+          () => ({ status: 'fulfilled' as const }),
+          (reason) => ({ status: 'rejected' as const, reason }),
+        ),
+      ]);
+
+      for (let i = 0; i < syncResults.length; i++) {
+        const task = syncTasks[i];
+        const result = syncResults[i];
+        if (
+          !task.slot.inFlight &&
+          !task.slot.debounceTimer &&
+          task.slot.debounceResolvers.length === 0
+        ) {
+          if (this.slots.get(task.key) === task.slot) this.slots.delete(task.key);
+        }
+        if (result.status === 'rejected' && !this.unreportedErrors.has(task.key)) {
+          failures.push(result.reason);
+          seenFailureKeys.add(task.key);
+        }
       }
+
+      if (uploadResult.status === 'rejected') {
+        failures.push(uploadResult.reason);
+      }
+
+      // Continue draining if new timers or sync passes arrived while awaiting the previous batch.
+      const hasMoreWork = [...this.slots.values()].some((slot) =>
+        Boolean(slot.debounceTimer || slot.inFlight),
+      );
+      if (!hasMoreWork) break;
     }
+
     for (const [key, err] of this.unreportedErrors.entries()) {
       if (!seenFailureKeys.has(key)) failures.push(err);
     }
     this.unreportedErrors.clear();
-    if (uploadResult.status === 'rejected') {
-      failures.push(uploadResult.reason);
-    }
 
     if (failures.length === 1) throw failures[0];
     if (failures.length > 1) {
@@ -351,51 +376,54 @@ export class SessionArchiveWorker {
     sessionId: string,
     scope: StorageScope | undefined,
   ): Promise<SyncSessionOutcome> {
-    const pass = (async (): Promise<SyncSessionOutcome> => {
-      for (;;) {
-        slot.rerun = false;
-        const provenance = slot.pendingProvenance;
-        slot.pendingProvenance = 'native';
-        try {
-          const outcome = await this.executeOnce(
-            sessionId,
-            scope,
-            provenance,
-            slot.localScopeVerified,
-          );
-          if (outcome.status === 'committed' || outcome.status === 'unchanged') {
-            this.unreportedErrors.delete(key);
-          } else {
+    let pass!: Promise<SyncSessionOutcome>;
+    pass = (async (): Promise<SyncSessionOutcome> => {
+      try {
+        for (;;) {
+          slot.rerun = false;
+          const provenance = slot.pendingProvenance;
+          slot.pendingProvenance = 'native';
+          try {
+            const outcome = await this.executeOnce(
+              sessionId,
+              scope,
+              provenance,
+              slot.localScopeVerified,
+            );
+            if (outcome.status === 'committed' || outcome.status === 'unchanged') {
+              this.unreportedErrors.delete(key);
+            } else {
+              if (provenance === 'sql-seed') slot.pendingProvenance = 'sql-seed';
+              if (slot.reportOnDrain) {
+                const detail =
+                  outcome.status === 'blocked' ? `blocked (${outcome.reason})` : outcome.status;
+                this.unreportedErrors.set(
+                  key,
+                  new Error(`Archive sync did not commit for ${key}: ${detail}`),
+                );
+              }
+            }
+            if (!slot.rerun) return outcome;
+          } catch (error) {
             if (provenance === 'sql-seed') slot.pendingProvenance = 'sql-seed';
             if (slot.reportOnDrain) {
-              const detail =
-                outcome.status === 'blocked' ? `blocked (${outcome.reason})` : outcome.status;
-              this.unreportedErrors.set(
-                key,
-                new Error(`Archive sync did not commit for ${key}: ${detail}`),
-              );
+              this.unreportedErrors.set(key, error);
             }
+            // If a coalesced caller requested a rerun while this pass failed, execute the follow-up pass.
+            if (!slot.rerun) throw error;
           }
-          if (!slot.rerun) return outcome;
-        } catch (error) {
-          if (provenance === 'sql-seed') slot.pendingProvenance = 'sql-seed';
-          if (slot.reportOnDrain) {
-            this.unreportedErrors.set(key, error);
-          }
-          // If a coalesced caller requested a rerun while this pass failed, execute the follow-up pass.
-          if (!slot.rerun) throw error;
+        }
+      } finally {
+        // Clear synchronously before `pass` settles so a microtask continuation cannot
+        // observe a settled `slot.inFlight` and drop its `rerun` request.
+        if (slot.inFlight === pass) slot.inFlight = undefined;
+        if (!slot.inFlight && !slot.debounceTimer && slot.debounceResolvers.length === 0) {
+          if (this.slots.get(key) === slot) this.slots.delete(key);
         }
       }
     })();
 
     slot.inFlight = pass;
-    const cleanup = () => {
-      if (slot.inFlight === pass) slot.inFlight = undefined;
-      if (!slot.inFlight && !slot.debounceTimer && slot.debounceResolvers.length === 0) {
-        if (this.slots.get(key) === slot) this.slots.delete(key);
-      }
-    };
-    void pass.then(cleanup, cleanup);
     return pass;
   }
 
