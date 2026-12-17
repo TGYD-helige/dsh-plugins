@@ -2647,21 +2647,31 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
         },
       } as any,
     );
-    await expect(service.drainArchive()).rejects.toThrow(/destination mismatch/i);
+    const yDrainErr = await service.drainArchive().catch((e) => e);
+    expect(yDrainErr).toBeInstanceOf(AggregateError);
+    expect(
+      (yDrainErr as AggregateError).errors
+        .map(String)
+        .every((s) => /destination mismatch/i.test(s)),
+    ).toBe(true);
     expect([...transportA.objects.keys()].some((k) => k.includes(yOnlyId))).toBe(false);
 
-    // Switch resolver to dest-b -> Y's file G uploads cleanly to dest-b!
+    // Switch resolver to dest-b -> BOTH Y's file G AND Y's shared file F upload cleanly to dest-b!
     activeDest = 'dest-b';
     await service.drainArchive();
     expect([...transportB.objects.keys()].some((k) => k.includes(yOnlyId))).toBe(true);
+    expect([...transportB.objects.keys()].some((k) => k.includes(sharedId))).toBe(true);
+    expect([...transportA.objects.keys()].some((k) => k.includes(sharedId))).toBe(true);
     expect([...transportA.objects.keys()].some((k) => k.includes(yOnlyId))).toBe(false);
 
-    // 6. P2: Concurrent syncReferences joining an active transfer validates its own declared byte length.
+    // 6. P2: Concurrent & cached dedup share 1 PUT while preserving each caller's filename and validating byte length.
     const oneByte = new Uint8Array([0x41]);
     const oneByteId = sha256(oneByte);
-    const validRef = { attachmentId: oneByteId, name: 'one.txt', bytes: 1 };
-    const badRef = { attachmentId: oneByteId, name: 'one.txt', bytes: 99 };
-    await writeFile(attStore.fileHostPath(validRef)!, oneByte);
+    const firstRef = { attachmentId: oneByteId, name: 'first.txt', bytes: 1 };
+    const secondRef = { attachmentId: oneByteId, name: 'second.txt', bytes: 1 };
+    const thirdRef = { attachmentId: oneByteId, name: 'third.txt', bytes: 1 };
+    const badRef = { attachmentId: oneByteId, name: 'bad.txt', bytes: 99 };
+    await writeFile(attStore.fileHostPath(firstRef)!, oneByte);
 
     let releaseConcPut!: () => void;
     const holdConcPut = new Promise<void>((resolve) => {
@@ -2685,20 +2695,34 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
       }),
     );
     const concDest = { destinationId: 'dest-conc', transport: concTransport };
-    const pValid = concMgr.syncReferences(
+    const pFirst = concMgr.syncReferences(
       'scope-conc',
-      [{ kind: 'file', ref: validRef }],
+      [{ kind: 'file', ref: firstRef }],
       concDest,
     );
     await concPutEntered;
+    const pSecond = concMgr.syncReferences(
+      'scope-conc',
+      [{ kind: 'file', ref: secondRef }],
+      concDest,
+    );
     const pBad = concMgr.syncReferences('scope-conc', [{ kind: 'file', ref: badRef }], concDest);
     releaseConcPut();
-    const [resValid, resBad] = await Promise.allSettled([pValid, pBad]);
-    expect(resValid.status).toBe('fulfilled');
+    const [resFirst, resSecond, resBad] = await Promise.allSettled([pFirst, pSecond, pBad]);
+    expect(resFirst.status).toBe('fulfilled');
+    expect(resSecond.status).toBe('fulfilled');
     expect(resBad.status).toBe('rejected');
+    if (resFirst.status === 'fulfilled') expect(resFirst.value[0].name).toBe('first.txt');
+    if (resSecond.status === 'fulfilled') expect(resSecond.value[0].name).toBe('second.txt');
     if (resBad.status === 'rejected') {
       expect(String(resBad.reason)).toMatch(/byte length mismatch/i);
     }
+    const resThird = await concMgr.syncReferences(
+      'scope-conc',
+      [{ kind: 'file', ref: thirdRef }],
+      concDest,
+    );
+    expect(resThird[0].name).toBe('third.txt');
     expect(concTransport.putObject).toHaveBeenCalledTimes(1);
   });
 });
