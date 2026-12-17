@@ -1383,7 +1383,7 @@ describe('DatabaseBackend', () => {
         { id: 'm-effective', seq: 7 },
         { id: 'm-newer', seq: 12 },
       ],
-      verifiedToolResultCallIds: ['call-1'],
+      verifiedToolResults: [{ callId: 'call-1', result: { ok: true } }],
       verifiedCompactionCheckpoints: [
         { compactionId: 'cp-old', seq: 0 },
         { compactionId: 'cp1', seq: 6 },
@@ -1494,7 +1494,10 @@ describe('DatabaseBackend', () => {
       coveredSeq: 15,
       pruneActiveBeforeCheckpoint: { compactionId: 'cp-15', seq: 15 },
       verifiedMessageEvents: [{ id: 'msg-M', seq: 10 }],
-      verifiedToolResultCallIds: [],
+      verifiedToolResults: [
+        // Matching callId with a DIFFERENT result payload must fail closed!
+        { callId: 'unarchived-call', result: { out: 'different-archived-output' } },
+      ],
     });
     expect(unverifiedTool).toEqual({
       prunedCount: 0,
@@ -1593,7 +1596,7 @@ describe('DatabaseBackend', () => {
       expectedRevision: 2,
       coveredSeq: 15,
       verifiedMessageEvents: [{ id: 'm-same-sec', seq: 3 }],
-      verifiedToolResultCallIds: [],
+      verifiedToolResults: [],
     });
     expect(sameSecRes).toEqual({
       prunedCount: 0,

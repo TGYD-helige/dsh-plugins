@@ -19,7 +19,7 @@
  */
 
 import { deepStrictEqual } from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -1132,7 +1132,7 @@ async function backendOnlyLeg(dbProvider) {
         expectedRevision: 1,
         coveredSeq: 1,
         verifiedMessageEvents: [{ id: 'tr-model-1', seq: 1 }],
-        verifiedToolResultCallIds: [],
+        verifiedToolResults: [],
       });
       assert(
         toolRaceRes.prunedCount === 0 && toolRaceRes.skippedReason === 'divergent-rows',
@@ -1390,104 +1390,57 @@ async function backendOnlyLeg(dbProvider) {
     );
     await p1.ctx.fiber.dispose();
 
-    // Wipe ALL local state before starting Process 2.
+    const scriptPath = fileURLToPath(import.meta.url);
+    const coldEventsPath = join(s3WorkDir, 'expected-events.json');
+    writeFileSync(coldEventsPath, JSON.stringify(p1Events));
+
+    // Wipe ALL local state before spawning real Process 2 (fresh OS process).
     rmSync(sessionsRoot, { recursive: true, force: true });
     mkdirSync(sessionsRoot, { recursive: true });
     rmSync(attPath, { force: true });
 
-    // Process 2: fresh Cordis context + fresh persistence, cold restore, verify ordered history,
-    // tool result, and attachment hash, then append a new turn and archive rev 2.
-    const p2 = await bootWorker();
-    const prep2 = await p2.service.prepareSession(sessId);
-    assert(
-      prep2.state === 'restored-from-archive',
-      `Process 2 expected restored-from-archive, got ${JSON.stringify(prep2)}`,
-    );
-    const readH2 = await p2.persistence.open(sessId, 'read');
-    const restored2 = await readH2.read(0);
-    await readH2.close();
-    assert(
-      restored2.events.length === p1Events.length,
-      `Process 2 restored event count mismatch: ${restored2.events.length} !== ${p1Events.length}`,
-    );
-    assert(
-      restored2.events.some(
-        (e) => e.type === 'tool/result' && JSON.stringify(e.data).includes('tool-output-verified'),
-      ),
-      'Process 2 restored history missing tool/result payload',
-    );
-    const restoredAtt = await p2.service.ensureLocalAttachment(sessId, {
-      kind: 'file',
-      ref: attRef,
+    const coldEnv = {
+      ...process.env,
+      DSH_SIGKILL_DB_PROVIDER: dbProvider,
+      DSH_SIGKILL_DB_URL: url,
+      DSH_SIGKILL_SESSIONS_ROOT: sessionsRoot,
+      DSH_SIGKILL_SESSION_ID: sessId,
+      DSH_SIGKILL_S3_BUCKET: s3Bucket,
+      DSH_SIGKILL_S3_ACCESS_KEY_ID: s3AccessKeyId,
+      DSH_SIGKILL_S3_SECRET_ACCESS_KEY: s3SecretAccessKey,
+      DSH_COLD_ATT_ROOT: attRoot,
+      DSH_COLD_ATT_REF: JSON.stringify(attRef),
+      DSH_COLD_EVENTS_PATH: coldEventsPath,
+      DSH_COLD_EXPECTED_REV: String(sync1.revision),
+    };
+
+    // Process 2 (fresh child process): cold restore, deepStrictEqual ordered history + attachment hash,
+    // resume Session, append sw-u3, commit rev 2, and write expected p2Events.
+    const coldContinue = spawnSync(process.execPath, [scriptPath], {
+      env: { ...coldEnv, DSH_SIGKILL_PHASE: 'cold-continue' },
+      encoding: 'utf8',
     });
     assert(
-      restoredAtt.restored === true &&
-        createHash('sha256').update(readFileSync(attPath)).digest('hex') === attId,
-      `Process 2 attachment restore hash mismatch: ${JSON.stringify(restoredAtt)}`,
+      coldContinue.status === 0,
+      `Process 2 cold-continue child failed (status=${coldContinue.status}): ${coldContinue.stderr}`,
     );
 
-    const session2 = Session.fromData(await p2.ctx.sessionData.open(sessId, { mode: 'write' }), {
-      mode: 'resume',
-    });
-    // Emit any lifecycle marker appended by Session.fromData (e.g. session/end-seed at seq 12)
-    // so PersistedSessionData persists it contiguously before the next user turn.
-    for (const ev of session2.snapshotEvents().slice(restored2.events.length)) {
-      await p2.ctx.events.parallel('session/event', session2, ev);
-    }
-    await appendAndEmit(
-      p2,
-      session2,
-      'user/message',
-      {
-        id: 'sw-u3',
-        role: 'user',
-        content: [{ type: 'text', text: 'turn 2 after cold restore' }],
-        source: { kind: 'user' },
-      },
-      { surfaceOp: 'append' },
-    );
-    await p2.persistence.flush(sessId);
-    await p2.ctx.events.parallel('session/flush', session2);
-    const p2Events = session2.snapshotEvents();
-
-    const sync2 = await p2.service.requestSync(sessId, { localScopeVerified: true });
-    assert(
-      sync2.status === 'committed' && sync2.revision === sync1.revision + 1,
-      `Process 2 S3 archive sync rev 2 failed: ${JSON.stringify(sync2)}`,
-    );
-    await session2.data.close();
-    await p2.ctx.fiber.dispose();
-
-    // Wipe local state a second time and cold-restore in Process 3 to assert exactly-once history.
+    // Wipe ALL local state a second time before spawning real Process 3 (fresh OS process).
     rmSync(sessionsRoot, { recursive: true, force: true });
     mkdirSync(sessionsRoot, { recursive: true });
+    rmSync(attPath, { force: true });
 
-    const p3 = await bootWorker();
-    const prep3 = await p3.service.prepareSession(sessId);
+    // Process 3 (fresh child process): second cold restore, deepStrictEqual full ordered history
+    // against p2Events (proving zero reordering/replacement, tool result, attachment hash, and exactly-once sw-u3).
+    const coldVerify = spawnSync(process.execPath, [scriptPath], {
+      env: { ...coldEnv, DSH_SIGKILL_PHASE: 'cold-verify' },
+      encoding: 'utf8',
+    });
     assert(
-      prep3.state === 'restored-from-archive',
-      `Process 3 expected restored-from-archive, got ${JSON.stringify(prep3)}`,
+      coldVerify.status === 0,
+      `Process 3 cold-verify child failed (status=${coldVerify.status}): ${coldVerify.stderr}`,
     );
-    const readH3 = await p3.persistence.open(sessId, 'read');
-    const restored3 = await readH3.read(0);
-    await readH3.close();
-    const expectedTotal = p2Events.length;
-    assert(
-      restored3.events.length === expectedTotal,
-      `Process 3 exactly-once count mismatch: ${restored3.events.length} !== ${expectedTotal}`,
-    );
-    const seqs3 = restored3.events.map((e) => e.seq);
-    assert(
-      seqs3.every((s, idx) => s === idx),
-      `Process 3 restored seqs are not strictly monotonic 0..N-1: ${JSON.stringify(seqs3)}`,
-    );
-    assert(
-      restored3.events.filter((e) => e.type === 'user/message' && e.data?.id === 'sw-u3').length ===
-        1,
-      'Process 3 missing or duplicated sw-u3 turn',
-    );
-    await p3.ctx.fiber.dispose();
-    console.log(`${dbProvider} + S3 in-process 3-Context cold-restore & continuation E2E passed`);
+    console.log(`${dbProvider} + S3 cross-process cold-restore & continuation E2E passed`);
 
     // Real abrupt process crash (SIGKILL) recovery test:
     // Child process 1 commits revision 1 to S3 + SQL and terminates via SIGKILL before pruning;
@@ -1495,7 +1448,6 @@ async function backendOnlyLeg(dbProvider) {
     const sigkillSessionsRoot = join(s3WorkDir, 'sigkill-sessions');
     mkdirSync(sigkillSessionsRoot, { recursive: true });
     const sigkillSessId = 'sess-s3-sigkill-e2e';
-    const scriptPath = fileURLToPath(import.meta.url);
     const childEnv = {
       ...process.env,
       DSH_SIGKILL_DB_PROVIDER: dbProvider,
@@ -1605,24 +1557,79 @@ async function backendOnlyLeg(dbProvider) {
       `pre-upload prepare-gap child failed (status=${preUploadGap.status}): ${preUploadGap.stderr}`,
     );
 
-    // Loss window 2: SIGKILL DURING subsequent rev-2 transfer -> wipe local state -> fresh process
-    // with expectedMinSeq=2 detects a gap (does NOT silently fork from stale rev 1), rev 1 manifest
-    // and watermark stay unchanged, and unarchived SQL row stays intact.
+    // Loss window 2: SIGKILL DURING an observed in-flight HTTP PUT for rev 2 (via loopback proxy
+    // that waits for the first real PUT body chunk while holding completion) -> wipe local state ->
+    // fresh process with expectedMinSeq=2 detects a gap, rev 1 manifest & watermark stay unchanged.
+    const { createServer, request: httpRequest } = await import('node:http');
     const midTransferRoot = join(s3WorkDir, 'sigkill-midtransfer');
     mkdirSync(midTransferRoot, { recursive: true });
     const midTransferSessId = 'sess-s3-sigkill-midtransfer';
+    const upstreamS3 = new URL(process.env.DSH_S3_ENDPOINT);
+    let inFlightPutBarrierReached = false;
+    let midChild = null;
+    const heldResponses = [];
+    const proxy = createServer((req, res) => {
+      if (req.method === 'PUT' && req.url?.includes('/rev-2-')) {
+        heldResponses.push(res);
+        req.once('data', () => {
+          inFlightPutBarrierReached = true;
+          midChild?.kill('SIGKILL');
+        });
+        return;
+      }
+      const upstreamReq = httpRequest(
+        {
+          hostname: upstreamS3.hostname,
+          port: upstreamS3.port,
+          path: req.url,
+          method: req.method,
+          headers: req.headers,
+        },
+        (upstreamRes) => {
+          res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
+          upstreamRes.pipe(res);
+        },
+      );
+      upstreamReq.on('error', (err) => {
+        if (!res.headersSent) res.writeHead(502);
+        res.end(String(err));
+      });
+      req.pipe(upstreamReq);
+    });
+    await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+    const proxyEndpoint = `http://127.0.0.1:${proxy.address().port}`;
     const midTransferEnv = {
       ...childEnv,
+      DSH_S3_ENDPOINT: proxyEndpoint,
       DSH_SIGKILL_SESSIONS_ROOT: midTransferRoot,
       DSH_SIGKILL_SESSION_ID: midTransferSessId,
     };
-    const midTransferCrash = spawnSync(process.execPath, [scriptPath], {
-      env: { ...midTransferEnv, DSH_SIGKILL_PHASE: 'crash-during-transfer' },
-      encoding: 'utf8',
-    });
+    let midTransferStderr = '';
+    let midTransferSignal = null;
+    let midTransferStatus = null;
+    try {
+      await new Promise((resolve, reject) => {
+        midChild = spawn(process.execPath, [scriptPath], {
+          env: { ...midTransferEnv, DSH_SIGKILL_PHASE: 'crash-during-transfer' },
+          stdio: ['ignore', 'ignore', 'pipe'],
+        });
+        midChild.stderr.on('data', (chunk) => {
+          midTransferStderr += chunk.toString();
+        });
+        midChild.on('error', reject);
+        midChild.on('exit', (code, signal) => {
+          midTransferStatus = code;
+          midTransferSignal = signal;
+          resolve();
+        });
+      });
+    } finally {
+      for (const r of heldResponses) r.destroy();
+      await new Promise((resolve) => proxy.close(resolve));
+    }
     assert(
-      midTransferCrash.signal === 'SIGKILL',
-      `expected mid-transfer child to die via SIGKILL, got status=${midTransferCrash.status} signal=${midTransferCrash.signal} stderr=${midTransferCrash.stderr}`,
+      inFlightPutBarrierReached && midTransferSignal === 'SIGKILL',
+      `expected in-flight rev-2 PUT barrier + SIGKILL, got barrier=${inFlightPutBarrierReached} status=${midTransferStatus} signal=${midTransferSignal} stderr=${midTransferStderr}`,
     );
     const manifestMidTransfer = await backend.readArchive('sigkill-scope', midTransferSessId);
     assert(
@@ -1645,7 +1652,9 @@ async function backendOnlyLeg(dbProvider) {
     mkdirSync(midTransferRoot, { recursive: true });
     const midTransferGap = spawnSync(process.execPath, [scriptPath], {
       env: {
-        ...midTransferEnv,
+        ...childEnv,
+        DSH_SIGKILL_SESSIONS_ROOT: midTransferRoot,
+        DSH_SIGKILL_SESSION_ID: midTransferSessId,
         DSH_SIGKILL_PHASE: 'prepare-gap',
         DSH_SIGKILL_EXPECTED_MIN_SEQ: '2',
       },
@@ -1685,6 +1694,106 @@ async function runSigkillChildPhase(phase) {
 
   const sessionsRoot = process.env.DSH_SIGKILL_SESSIONS_ROOT;
   const sessId = SessionId(process.env.DSH_SIGKILL_SESSION_ID);
+
+  if (phase === 'cold-continue' || phase === 'cold-verify') {
+    const { createHash } = await import('node:crypto');
+    const attRoot = process.env.DSH_COLD_ATT_ROOT;
+    const attRef = JSON.parse(process.env.DSH_COLD_ATT_REF);
+    const attPath = join(attRoot, 'attachments', 'v1', 'files', attRef.attachmentId);
+    const attStore = {
+      imageHostPath: (ref) => join(attRoot, 'attachments', 'v1', 'images', ref.attachmentId),
+      fileHostPath: (ref) => join(attRoot, 'attachments', 'v1', 'files', ref.attachmentId),
+      readImage: async () => {
+        throw new Error('unexpected image read');
+      },
+      readFileStream: async function* (ref) {
+        yield new Uint8Array(
+          readFileSync(join(attRoot, 'attachments', 'v1', 'files', ref.attachmentId)),
+        );
+      },
+    };
+    const ctx = new Context();
+    if (phase === 'cold-continue') new PersistedSessionDataService(ctx);
+    await jsonl.apply(ctx, { root: sessionsRoot, compression: 'none' });
+    ctx.provide('attachments', attStore);
+    apply(ctx, {
+      enabled: true,
+      database: {
+        enabled: true,
+        provider: process.env.DSH_SIGKILL_DB_PROVIDER,
+        url: process.env.DSH_SIGKILL_DB_URL,
+      },
+      archive: {
+        enabled: true,
+        provider: 's3',
+        persistenceRoot: sessionsRoot,
+        s3: {
+          endpoint: process.env.DSH_S3_ENDPOINT,
+          region: 'us-east-1',
+          bucket: process.env.DSH_SIGKILL_S3_BUCKET,
+          prefix: 'ci-e2e/',
+          forcePathStyle: true,
+          accessKeyId: process.env.DSH_SIGKILL_S3_ACCESS_KEY_ID,
+          secretAccessKey: process.env.DSH_SIGKILL_S3_SECRET_ACCESS_KEY,
+        },
+        retention: { pruneArchivedMessages: true },
+      },
+    });
+    const service = ctx.get('dshStorage');
+    const persistence = ctx.get('sessionPersistence');
+    const prep = await service.prepareSession(sessId);
+    assert(
+      prep.state === 'restored-from-archive',
+      `${phase} expected restored-from-archive, got ${JSON.stringify(prep)}`,
+    );
+    const readH = await persistence.open(sessId, 'read');
+    const restored = await readH.read(0);
+    await readH.close();
+    const expectedEvents = JSON.parse(readFileSync(process.env.DSH_COLD_EVENTS_PATH, 'utf8'));
+    deepStrictEqual(restored.events, expectedEvents);
+    const restoredAtt = await service.ensureLocalAttachment(sessId, {
+      kind: 'file',
+      ref: attRef,
+    });
+    assert(
+      restoredAtt.restored === true &&
+        createHash('sha256').update(readFileSync(attPath)).digest('hex') === attRef.attachmentId,
+      `${phase} attachment restore hash mismatch: ${JSON.stringify(restoredAtt)}`,
+    );
+    if (phase === 'cold-continue') {
+      const session2 = Session.fromData(await ctx.sessionData.open(sessId, { mode: 'write' }), {
+        mode: 'resume',
+      });
+      for (const ev of session2.snapshotEvents().slice(restored.events.length)) {
+        await ctx.events.parallel('session/event', session2, ev);
+      }
+      const u3 = session2.append(
+        'user/message',
+        {
+          id: 'sw-u3',
+          role: 'user',
+          content: [{ type: 'text', text: 'turn 2 after cold restore' }],
+          source: { kind: 'user' },
+        },
+        { surfaceOp: 'append' },
+      );
+      await ctx.events.parallel('session/event', session2, u3);
+      await persistence.flush(sessId);
+      await ctx.events.parallel('session/flush', session2);
+      const p2Events = session2.snapshotEvents();
+      const sync2 = await service.requestSync(sessId, { localScopeVerified: true });
+      const prevRev = Number(process.env.DSH_COLD_EXPECTED_REV);
+      assert(
+        sync2.status === 'committed' && sync2.revision === prevRev + 1,
+        `cold-continue sync rev 2 failed: ${JSON.stringify(sync2)}`,
+      );
+      writeFileSync(process.env.DSH_COLD_EVENTS_PATH, JSON.stringify(p2Events));
+      await session2.data.close();
+    }
+    await ctx.fiber.dispose();
+    return;
+  }
+
   const db = new DatabaseBackend({
     provider: process.env.DSH_SIGKILL_DB_PROVIDER,
     url: process.env.DSH_SIGKILL_DB_URL,
@@ -1706,7 +1815,7 @@ async function runSigkillChildPhase(phase) {
     accessKeyId: process.env.DSH_SIGKILL_S3_ACCESS_KEY_ID,
     secretAccessKey: process.env.DSH_SIGKILL_S3_SECRET_ACCESS_KEY,
   });
-  let killNextPut = phase === 'crash-before-first-upload';
+  const killNextPut = phase === 'crash-before-first-upload';
   const origPutObject = s3Transport.putObject.bind(s3Transport);
   s3Transport.putObject = async (params) => {
     if (killNextPut) {
@@ -1806,7 +1915,7 @@ async function runSigkillChildPhase(phase) {
     );
     await persistence.flush(sessId);
     await ctx.events.parallel('session/flush', session);
-    killNextPut = true;
+    // Proxy observes the first HTTP PUT body chunk for rev-2 and SIGKILLs this process in-flight.
     await service.requestSync(sessId, { scope: 'sigkill-scope', localScopeVerified: true });
     return;
   }

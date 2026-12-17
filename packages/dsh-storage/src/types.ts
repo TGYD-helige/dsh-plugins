@@ -131,6 +131,13 @@ export interface VerifiedCompactionCheckpoint {
   readonly seq: number;
 }
 
+/** Verified projected tool result payload present in a committed native archive object. */
+export interface VerifiedToolResult {
+  readonly callId: string;
+  readonly result: unknown;
+  readonly error?: { readonly name?: unknown; readonly code?: unknown };
+}
+
 /** Input for bounded, CAS-guarded SQL pruning of verified archived message rows. */
 export interface PruneArchivedMessagesInput {
   readonly scope: string;
@@ -152,11 +159,11 @@ export interface PruneArchivedMessagesInput {
    */
   readonly verifiedMessageEvents: ReadonlyArray<{ readonly id: string; readonly seq: number }>;
   /**
-   * Tool call IDs whose `tool/result` events are verified to exist in the committed native
-   * archive object. Any candidate `model` row containing a persisted tool result not in this set
-   * fails closed without deletion.
+   * Projected tool results verified to exist in the committed native archive object.
+   * Any candidate `model` row containing a persisted tool result/error that does not match
+   * this set (or has an ambiguous duplicate call ID) fails closed without deletion.
    */
-  readonly verifiedToolResultCallIds?: ReadonlyArray<string>;
+  readonly verifiedToolResults?: ReadonlyArray<VerifiedToolResult>;
   /**
    * Verified `compaction/end` checkpoints present in the committed native archive object.
    * Linked (`historyId != null`) `utility_compressor` rows must match this set to be pruned.

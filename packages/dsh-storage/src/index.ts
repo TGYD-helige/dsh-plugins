@@ -77,6 +77,7 @@ import type {
   StorageBackendLease,
   StorageScope,
   VerifiedCompactionCheckpoint,
+  VerifiedToolResult,
 } from './types.js';
 
 export type {
@@ -114,6 +115,7 @@ export type {
   SyncSessionOutcome,
   TypedAttachmentRef,
   VerifiedCompactionCheckpoint,
+  VerifiedToolResult,
 };
 
 declare module '@deepseek-ai/cordis' {
@@ -642,10 +644,12 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       toolBatches.delete(scopedKey);
       // Join the same per-(scope, session) chain as event writes, then discard the old
       // in-memory rollup only after the database transaction commits.
+      let leasedTargetId = options?.expectedTargetId;
       const archived = (chains.get(scopedKey) ?? Promise.resolve()).then(() =>
         router.withBackend(
           scope,
-          async (backend) => {
+          async (backend, targetId) => {
+            leasedTargetId = targetId ?? leasedTargetId;
             const accum = sessions.get(scopedKey);
             if (accum && !accum.metadata[ARCHIVE_IN_PROGRESS]) {
               // Freeze inside the session queue: all earlier events have now
@@ -681,7 +685,8 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
                   .requestSync(sessionId, {
                     scope,
                     reportOnDrain: true,
-                    forcePrune: pruneRequested,
+                    forcePrune: pruneRequested && (!router.isDynamic || Boolean(leasedTargetId)),
+                    expectedTargetId: leasedTargetId,
                   })
                   .then(() => {})
                   .catch((error) => console.error('[dsh-storage] archive sync error:', error));

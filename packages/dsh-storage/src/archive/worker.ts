@@ -19,13 +19,14 @@ import { readFile } from 'node:fs/promises';
 import { basename, isAbsolute, relative, resolve } from 'node:path';
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence';
 import { type BackendRouter, normalizeScope, scopedSessionKey } from '../backend-router.js';
-import { toolResultCallId } from '../projector.js';
+import { projectToolResultPayload } from '../projector.js';
 import type {
   ArchivedAttachmentEntry,
   PruneArchivedMessagesInput,
   PruneArchivedMessagesResult,
   StorageScope,
   VerifiedCompactionCheckpoint,
+  VerifiedToolResult,
 } from '../types.js';
 import {
   type AttachmentSyncManager,
@@ -513,6 +514,12 @@ export class SessionArchiveWorker {
           slot.forcePrune = false;
           const expectedTargetId = slot.expectedTargetId;
           slot.expectedTargetId = undefined;
+          let resolvedTargetId = expectedTargetId;
+          const onTargetResolved = (id: string | undefined) => {
+            if (id) resolvedTargetId = id;
+          };
+          const retryForcePrune = (targetId: string | undefined): boolean =>
+            forcePrune && (!this.deps.backendRouter.isDynamic || Boolean(targetId));
           try {
             const outcome = await this.executeOnce(
               sessionId,
@@ -521,6 +528,7 @@ export class SessionArchiveWorker {
               slot.localScopeVerified,
               forcePrune,
               expectedTargetId,
+              onTargetResolved,
             );
             if (outcome.status === 'committed' || outcome.status === 'unchanged') {
               const existingFailed = this.failedSyncs.get(key);
@@ -528,9 +536,11 @@ export class SessionArchiveWorker {
                 this.failedSyncs.delete(key);
               }
             } else {
+              const retryTargetId = resolvedTargetId ?? expectedTargetId;
+              const keepForcePrune = retryForcePrune(retryTargetId);
               if (provenance === 'sql-seed') slot.pendingProvenance = 'sql-seed';
-              if (forcePrune) slot.forcePrune = true;
-              if (expectedTargetId) slot.expectedTargetId ??= expectedTargetId;
+              if (keepForcePrune) slot.forcePrune = true;
+              if (retryTargetId) slot.expectedTargetId ??= retryTargetId;
               if (slot.reportOnDrain) {
                 const detail =
                   outcome.status === 'blocked' ? `blocked (${outcome.reason})` : outcome.status;
@@ -539,8 +549,8 @@ export class SessionArchiveWorker {
                   sessionId,
                   localScopeVerified: slot.localScopeVerified,
                   provenance,
-                  forcePrune,
-                  expectedTargetId,
+                  forcePrune: keepForcePrune,
+                  expectedTargetId: retryTargetId,
                   error: new Error(`Archive sync did not commit for ${key}: ${detail}`),
                   unreported: true,
                 });
@@ -548,17 +558,19 @@ export class SessionArchiveWorker {
             }
             if (!slot.rerun) return outcome;
           } catch (error) {
+            const retryTargetId = resolvedTargetId ?? expectedTargetId;
+            const keepForcePrune = retryForcePrune(retryTargetId);
             if (provenance === 'sql-seed') slot.pendingProvenance = 'sql-seed';
-            if (forcePrune) slot.forcePrune = true;
-            if (expectedTargetId) slot.expectedTargetId ??= expectedTargetId;
+            if (keepForcePrune) slot.forcePrune = true;
+            if (retryTargetId) slot.expectedTargetId ??= retryTargetId;
             if (slot.reportOnDrain) {
               this.failedSyncs.set(key, {
                 scope,
                 sessionId,
                 localScopeVerified: slot.localScopeVerified,
                 provenance,
-                forcePrune,
-                expectedTargetId,
+                forcePrune: keepForcePrune,
+                expectedTargetId: retryTargetId,
                 error,
                 unreported: true,
               });
@@ -588,6 +600,7 @@ export class SessionArchiveWorker {
     localScopeVerified: boolean,
     forcePrune: boolean,
     expectedTargetId?: string,
+    onTargetResolved?: (targetId: string | undefined) => void,
     signal?: AbortSignal,
   ): Promise<SyncSessionOutcome> {
     const persistence = this.deps.getPersistence();
@@ -657,7 +670,7 @@ export class SessionArchiveWorker {
     let coveredSeq = -1;
     let latestCompactionCheckpoint: VerifiedCompactionCheckpoint | null = null;
     let verifiedMessageEvents: Array<{ readonly id: string; readonly seq: number }> = [];
-    let verifiedToolResultCallIds: string[] = [];
+    let verifiedToolResults: VerifiedToolResult[] = [];
     let verifiedCompactionCheckpoints: VerifiedCompactionCheckpoint[] = [];
     let attachmentRefs: TypedAttachmentRef[] = [];
     let stableSnapshot = snapshot;
@@ -682,7 +695,7 @@ export class SessionArchiveWorker {
         coveredSeq = inspected.coveredSeq;
         latestCompactionCheckpoint = inspected.latestCompactionCheckpoint;
         verifiedMessageEvents = inspected.verifiedMessageEvents;
-        verifiedToolResultCallIds = inspected.verifiedToolResultCallIds;
+        verifiedToolResults = inspected.verifiedToolResults;
         verifiedCompactionCheckpoints = inspected.verifiedCompactionCheckpoints;
         attachmentRefs = inspected.attachmentRefs;
         stableSnapshot = after;
@@ -863,7 +876,7 @@ export class SessionArchiveWorker {
           coveredSeq: targetCoveredSeq,
           pruneActiveBeforeCheckpoint: latestCompactionCheckpoint,
           verifiedMessageEvents,
-          verifiedToolResultCallIds,
+          verifiedToolResults,
           verifiedCompactionCheckpoints,
         });
         if (
@@ -936,6 +949,7 @@ export class SessionArchiveWorker {
     const readPhase = await this.deps.backendRouter.withBackend(
       scope,
       async (backend, targetId) => {
+        onTargetResolved?.(targetId);
         if (!backend.readArchive || !backend.commitArchiveRevision) {
           throw new Error('Storage backend does not support archive manifest operations');
         }
@@ -998,7 +1012,7 @@ export class SessionArchiveWorker {
     coveredSeq: number;
     latestCompactionCheckpoint: VerifiedCompactionCheckpoint | null;
     verifiedMessageEvents: Array<{ readonly id: string; readonly seq: number }>;
-    verifiedToolResultCallIds: string[];
+    verifiedToolResults: VerifiedToolResult[];
     verifiedCompactionCheckpoints: VerifiedCompactionCheckpoint[];
     attachmentRefs: TypedAttachmentRef[];
   }> {
@@ -1009,7 +1023,7 @@ export class SessionArchiveWorker {
       let coveredSeq = -1;
       let latestCompactionCheckpoint: VerifiedCompactionCheckpoint | null = null;
       const verifiedMessageEvents: Array<{ readonly id: string; readonly seq: number }> = [];
-      const verifiedToolCallSet = new Set<string>();
+      const verifiedToolResults: VerifiedToolResult[] = [];
       const verifiedCompactionCheckpoints: VerifiedCompactionCheckpoint[] = [];
       for (const rawEvent of events) {
         const event = rawEvent as any;
@@ -1037,8 +1051,8 @@ export class SessionArchiveWorker {
               latestCompactionCheckpoint = checkpoint;
             }
           } else if (event.type === 'tool/result') {
-            const callId = toolResultCallId(event);
-            if (callId) verifiedToolCallSet.add(callId);
+            const projected = projectToolResultPayload(event);
+            if (projected) verifiedToolResults.push(projected);
           }
         }
       }
@@ -1046,7 +1060,7 @@ export class SessionArchiveWorker {
         coveredSeq,
         latestCompactionCheckpoint,
         verifiedMessageEvents,
-        verifiedToolResultCallIds: [...verifiedToolCallSet],
+        verifiedToolResults,
         verifiedCompactionCheckpoints,
         attachmentRefs: collectAttachmentRefs(events),
       };

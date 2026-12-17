@@ -2928,7 +2928,7 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
         { id: 'u1', seq: 1 },
         { id: 'u2', seq: 6 },
       ],
-      verifiedToolResultCallIds: [],
+      verifiedToolResults: [],
       verifiedCompactionCheckpoints: [{ compactionId: 'cmp-1', seq: 4 }],
     });
     expect(backend.archives.get(`scope-p\0${sessId}`)?.cleanupWatermark).toBe(6);
@@ -3072,5 +3072,30 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
     activeTargetId = 'db-target-b';
     await expect(service.drainArchive()).rejects.toThrow(/target mismatch/i);
     expect(backend.pruneArchivedMessages).toHaveBeenCalledTimes(pruneCallsBeforeSwitch);
+
+    // Exceptional rollover cleanup failure on backend A: switching resolver to separate backend B
+    // inside A's thrown pruneArchivedMessages MUST pin retry to A and NEVER call B.pruneArchivedMessages.
+    const backendB = createArchiveMemoryBackend('rollover-db-b');
+    backendB.archives.set(`scope-r\0${sessId}`, {
+      ...backend.archives.get(`scope-r\0${sessId}`)!,
+      cleanupWatermark: null,
+    });
+    const origLease = (ctx.get('dshStorageResolver') as any).leaseBackend;
+    (ctx.get('dshStorageResolver') as any).leaseBackend = async () =>
+      activeTargetId === 'db-target-a'
+        ? { backend, targetId: 'db-target-a', release: () => {} }
+        : { backend: backendB, targetId: 'db-target-b', release: () => {} };
+    try {
+      activeTargetId = 'db-target-a';
+      backend.pruneArchivedMessages.mockImplementationOnce(async () => {
+        activeTargetId = 'db-target-b';
+        throw new Error('backend A prune crashed');
+      });
+      await service.archiveSession(sessId, { scope: 'scope-r', expectedTargetId: 'db-target-a' });
+      await expect(service.drainArchive()).rejects.toThrow(/target mismatch/i);
+      expect(backendB.pruneArchivedMessages).not.toHaveBeenCalled();
+    } finally {
+      (ctx.get('dshStorageResolver') as any).leaseBackend = origLease;
+    }
   });
 });

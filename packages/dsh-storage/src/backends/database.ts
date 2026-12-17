@@ -46,8 +46,24 @@ interface PruneContext {
   readonly pruneActiveBeforeCheckpoint: VerifiedCompactionCheckpoint | null;
   readonly hasVerifiedCheckpoint: boolean;
   readonly verifiedById: Map<string, number>;
-  readonly verifiedToolCalls: Set<string>;
+  readonly verifiedToolResults: Map<string, string>;
   readonly verifiedCheckpoints: Map<string, number>;
+}
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(',')}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(',')}}`;
+}
+
+function toolResultDigest(result: unknown, error: unknown): string {
+  return canonicalJson({
+    result,
+    ...(error !== undefined ? { error } : {}),
+  });
 }
 
 class PruneRollbackError extends Error {}
@@ -927,7 +943,20 @@ export class DatabaseBackend implements StorageBackend {
       pruneActiveBeforeCheckpoint: cp,
       hasVerifiedCheckpoint,
       verifiedById: new Map(input.verifiedMessageEvents.map((ev) => [ev.id, ev.seq])),
-      verifiedToolCalls: new Set(input.verifiedToolResultCallIds ?? []),
+      verifiedToolResults: (() => {
+        const map = new Map<string, string | null>();
+        for (const item of input.verifiedToolResults ?? []) {
+          const digest = toolResultDigest(item.result, item.error);
+          const prev = map.get(item.callId);
+          if (prev === undefined) map.set(item.callId, digest);
+          else if (prev !== digest) map.set(item.callId, null);
+        }
+        const unique = new Map<string, string>();
+        for (const [k, v] of map) {
+          if (v !== null) unique.set(k, v);
+        }
+        return unique;
+      })(),
       verifiedCheckpoints: new Map(
         (input.verifiedCompactionCheckpoints ?? []).map((item) => [item.compactionId, item.seq]),
       ),
@@ -1029,7 +1058,14 @@ export class DatabaseBackend implements StorageBackend {
             typeof call === 'object' &&
             (call.result !== undefined || call.error !== undefined)
           ) {
-            if (typeof call.id !== 'string' || !ctx.verifiedToolCalls.has(call.id)) {
+            if (typeof call.id !== 'string') {
+              return { kind: 'divergent' };
+            }
+            const expectedDigest = ctx.verifiedToolResults.get(call.id);
+            if (
+              expectedDigest === undefined ||
+              toolResultDigest(call.result, call.error) !== expectedDigest
+            ) {
               return { kind: 'divergent' };
             }
           }
