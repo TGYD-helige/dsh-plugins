@@ -1156,7 +1156,6 @@ async function backendOnlyLeg(dbProvider) {
     );
 
     const p1Events = session1.snapshotEvents();
-    await session1.data.flush();
     await p1.persistence.flush(sessId);
     await p1.ctx.events.parallel('session/flush', session1);
 
@@ -1230,6 +1229,11 @@ async function backendOnlyLeg(dbProvider) {
     const session2 = Session.fromData(await p2.ctx.sessionData.open(sessId, { mode: 'write' }), {
       mode: 'resume',
     });
+    // Emit any lifecycle marker appended by Session.fromData (e.g. session/end-seed at seq 12)
+    // so PersistedSessionData persists it contiguously before the next user turn.
+    for (const ev of session2.snapshotEvents().slice(restored2.events.length)) {
+      await p2.ctx.events.parallel('session/event', session2, ev);
+    }
     await appendAndEmit(
       p2,
       session2,
@@ -1242,7 +1246,6 @@ async function backendOnlyLeg(dbProvider) {
       },
       { surfaceOp: 'append' },
     );
-    await session2.data.flush();
     await p2.persistence.flush(sessId);
     await p2.ctx.events.parallel('session/flush', session2);
     const p2Events = session2.snapshotEvents();
