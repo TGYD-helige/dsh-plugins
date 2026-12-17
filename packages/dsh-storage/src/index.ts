@@ -21,10 +21,37 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-session';
 import Schema from '@deepseek-ai/schemastery';
+import { BackendRouter, normalizeScope, scopedSessionKey } from './backend-router.js';
 import { DatabaseBackend, type DatabaseProvider } from './backends/database.js';
 import { compressionSnapshot } from './compaction.js';
 import { mergeToolResult, projectEvent, toolResultCallId, usageSampleOf } from './projector.js';
-import type { MessageRow, SessionRow, StorageBackend } from './types.js';
+import { SessionScopeRegistry } from './scope-registry.js';
+import type {
+  DshStorageResolverService,
+  MessageRow,
+  ScopedOperationOptions,
+  SessionRow,
+  StorageBackend,
+  StorageBackendLease,
+  StorageScope,
+} from './types.js';
+
+export type {
+  DshStorageResolverService,
+  MessageRow,
+  ScopedOperationOptions,
+  SessionRow,
+  StorageBackend,
+  StorageBackendLease,
+  StorageScope,
+};
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    dshStorage?: DshStorageService;
+    dshStorageResolver?: DshStorageResolverService;
+  }
+}
 
 export const name = 'dsh-storage';
 
@@ -48,9 +75,20 @@ export interface StoragePluginConfig {
   database: { enabled: boolean; provider: DatabaseProvider; url: string };
 }
 
-/** Explicit write API for a consumer's session-clear flow. */
+/** Explicit service API for scope binding and session-clear archival. */
 export interface DshStorageService {
-  archiveSession(sessionId: string): Promise<string | null>;
+  /**
+   * Bind an opaque, stable storage scope to an authorized live Session before
+   * its first event. Returns an unbind function.
+   */
+  bindSession(session: object, scope: StorageScope): () => void;
+  /** Inspect the scope currently bound to a live Session, if any. */
+  getSessionScope(session: object): StorageScope | undefined;
+  /**
+   * Archive active messages for a session.
+   * In dynamic mode, `options.scope` is required (fails closed if omitted).
+   */
+  archiveSession(sessionId: string, options?: ScopedOperationOptions): Promise<string | null>;
 }
 
 /** Per-session live rollup used to maintain the session row. */
@@ -70,6 +108,12 @@ interface SessionAccum {
    * other writers' fields survive).
    */
   usageSample?: { key: string; input: number; output: number };
+  /**
+   * Logical database target that supplied this cached rollup (dynamic mode).
+   * If a subsequent lease points to a different targetId, cached totals and
+   * tool-call mappings are discarded and re-seeded from the new database.
+   */
+  targetId?: string;
 }
 
 /** Metadata key for our usage bookkeeping — namespaced so other writers' fields never collide with it. */
@@ -98,42 +142,69 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
   // durability checkpoint. The type-only import above registers the event
   // names; handler params stay `any` because storage also mirrors
   // plugin-owned event types (e.g. session/title) it does not depend on.
-  if (!config.enabled || !config.database.enabled || !config.database.url) return;
+  if (!config.enabled) return;
 
-  const backends: StorageBackend[] = [
-    new DatabaseBackend({
-      provider: config.database.provider,
-      url: config.database.url,
-    }),
-  ];
+  const resolver = ctx.get('dshStorageResolver') as DshStorageResolverService | undefined;
+  const hasFixedDatabase = Boolean(config.database.enabled && config.database.url);
+  if (!resolver && !hasFixedDatabase) return;
 
+  // Row writes are fire-and-forget during the run, but tracked so the
+  // session/flush checkpoint and shutdown can drain them — a one-shot
+  // (headless) run would otherwise lose the tail events to process exit.
+  const pending = new Set<Promise<void>>();
+
+  function track(task: Promise<void>): Promise<void> {
+    pending.add(task);
+    void task.then(
+      () => pending.delete(task),
+      () => pending.delete(task),
+    );
+    return task;
+  }
+
+  const router = new BackendRouter({
+    resolver,
+    fixedBackend: resolver
+      ? undefined
+      : new DatabaseBackend({
+          provider: config.database.provider,
+          url: config.database.url,
+        }),
+    track,
+  });
+
+  // All per-session state is keyed by (scope, sessionId) so distinct scopes with
+  // overlapping session or tool IDs never share rollups, caches, batches, or queues.
   const sessions = new Map<string, SessionAccum>();
   const toolCallMessages = new Map<string, Map<string, string>>();
   const TOOL_CALL_CACHE_LIMIT = 1000;
+  const scopeRegistry = new SessionScopeRegistry(router.isDynamic, resolver);
 
-  function rememberToolCalls(sessionId: string, row: MessageRow | null): void {
+  function rememberToolCalls(scopedKey: string, row: MessageRow | null): void {
     if (row?.type !== 'model' || !Array.isArray(row.toolCalls)) return;
     for (const call of row.toolCalls) {
       if (typeof call?.id !== 'string') continue;
-      const calls = toolCallMessages.get(sessionId) ?? new Map<string, string>();
+      const calls = toolCallMessages.get(scopedKey) ?? new Map<string, string>();
       // Bound each session's cache; Map iteration evicts the oldest insertion first.
       if (!calls.has(call.id) && calls.size >= TOOL_CALL_CACHE_LIMIT) {
         const oldest = calls.keys().next().value;
         if (oldest !== undefined) calls.delete(oldest);
       }
       calls.set(call.id, row.id);
-      toolCallMessages.set(sessionId, calls);
+      toolCallMessages.set(scopedKey, calls);
     }
   }
 
   async function readToolResultRows(
+    backend: StorageBackend,
+    scopedKey: string,
     session: any,
     sessionId: string,
     event: any,
   ): Promise<MessageRow[]> {
     const callId = toolResultCallId(event);
     if (!callId) return [];
-    let messageId = toolCallMessages.get(sessionId)?.get(callId);
+    let messageId = toolCallMessages.get(scopedKey)?.get(callId);
     if (!messageId && typeof session?.deriveMessages === 'function') {
       const messages = session.deriveMessages();
       for (let index = messages.length - 1; index >= 0; index--) {
@@ -150,7 +221,7 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       }
     }
     if (messageId) {
-      const rows = await backends[0].readMessages(sessionId, messageId);
+      const rows = await backend.readMessages(sessionId, messageId);
       if (
         rows.some(
           (row) =>
@@ -160,67 +231,12 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
         return rows;
     }
     // Cold resume and eviction fall back to bounded database candidate pages.
-    const rows = await backends[0].readToolCallMessages(sessionId, callId);
-    for (const row of rows) rememberToolCalls(sessionId, row);
+    const rows = await backend.readToolCallMessages(sessionId, callId);
+    for (const row of rows) rememberToolCalls(scopedKey, row);
     return rows;
   }
 
-  // Row writes are fire-and-forget during the run, but tracked so the
-  // session/flush checkpoint and shutdown can drain them — a one-shot
-  // (headless) run would otherwise lose the tail events to process exit.
-  const pending = new Set<Promise<void>>();
-
-  function track(task: Promise<void>): Promise<void> {
-    pending.add(task);
-    void task.then(
-      () => pending.delete(task),
-      () => pending.delete(task),
-    );
-    return task;
-  }
-
-  function guard(call: (backend: StorageBackend) => Promise<void>): Promise<void> {
-    // Mirroring must never break the agent loop: log and swallow.
-    return Promise.all(
-      backends.map((backend) =>
-        call(backend).catch((error) =>
-          console.error(`[dsh-storage] ${backend.name} error:`, error),
-        ),
-      ),
-    ).then(() => {});
-  }
-
-  // All sessions share init and its retry delay; queued events wait rather than skip the barrier.
-  let started: Promise<void> | undefined;
-  let retryAt = 0;
-
-  function ensureStarted(): Promise<void> {
-    if (!started) {
-      const attempt = track(
-        (async () => {
-          const delay = retryAt - Date.now();
-          if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
-          await Promise.all(backends.map((backend) => backend.init?.()));
-        })(),
-      );
-      started = attempt;
-      void attempt.catch(() => {
-        if (started === attempt) {
-          retryAt = Date.now() + 1000;
-          started = undefined;
-        }
-      });
-    }
-    return started;
-  }
-
-  function fanout(call: (backend: StorageBackend) => Promise<void>): Promise<void> {
-    // Event failures reject into the per-session queue, which is the no-throw
-    // boundary. Swallowing here would make a partial write look committed.
-    return track(ensureStarted().then(() => Promise.all(backends.map(call)).then(() => {})));
-  }
-
-  // Per-session serialization: all event processing for one session runs
+  // Per-(scope, session) serialization: all event processing for one session runs
   // through a promise chain, so rollup writes complete in event order
   // (latest-wins — concurrent absolute snapshots must not land out of order)
   // and the first event of an unknown session seeds its accumulator from the
@@ -230,231 +246,267 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
   type ToolResultBatch = { events: any[]; index: number };
   const toolBatches = new Map<string, ToolResultBatch>();
 
-  function enqueue(sessionId: string, task: () => Promise<void>): void {
-    // Backend work checks init inside mirrorEvent; cleanup needs only queue ordering.
-    const next = (chains.get(sessionId) ?? Promise.resolve())
+  function enqueue(scopedKey: string, task: () => Promise<void>): void {
+    // Backend work checks init/lease inside mirrorEvent; cleanup needs only queue ordering.
+    const next = (chains.get(scopedKey) ?? Promise.resolve())
       .then(task)
       .catch((error) => console.error('[dsh-storage] mirror task error:', error));
-    chains.set(sessionId, next);
+    chains.set(scopedKey, next);
     track(next);
   }
 
-  async function seedAccum(sessionId: string): Promise<SessionAccum> {
+  async function seedAccum(backend: StorageBackend, sessionId: string): Promise<SessionAccum> {
     // "Row not found" (a new session) is the only zero-seed case. A read
     // failure is NOT "not found": fail the task so the next event re-seeds,
     // instead of accumulating from zero and overwriting the stored rollup.
-    let readFailure: unknown;
-    for (const backend of backends) {
-      try {
-        const row = await backend.readSession?.(sessionId);
-        if (row) {
-          return {
-            messageCount: row.messageCount,
-            totalTokens: row.totalTokens,
-            title: row.title ?? undefined,
-            firstMessageAt: row.firstMessageAt ?? undefined,
-            lastMessageAt: row.lastMessageAt ?? undefined,
-            // Preserve every existing metadata field; we only own our key.
-            // The baseline distinguishes cumulative active totals from a
-            // restart's fresh-segment deltas during archive recovery.
-            metadata: { [TOKEN_BASELINE_KEY]: row.totalTokens, ...(row.metadata ?? {}) },
-            usageSample: usageSampleOfMetadata(row.metadata?.[LAST_USAGE_KEY]),
-          };
-        }
-      } catch (error) {
-        readFailure ??= error;
-        console.error(`[dsh-storage] ${backend.name} error:`, error);
+    try {
+      const row = await backend.readSession?.(sessionId);
+      if (row) {
+        return {
+          messageCount: row.messageCount,
+          totalTokens: row.totalTokens,
+          title: row.title ?? undefined,
+          firstMessageAt: row.firstMessageAt ?? undefined,
+          lastMessageAt: row.lastMessageAt ?? undefined,
+          // Preserve every existing metadata field; we only own our key.
+          // The baseline distinguishes cumulative active totals from a
+          // restart's fresh-segment deltas during archive recovery.
+          metadata: { [TOKEN_BASELINE_KEY]: row.totalTokens, ...(row.metadata ?? {}) },
+          usageSample: usageSampleOfMetadata(row.metadata?.[LAST_USAGE_KEY]),
+        };
       }
+    } catch (error) {
+      console.error(`[dsh-storage] ${backend.name} error:`, error);
+      throw error;
     }
-    if (readFailure) throw readFailure;
     return { messageCount: 0, totalTokens: 0, metadata: { [TOKEN_BASELINE_KEY]: 0 } };
   }
 
   ctx.effect(() => {
-    void ensureStarted().catch((error) => console.error('[dsh-storage] database error:', error));
+    if (!router.isDynamic) {
+      void router
+        .ensureFixedStarted()
+        .catch((error) => console.error('[dsh-storage] database error:', error));
+    }
     return async () => {
       toolBatches.clear();
-      await Promise.allSettled([...pending]);
+      while (pending.size > 0) {
+        await Promise.allSettled([...pending]);
+      }
       sessions.clear();
       toolCallMessages.clear();
-      await guard(async (backend) => backend.close?.());
+      await router.shutdown();
     };
   });
 
   ctx.provide('dshStorage', {
-    archiveSession(sessionId: string): Promise<string | null> {
-      toolBatches.delete(sessionId);
-      // Join the same per-session chain as event writes, then discard the old
+    bindSession(session: object, scope: StorageScope): () => void {
+      return scopeRegistry.bind(session, scope);
+    },
+    getSessionScope(session: object): StorageScope | undefined {
+      return scopeRegistry.getBoundScope(session);
+    },
+    archiveSession(sessionId: string, options?: ScopedOperationOptions): Promise<string | null> {
+      let scope: StorageScope | undefined;
+      if (router.isDynamic) {
+        scope = normalizeScope(options?.scope);
+        if (!scope) {
+          return Promise.reject(
+            new Error('Explicit storage scope is required for archiveSession in dynamic mode'),
+          );
+        }
+      }
+      const scopedKey = scopedSessionKey(scope, sessionId);
+      toolBatches.delete(scopedKey);
+      // Join the same per-(scope, session) chain as event writes, then discard the old
       // in-memory rollup only after the database transaction commits.
-      const archived = (chains.get(sessionId) ?? Promise.resolve())
-        .then(() => ensureStarted())
-        .then(async () => {
-          const accum = sessions.get(sessionId);
-          if (accum && !accum.metadata[ARCHIVE_IN_PROGRESS]) {
-            // Freeze inside the session queue: all earlier events have now
-            // committed, and this first baseline survives every retry until
-            // the archive actually succeeds.
-            accum.metadata[TOKEN_BASELINE_KEY] = accum.totalTokens;
-            accum.metadata[ARCHIVE_IN_PROGRESS] = true;
-          }
-          const id = await backends[0].archiveSession(sessionId);
-          sessions.delete(sessionId);
-          toolCallMessages.delete(sessionId);
-          return id;
-        });
+      const archived = (chains.get(scopedKey) ?? Promise.resolve()).then(() =>
+        router.withBackend(
+          scope,
+          async (backend) => {
+            const accum = sessions.get(scopedKey);
+            if (accum && !accum.metadata[ARCHIVE_IN_PROGRESS]) {
+              // Freeze inside the session queue: all earlier events have now
+              // committed, and this first baseline survives every retry until
+              // the archive actually succeeds.
+              accum.metadata[TOKEN_BASELINE_KEY] = accum.totalTokens;
+              accum.metadata[ARCHIVE_IN_PROGRESS] = true;
+            }
+            const id = await backend.archiveSession(sessionId);
+            sessions.delete(scopedKey);
+            toolCallMessages.delete(scopedKey);
+            return id;
+          },
+          { expectedTargetId: options?.expectedTargetId },
+        ),
+      );
       const settled = archived.then(
         () => {},
         () => {},
       );
-      chains.set(sessionId, settled);
+      chains.set(scopedKey, settled);
       track(settled);
+      void settled.finally(() => {
+        if (chains.get(scopedKey) === settled) chains.delete(scopedKey);
+      });
       return archived;
     },
   } satisfies DshStorageService);
 
   async function mirrorEvent(
+    scope: StorageScope | undefined,
+    scopedKey: string,
     session: any,
     event: any,
     snapshot: MessageRow | null,
     batch?: ToolResultBatch,
   ): Promise<void> {
-    await ensureStarted();
     const sessionId: string = session?.id ?? 'unknown';
-    if (snapshot) {
-      await fanout((backend) => backend.upsertMessage(snapshot));
-      return;
-    }
-    const stored = sessions.get(sessionId) ?? (await seedAccum(sessionId));
-    sessions.set(sessionId, stored);
-    // Stage every change on a copy. The live accumulator advances only
-    // after the message + rollup transaction commits.
-    const accum: SessionAccum = { ...stored, metadata: { ...stored.metadata } };
-    if (session?.header?.parentSession)
-      accum.metadata[PARENT_SESSION_KEY] = session.header.parentSession;
+    await router.withBackend(scope, async (backend, targetId) => {
+      if (snapshot) {
+        await backend.upsertMessage(snapshot);
+        return;
+      }
+      let stored = sessions.get(scopedKey);
+      if (stored && stored.targetId !== targetId) {
+        sessions.delete(scopedKey);
+        toolCallMessages.delete(scopedKey);
+        stored = undefined;
+      }
+      if (!stored) {
+        stored = { ...(await seedAccum(backend, sessionId)), targetId };
+        sessions.set(scopedKey, stored);
+      }
+      // Stage every change on a copy. The live accumulator advances only
+      // after the message + rollup transaction commits.
+      const accum: SessionAccum = { ...stored, metadata: { ...stored.metadata } };
+      if (session?.header?.parentSession)
+        accum.metadata[PARENT_SESSION_KEY] = session.header.parentSession;
 
-    const catalog = event.type === 'subagent/catalog';
-    const descriptor = event.type === 'subagent/descriptor';
-    if (catalog) {
-      const previous = accum.metadata['dsh-storage:catalog'] ?? [];
-      if (!Array.isArray(previous)) throw new Error('Invalid stored subagent catalog');
-      const { version, childId, childCreatedAt, mode, name, label } = event.data;
-      accum.metadata['dsh-storage:catalog'] = [
-        ...previous.filter((item) => item.childId !== childId),
-        { version, childId, childCreatedAt, mode, name, label },
-      ];
-    }
-    if (descriptor) {
-      // Only retain display identity. A mirror cannot authorize continuation.
-      const { version, mode, provider, label } = event.data;
-      accum.metadata['dsh-storage:descriptor'] = { version, mode, provider, label };
-    }
+      const catalog = event.type === 'subagent/catalog';
+      const descriptor = event.type === 'subagent/descriptor';
+      if (catalog) {
+        const previous = accum.metadata['dsh-storage:catalog'] ?? [];
+        if (!Array.isArray(previous)) throw new Error('Invalid stored subagent catalog');
+        const { version, childId, childCreatedAt, mode, name, label } = event.data;
+        accum.metadata['dsh-storage:catalog'] = [
+          ...previous.filter((item) => item.childId !== childId),
+          { version, childId, childCreatedAt, mode, name, label },
+        ];
+      }
+      if (descriptor) {
+        // Only retain display identity. A mirror cannot authorize continuation.
+        const { version, mode, provider, label } = event.data;
+        accum.metadata['dsh-storage:descriptor'] = { version, mode, provider, label };
+      }
 
-    let row: MessageRow | null = projectEvent(session, event, sessionId);
-    if (row && session.header?.createdAt !== undefined) {
-      row.metadata = { ...row.metadata, sessionCreatedAt: session.header.createdAt };
-    }
-    const storedRows =
-      event?.type === 'tool/result'
-        ? await readToolResultRows(session, sessionId, event)
-        : row
-          ? await backends[0].readMessages(sessionId, row.id)
-          : [];
-    let processedThrough = batch?.index;
-    if (event?.type === 'tool/result') {
-      row = mergeToolResult(event, storedRows);
-      while (
-        row &&
-        batch &&
-        processedThrough !== undefined &&
-        processedThrough + 1 < batch.events.length
+      let row: MessageRow | null = projectEvent(session, event, sessionId);
+      if (row && session.header?.createdAt !== undefined) {
+        row.metadata = { ...row.metadata, sessionCreatedAt: session.header.createdAt };
+      }
+      const storedRows =
+        event?.type === 'tool/result'
+          ? await readToolResultRows(backend, scopedKey, session, sessionId, event)
+          : row
+            ? await backend.readMessages(sessionId, row.id)
+            : [];
+      let processedThrough = batch?.index;
+      if (event?.type === 'tool/result') {
+        row = mergeToolResult(event, storedRows);
+        while (
+          row &&
+          batch &&
+          processedThrough !== undefined &&
+          processedThrough + 1 < batch.events.length
+        ) {
+          const following = batch.events[processedThrough + 1];
+          const callId = toolResultCallId(following);
+          if (
+            !callId ||
+            !Array.isArray(row.toolCalls) ||
+            !row.toolCalls.some((call: any) => call?.id === callId)
+          )
+            break;
+          row = mergeToolResult(following, [row]);
+          processedThrough++;
+        }
+      }
+      const existing = row && storedRows.find((storedRow) => storedRow.id === row?.id);
+      if (event?.type === 'assistant/message' && row && existing && Array.isArray(row.toolCalls)) {
+        row.toolCalls = row.toolCalls.map((call: any) => {
+          const previous = Array.isArray(existing.toolCalls)
+            ? existing.toolCalls.find((storedCall: any) => storedCall?.id === call?.id)
+            : undefined;
+          return previous && 'result' in previous
+            ? {
+                ...call,
+                result: previous.result,
+                ...(previous.error ? { error: previous.error } : {}),
+              }
+            : call;
+        });
+      }
+      if (!row && event?.type === 'tool/result') {
+        console.error('[dsh-storage] no matching model tool call for result');
+      }
+      if (row && !existing && event?.type !== 'tool/result') {
+        accum.messageCount += 1;
+        accum.firstMessageAt ??= row.createdAt;
+        accum.lastMessageAt = row.createdAt;
+      }
+
+      // Every settled attempt/message is one model call; retries on the same
+      // step are additive rather than replacement snapshots.
+      const sampled = usageSampleOf(event);
+      let usageDelta = 0;
+      if (sampled) {
+        const sequence = Number(sampled.key);
+        const previous = Number(accum.usageSample?.key);
+        const duplicate =
+          Number.isSafeInteger(sequence) && Number.isSafeInteger(previous) && sequence <= previous;
+        if (!duplicate) {
+          usageDelta = sampled.sample.input + sampled.sample.output;
+          accum.usageSample = { key: sampled.key, ...sampled.sample };
+          accum.totalTokens += usageDelta;
+        }
+      }
+
+      // Latest-wins title snapshot (log-only `session/title` event; payload
+      // { title, messageSeqs, source } verified against dsh-session-title@0.1.6-alpha.2).
+      if (event?.type === 'session/title' && typeof event.data?.title === 'string') {
+        accum.title = event.data.title;
+      }
+
+      if (
+        catalog ||
+        descriptor ||
+        row ||
+        usageDelta !== 0 ||
+        event?.type === 'turn/end' ||
+        event?.type === 'session/title'
       ) {
-        const following = batch.events[processedThrough + 1];
-        const callId = toolResultCallId(following);
-        if (
-          !callId ||
-          !Array.isArray(row.toolCalls) ||
-          !row.toolCalls.some((call: any) => call?.id === callId)
-        )
-          break;
-        row = mergeToolResult(following, [row]);
-        processedThrough++;
+        // Merge our bookkeeping into the existing metadata instead of
+        // replacing the column — other fields (present or future) survive.
+        const metadata = {
+          ...accum.metadata,
+          ...(accum.usageSample ? { [LAST_USAGE_KEY]: accum.usageSample } : {}),
+        };
+        const sessionRow: SessionRow = {
+          sessionId,
+          title: accum.title ?? null,
+          messageCount: accum.messageCount,
+          totalTokens: accum.totalTokens,
+          firstMessageAt: accum.firstMessageAt ?? null,
+          lastMessageAt: accum.lastMessageAt ?? null,
+          ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
+        };
+        await backend.upsertEvent(row, sessionRow);
       }
-    }
-    const existing = row && storedRows.find((stored) => stored.id === row?.id);
-    if (event?.type === 'assistant/message' && row && existing && Array.isArray(row.toolCalls)) {
-      row.toolCalls = row.toolCalls.map((call: any) => {
-        const previous = Array.isArray(existing.toolCalls)
-          ? existing.toolCalls.find((stored: any) => stored?.id === call?.id)
-          : undefined;
-        return previous && 'result' in previous
-          ? {
-              ...call,
-              result: previous.result,
-              ...(previous.error ? { error: previous.error } : {}),
-            }
-          : call;
-      });
-    }
-    if (!row && event?.type === 'tool/result') {
-      console.error('[dsh-storage] no matching model tool call for result');
-    }
-    if (row && !existing && event?.type !== 'tool/result') {
-      accum.messageCount += 1;
-      accum.firstMessageAt ??= row.createdAt;
-      accum.lastMessageAt = row.createdAt;
-    }
-
-    // Every settled attempt/message is one model call; retries on the same
-    // step are additive rather than replacement snapshots.
-    const sampled = usageSampleOf(event);
-    let usageDelta = 0;
-    if (sampled) {
-      const sequence = Number(sampled.key);
-      const previous = Number(accum.usageSample?.key);
-      const duplicate =
-        Number.isSafeInteger(sequence) && Number.isSafeInteger(previous) && sequence <= previous;
-      if (!duplicate) {
-        usageDelta = sampled.sample.input + sampled.sample.output;
-        accum.usageSample = { key: sampled.key, ...sampled.sample };
-        accum.totalTokens += usageDelta;
-      }
-    }
-
-    // Latest-wins title snapshot (log-only `session/title` event; payload
-    // { title, messageSeqs, source } verified against dsh-session-title@0.1.6-alpha.2).
-    if (event?.type === 'session/title' && typeof event.data?.title === 'string') {
-      accum.title = event.data.title;
-    }
-
-    if (
-      catalog ||
-      descriptor ||
-      row ||
-      usageDelta !== 0 ||
-      event?.type === 'turn/end' ||
-      event?.type === 'session/title'
-    ) {
-      // Merge our bookkeeping into the existing metadata instead of
-      // replacing the column — other fields (present or future) survive.
-      const metadata = {
-        ...accum.metadata,
-        ...(accum.usageSample ? { [LAST_USAGE_KEY]: accum.usageSample } : {}),
-      };
-      const sessionRow: SessionRow = {
-        sessionId,
-        title: accum.title ?? null,
-        messageCount: accum.messageCount,
-        totalTokens: accum.totalTokens,
-        firstMessageAt: accum.firstMessageAt ?? null,
-        lastMessageAt: accum.lastMessageAt ?? null,
-        ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
-      };
-      await fanout((backend) => backend.upsertEvent(row, sessionRow));
-    }
-    // Advance only after commit so a failed merged write cannot skip later results.
-    if (batch && processedThrough !== undefined) batch.index = processedThrough;
-    sessions.set(sessionId, accum);
-    rememberToolCalls(sessionId, row);
+      // Advance only after commit so a failed merged write cannot skip later results.
+      if (batch && processedThrough !== undefined) batch.index = processedThrough;
+      sessions.set(scopedKey, accum);
+      rememberToolCalls(scopedKey, row);
+    });
   }
 
   /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -473,6 +525,12 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       ].includes(event?.type)
     )
       return;
+    const sessionId: string = session?.id ?? 'unknown';
+    const scope = scopeRegistry.resolveForEvent(session);
+    if (router.isDynamic && !scope) {
+      console.error('[dsh-storage] unresolved storage scope for session:', sessionId);
+      return;
+    }
     let snapshot: MessageRow | null;
     try {
       // Capture the committed surface now; queued writes must not observe later steps.
@@ -482,65 +540,77 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       return;
     }
     if (event.type === 'compaction/end' && !snapshot) return;
-    const sessionId: string = session?.id ?? 'unknown';
+    const scopedKey = scopedSessionKey(scope, sessionId);
     if (event.type === 'tool/result') {
-      const pendingBatch = toolBatches.get(sessionId);
+      const pendingBatch = toolBatches.get(scopedKey);
       if (pendingBatch && pendingBatch.events.length < 32) {
         pendingBatch.events.push(event);
         return;
       }
       const batch: ToolResultBatch = { events: [event], index: 0 };
-      toolBatches.set(sessionId, batch);
-      enqueue(sessionId, async () => {
-        if (toolBatches.get(sessionId) === batch) toolBatches.delete(sessionId);
+      toolBatches.set(scopedKey, batch);
+      enqueue(scopedKey, async () => {
+        if (toolBatches.get(scopedKey) === batch) toolBatches.delete(scopedKey);
         for (; batch.index < batch.events.length; batch.index++) {
           try {
-            await mirrorEvent(session, batch.events[batch.index], null, batch);
+            await mirrorEvent(scope, scopedKey, session, batch.events[batch.index], null, batch);
           } catch (error) {
             console.error('[dsh-storage] mirror task error:', error);
           }
         }
       });
     } else {
-      toolBatches.delete(sessionId);
-      enqueue(sessionId, () => mirrorEvent(session, event, snapshot));
+      toolBatches.delete(scopedKey);
+      enqueue(scopedKey, () => mirrorEvent(scope, scopedKey, session, event, snapshot));
     }
   });
 
   ctx.on('session/disposed', (session: any) => {
     const sessionId: string = session?.id ?? 'unknown';
-    toolBatches.delete(sessionId);
+    // Revoke live authorization synchronously on disposal so stale bindings never
+    // outlive disposal while earlier queued writes are still draining.
+    const scope = scopeRegistry.revokeOnDispose(session);
+    if (router.isDynamic && !scope) return;
+    const scopedKey = scopedSessionKey(scope, sessionId);
+    toolBatches.delete(scopedKey);
     // The delete must run inside the session's chain — a synchronous delete
     // here races the queued event tasks (the map may not even have the entry
     // yet at emit time, and queued tasks would keep growing the accumulator
     // the dispose was meant to drop).
-    enqueue(sessionId, async () => {
-      sessions.delete(sessionId);
-      toolCallMessages.delete(sessionId);
+    enqueue(scopedKey, async () => {
+      sessions.delete(scopedKey);
+      toolCallMessages.delete(scopedKey);
+      scopeRegistry.clearQueuedScope(session, scope);
     });
     // Delete the chain entry only once it has settled AND is still the same
     // entry — deleting earlier would let a recreated session race the
     // orphaned writes; skipping the delete when a new task has since chained
     // on preserves order.
-    const chain = chains.get(sessionId);
+    const chain = chains.get(scopedKey);
     chain?.finally(() => {
-      if (chains.get(sessionId) === chain) chains.delete(sessionId);
+      if (chains.get(scopedKey) === chain) chains.delete(scopedKey);
     });
   });
 
   // Durability checkpoint: wait only for this session. Shutdown still drains
   // the global pending set; an unrelated slow session must not block this one.
   ctx.on('session/flush', async (session: any) => {
-    toolBatches.delete(session?.id ?? 'unknown');
-    const chain = chains.get(session?.id ?? 'unknown');
+    const sessionId: string = session?.id ?? 'unknown';
+    const scope = scopeRegistry.lookupQueuedScope(session);
+    if (router.isDynamic && !scope) return;
+    const scopedKey = scopedSessionKey(scope, sessionId);
+    toolBatches.delete(scopedKey);
+    const chain = chains.get(scopedKey);
     if (chain) {
       await chain;
       return;
     }
-    try {
-      await ensureStarted();
-    } catch (error) {
-      console.error('[dsh-storage] database error:', error);
+    if (!router.isDynamic) {
+      try {
+        await router.ensureFixedStarted();
+      } catch (error) {
+        console.error('[dsh-storage] database error:', error);
+      }
     }
   });
 }

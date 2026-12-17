@@ -105,9 +105,31 @@ complete native session/tool registry. Attachment bytes still need their existin
 storage. An unchanged legacy reader remains timestamp-based; it must consume the sequence
 metadata to distinguish later messages in the same database second.
 
+## Dynamic database resolution
+
+Multi-tenant hosts can route each authorized session to a different database without duplicating projection logic. Provide the optional `dshStorageResolver` Cordis service before loading `@amaster.ai/dsh-storage`, and enable the plugin without a static `database.url`:
+
+```ts
+import type { DshStorageResolverService } from '@amaster.ai/dsh-storage';
+
+ctx.provide('dshStorageResolver', {
+  async leaseBackend(scope) {
+    const { backend, targetId, release } = await hostPool.lease(scope);
+    return { backend, targetId, release };
+  },
+} satisfies DshStorageResolverService);
+```
+
+Before a live session (including a subagent child session) emits its first event, bind its opaque, stable scope via `ctx.get('dshStorage').bindSession(session, scope)` (or implement `resolveSessionScope(session)` on the resolver). Child sessions are never inferred from `parentSession` IDs alone because IDs may overlap across scopes; unresolved sessions fail closed.
+
+- **Isolation**: pending queues, rollups, tool-call caches, and tool-result batches are keyed by `(scope, sessionId)`. Two scopes with overlapping session or tool IDs never share state.
+- **Fail closed**: when `dshStorageResolver` is present, unresolved scopes or failed leases are logged and skipped — writes never fall back to a static default database.
+- **Host-owned pools**: concurrent operations for the same scope coalesce onto one lease, and leases are released once pending work settles (`session/flush`, `session/disposed`, `archiveSession`, or unload). The plugin never calls `init()` or `close()` on host-leased backends.
+- **Explicit scope for non-session operations**: in dynamic mode, pass `{ scope, expectedTargetId }` to `archiveSession(sessionId, options)`. Missing scope or a mismatched logical `targetId` rejects without mutating the database.
+
 ## Archive a session
 
-When handling a session-clear request, call `await ctx.get('dshStorage').archiveSession(sessionId)` after stopping the live turn. It waits for queued mirror writes, then transactionally assigns all current, non-deleted `ai_messages` rows (`history_id IS NULL`) to a non-deleted `ai_chat_histories` row. The returned history ID can be used to query those rows directly from the database; a second call with no active messages returns `null`. A database failure rejects this explicit operation instead of reporting a successful clear.
+When handling a session-clear request, call `await ctx.get('dshStorage').archiveSession(sessionId)` (or `archiveSession(sessionId, { scope, expectedTargetId })` in dynamic mode) after stopping the live turn. It waits for queued mirror writes, then transactionally assigns all current, non-deleted `ai_messages` rows (`history_id IS NULL`) to a non-deleted `ai_chat_histories` row. The returned history ID can be used to query those rows directly from the database; a second call with no active messages returns `null`. A database failure rejects this explicit operation instead of reporting a successful clear.
 
 Archived rollups stay queryable. The plugin recognizes an active rollup as a history row with no associated messages, so the next projected event creates a fresh rollup instead of overwriting the archived one. The caller owns stopping/replacing the dsh session surface and any A2A task state; this operation only archives the database mirror.
 
