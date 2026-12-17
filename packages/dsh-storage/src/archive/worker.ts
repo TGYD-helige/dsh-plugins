@@ -633,10 +633,15 @@ export class SessionArchiveWorker {
       async (destination) => {
         // 1. Validate any existing attachment destination pins BEFORE binding the session
         //    destination or sending any bytes.
+        const sameDestManifest =
+          existing && existing.destinationId === destination.destinationId
+            ? existing.attachments
+            : undefined;
         this.deps.attachmentSync.assertPinnedDestinations(
           scope,
           attachmentRefs,
           destination.destinationId,
+          sameDestManifest,
         );
         // 2. Pin this logical destination BEFORE the first attachment or session transfer
         //    so first-revision retries stay pinned even if an attachment PUT fails.
@@ -651,10 +656,7 @@ export class SessionArchiveWorker {
           attachmentRefs,
           destination,
           {
-            existingManifestAttachments:
-              existing && existing.destinationId === destination.destinationId
-                ? existing.attachments
-                : undefined,
+            existingManifestAttachments: sameDestManifest,
             signal,
           },
         );
