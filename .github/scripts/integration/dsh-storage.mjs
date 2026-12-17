@@ -1152,20 +1152,17 @@ async function backendOnlyLeg(dbProvider) {
   // 6. Real S3-compatible (RustFS / SeaweedFS) round-trip when DSH_S3_ENDPOINT is set.
   if (process.env.DSH_S3_ENDPOINT) {
     const { createHash } = await import('node:crypto');
-    const { createRequire } = await import('node:module');
-    const { pathToFileURL } = await import('node:url');
-    const pkgRequire = createRequire(pkgUrl('package.json'));
-    const importFromPkg = (spec) => import(pathToFileURL(pkgRequire.resolve(spec)).href);
-    const { CreateBucketCommand, S3Client } = await importFromPkg('@aws-sdk/client-s3');
-    const { Context } = await importFromPkg('@deepseek-ai/cordis');
-    const { SESSION_FORMAT_VERSION } = await importFromPkg('@deepseek-ai/dsh-session');
-    const { SessionId } = await importFromPkg('@deepseek-ai/dsh-session/types');
-    const PersistedSessionDataService = (
-      await importFromPkg('@deepseek-ai/dsh-session-data-persisted')
-    ).default;
-    const jsonl = await importFromPkg('@deepseek-ai/dsh-session-persistence-jsonl');
-    const { Session } = await importFromPkg('@deepseek-ai/dsh-session-store');
-    const { apply } = await import(pkgUrl('lib/index.js').href);
+    const {
+      CreateBucketCommand,
+      S3Client,
+      Context,
+      SESSION_FORMAT_VERSION,
+      SessionId,
+      PersistedSessionDataService,
+      jsonl,
+      Session,
+      apply,
+    } = await loadStorageE2eModules();
 
     const s3Bucket = process.env.DSH_S3_BUCKET || 'dsh-archive';
     const s3AccessKeyId = process.env.DSH_S3_ACCESS_KEY_ID || 'dsh-ci-key';
@@ -1197,19 +1194,7 @@ async function backendOnlyLeg(dbProvider) {
     const attPath = join(attRoot, 'attachments', 'v1', 'files', attId);
     writeFileSync(attPath, attBytes);
 
-    const attStore = {
-      imageHostPath: (ref) => join(attRoot, 'attachments', 'v1', 'images', ref.attachmentId),
-      fileHostPath: (ref) => join(attRoot, 'attachments', 'v1', 'files', ref.attachmentId),
-      readImage: async () => {
-        throw new Error('unexpected image read');
-      },
-      readFileStream: async function* (ref) {
-        yield new Uint8Array(
-          readFileSync(join(attRoot, 'attachments', 'v1', 'files', ref.attachmentId)),
-        );
-      },
-    };
-
+    const attStore = createDiskAttachmentStore(attRoot);
     const sessId = SessionId('sess-s3-multiprocess-e2e');
     const storageConfig = {
       enabled: true,
@@ -1218,15 +1203,13 @@ async function backendOnlyLeg(dbProvider) {
         enabled: true,
         provider: 's3',
         persistenceRoot: sessionsRoot,
-        s3: {
+        s3: createS3Config({
           endpoint: process.env.DSH_S3_ENDPOINT,
-          region: 'us-east-1',
           bucket: s3Bucket,
           prefix: 'ci-e2e/',
-          forcePathStyle: true,
           accessKeyId: s3AccessKeyId,
           secretAccessKey: s3SecretAccessKey,
-        },
+        }),
         retention: { pruneArchivedMessages: true },
       },
     };
@@ -1674,12 +1657,13 @@ async function backendOnlyLeg(dbProvider) {
   console.log(`SCENARIO_OK ${dbProvider} (backend-only leg)`);
 }
 
-async function runSigkillChildPhase(phase) {
+async function loadStorageE2eModules() {
   const { createRequire } = await import('node:module');
   const { pathToFileURL } = await import('node:url');
   const pkgUrl = (rel) => new URL(`../../../packages/dsh-storage/${rel}`, import.meta.url);
   const pkgRequire = createRequire(pkgUrl('package.json'));
   const importFromPkg = (spec) => import(pathToFileURL(pkgRequire.resolve(spec)).href);
+  const { CreateBucketCommand, S3Client } = await importFromPkg('@aws-sdk/client-s3');
   const { Context } = await importFromPkg('@deepseek-ai/cordis');
   const { SESSION_FORMAT_VERSION } = await importFromPkg('@deepseek-ai/dsh-session');
   const { SessionId } = await importFromPkg('@deepseek-ai/dsh-session/types');
@@ -1691,6 +1675,60 @@ async function runSigkillChildPhase(phase) {
   const { apply } = await import(pkgUrl('lib/index.js').href);
   const { DatabaseBackend } = await import(pkgUrl('lib/backends/database.js').href);
   const { S3ArchiveTransport } = await import(pkgUrl('lib/archive/s3-transport.js').href);
+  return {
+    CreateBucketCommand,
+    S3Client,
+    Context,
+    SESSION_FORMAT_VERSION,
+    SessionId,
+    PersistedSessionDataService,
+    jsonl,
+    Session,
+    apply,
+    DatabaseBackend,
+    S3ArchiveTransport,
+  };
+}
+
+function createDiskAttachmentStore(attRoot) {
+  return {
+    imageHostPath: (ref) => join(attRoot, 'attachments', 'v1', 'images', ref.attachmentId),
+    fileHostPath: (ref) => join(attRoot, 'attachments', 'v1', 'files', ref.attachmentId),
+    readImage: async () => {
+      throw new Error('unexpected image read');
+    },
+    readFileStream: async function* (ref) {
+      yield new Uint8Array(
+        readFileSync(join(attRoot, 'attachments', 'v1', 'files', ref.attachmentId)),
+      );
+    },
+  };
+}
+
+function createS3Config({ endpoint, bucket, prefix, accessKeyId, secretAccessKey }) {
+  return {
+    endpoint,
+    region: 'us-east-1',
+    bucket,
+    prefix,
+    forcePathStyle: true,
+    accessKeyId,
+    secretAccessKey,
+  };
+}
+
+async function runSigkillChildPhase(phase) {
+  const {
+    Context,
+    SESSION_FORMAT_VERSION,
+    SessionId,
+    PersistedSessionDataService,
+    jsonl,
+    Session,
+    apply,
+    DatabaseBackend,
+    S3ArchiveTransport,
+  } = await loadStorageE2eModules();
 
   const sessionsRoot = process.env.DSH_SIGKILL_SESSIONS_ROOT;
   const sessId = SessionId(process.env.DSH_SIGKILL_SESSION_ID);
@@ -1700,22 +1738,10 @@ async function runSigkillChildPhase(phase) {
     const attRoot = process.env.DSH_COLD_ATT_ROOT;
     const attRef = JSON.parse(process.env.DSH_COLD_ATT_REF);
     const attPath = join(attRoot, 'attachments', 'v1', 'files', attRef.attachmentId);
-    const attStore = {
-      imageHostPath: (ref) => join(attRoot, 'attachments', 'v1', 'images', ref.attachmentId),
-      fileHostPath: (ref) => join(attRoot, 'attachments', 'v1', 'files', ref.attachmentId),
-      readImage: async () => {
-        throw new Error('unexpected image read');
-      },
-      readFileStream: async function* (ref) {
-        yield new Uint8Array(
-          readFileSync(join(attRoot, 'attachments', 'v1', 'files', ref.attachmentId)),
-        );
-      },
-    };
     const ctx = new Context();
     if (phase === 'cold-continue') new PersistedSessionDataService(ctx);
     await jsonl.apply(ctx, { root: sessionsRoot, compression: 'none' });
-    ctx.provide('attachments', attStore);
+    ctx.provide('attachments', createDiskAttachmentStore(attRoot));
     apply(ctx, {
       enabled: true,
       database: {
@@ -1727,15 +1753,13 @@ async function runSigkillChildPhase(phase) {
         enabled: true,
         provider: 's3',
         persistenceRoot: sessionsRoot,
-        s3: {
+        s3: createS3Config({
           endpoint: process.env.DSH_S3_ENDPOINT,
-          region: 'us-east-1',
           bucket: process.env.DSH_SIGKILL_S3_BUCKET,
           prefix: 'ci-e2e/',
-          forcePathStyle: true,
           accessKeyId: process.env.DSH_SIGKILL_S3_ACCESS_KEY_ID,
           secretAccessKey: process.env.DSH_SIGKILL_S3_SECRET_ACCESS_KEY,
-        },
+        }),
         retention: { pruneArchivedMessages: true },
       },
     });
@@ -1806,15 +1830,15 @@ async function runSigkillChildPhase(phase) {
     };
   }
 
-  const s3Transport = new S3ArchiveTransport({
-    endpoint: process.env.DSH_S3_ENDPOINT,
-    region: 'us-east-1',
-    bucket: process.env.DSH_SIGKILL_S3_BUCKET,
-    prefix: 'ci-sigkill/',
-    forcePathStyle: true,
-    accessKeyId: process.env.DSH_SIGKILL_S3_ACCESS_KEY_ID,
-    secretAccessKey: process.env.DSH_SIGKILL_S3_SECRET_ACCESS_KEY,
-  });
+  const s3Transport = new S3ArchiveTransport(
+    createS3Config({
+      endpoint: process.env.DSH_S3_ENDPOINT,
+      bucket: process.env.DSH_SIGKILL_S3_BUCKET,
+      prefix: 'ci-sigkill/',
+      accessKeyId: process.env.DSH_SIGKILL_S3_ACCESS_KEY_ID,
+      secretAccessKey: process.env.DSH_SIGKILL_S3_SECRET_ACCESS_KEY,
+    }),
+  );
   const killNextPut = phase === 'crash-before-first-upload';
   const origPutObject = s3Transport.putObject.bind(s3Transport);
   s3Transport.putObject = async (params) => {

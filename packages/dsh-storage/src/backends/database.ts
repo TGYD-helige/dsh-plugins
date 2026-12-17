@@ -96,10 +96,14 @@ function isArchivedHistory(metadata: unknown): boolean {
   return metadataOf(metadata)[ARCHIVED_HISTORY_KEY] === true;
 }
 
-function toolCallsOf(value: unknown): any[] {
-  if (value == null) return [];
-  const parsed = typeof value === 'string' ? JSON.parse(value) : value;
-  return Array.isArray(parsed) ? parsed : [];
+function parseToolCalls(value: unknown): { ok: true; calls: any[] } | { ok: false } {
+  if (value == null) return { ok: true, calls: [] };
+  try {
+    const parsed = typeof value === 'string' ? JSON.parse(value) : value;
+    return Array.isArray(parsed) ? { ok: true, calls: parsed } : { ok: false };
+  } catch {
+    return { ok: false };
+  }
 }
 
 function minDate(a: Date | null | undefined, b: Date | null | undefined): Date | null {
@@ -1052,7 +1056,9 @@ export class DatabaseBackend implements StorageBackend {
         return { kind: 'divergent' };
       }
       if (row.type === 'model') {
-        for (const call of toolCallsOf(row.toolCalls)) {
+        const parsedCalls = parseToolCalls(row.toolCalls);
+        if (!parsedCalls.ok) return { kind: 'divergent' };
+        for (const call of parsedCalls.calls) {
           if (
             call &&
             typeof call === 'object' &&
@@ -1084,28 +1090,6 @@ export class DatabaseBackend implements StorageBackend {
     };
   }
 
-  private async validatePruneCandidates(
-    client: any,
-    ctx: PruneContext,
-  ): Promise<{ ok: boolean; hasCandidates: boolean; skippedActiveForMissingCheckpoint: boolean }> {
-    let ok = true;
-    let hasCandidates = false;
-    let skippedActiveForMissingCheckpoint = false;
-    await this.forEachMessagePage(client, ctx.sessionId, ctx.batchSize, (page) => {
-      for (const row of page) {
-        const verdict = this.classifyPruneRow(row, ctx);
-        if (verdict.kind === 'divergent') {
-          ok = false;
-          return false;
-        }
-        if (verdict.kind === 'missing-checkpoint') skippedActiveForMissingCheckpoint = true;
-        if (verdict.kind === 'candidate') hasCandidates = true;
-      }
-      return true;
-    });
-    return { ok, hasCandidates, skippedActiveForMissingCheckpoint };
-  }
-
   private async executePruneBatch(
     client: any,
     ctx: PruneContext,
@@ -1121,26 +1105,23 @@ export class DatabaseBackend implements StorageBackend {
     | { aborted: true; watermark: number | null }
     | { aborted: false; count: number; skippedInProgress: boolean; concurrentMutation: boolean }
   > {
-    const deleteGroup = async (
-      tx: any,
-      historyId: string | null,
-      rows: ReadonlyArray<{ id: string; updatedAt: Date | null }>,
-    ): Promise<{ count: number; expected: number }> => {
+    const rowPredicate = (
+      rows: ReadonlyArray<{ id: string; historyId?: string | null; updatedAt: Date | null }>,
+      fixedHistoryId?: string | null,
+    ) => {
       const hasUpdatedAt = rows.some((r) => r.updatedAt !== null);
-      const where = hasUpdatedAt
-        ? {
-            historyId,
-            deletedAt: null,
-            OR: rows.map((r) => ({ id: r.id, ...(r.updatedAt ? { updatedAt: r.updatedAt } : {}) })),
-          }
-        : {
-            id: { in: rows.map((r) => r.id) },
-            historyId,
-            deletedAt: null,
-          };
-      const res = await tx.aiMessage.deleteMany({ where });
-      const count = (res?.count as number) ?? rows.length;
-      return { count, expected: rows.length };
+      if (fixedHistoryId !== undefined && !hasUpdatedAt) {
+        return { id: { in: rows.map((r) => r.id) }, historyId: fixedHistoryId, deletedAt: null };
+      }
+      return {
+        ...(fixedHistoryId !== undefined ? { historyId: fixedHistoryId } : {}),
+        deletedAt: null,
+        OR: rows.map((r) => ({
+          id: r.id,
+          ...(fixedHistoryId === undefined ? { historyId: r.historyId } : {}),
+          ...(r.updatedAt ? { updatedAt: r.updatedAt } : {}),
+        })),
+      };
     };
 
     try {
@@ -1175,22 +1156,8 @@ export class DatabaseBackend implements StorageBackend {
         const lockedModelUpdatedAt = new Map<string, Date>();
         if (modelRows.length > 0) {
           const modelIds = modelRows.map((r) => r.id);
-          const hasModelUpdatedAt = modelRows.some((r) => r.updatedAt !== null);
-          const lockWhere = hasModelUpdatedAt
-            ? {
-                deletedAt: null,
-                OR: modelRows.map((r) => ({
-                  id: r.id,
-                  historyId: r.historyId,
-                  ...(r.updatedAt ? { updatedAt: r.updatedAt } : {}),
-                })),
-              }
-            : {
-                deletedAt: null,
-                OR: modelRows.map((r) => ({ id: r.id, historyId: r.historyId })),
-              };
           const lockedModels = await tx.aiMessage.updateMany({
-            where: lockWhere,
+            where: rowPredicate(modelRows),
             data: { updatedAt: new Date() },
           });
           if (lockedModels?.count !== undefined && lockedModels.count !== modelRows.length) {
@@ -1224,91 +1191,61 @@ export class DatabaseBackend implements StorageBackend {
           }
         }
 
-        const effectiveUpdatedAt = (row: { id: string; updatedAt: Date | null }): Date | null =>
-          lockedModelUpdatedAt.get(row.id) ?? row.updatedAt;
-
-        let skippedInProgress = false;
-        let sessionArchiveInProgress = false;
-        const activeRows = toDelete
-          .filter((r) => r.historyId === null)
-          .map((r) => ({ id: r.id, updatedAt: effectiveUpdatedAt(r) }));
-        if (activeRows.length > 0) {
-          const [activeRollup] = await this.findActiveRollups(tx, ctx.sessionId, {
-            onlyFirst: true,
-          });
-          if (activeRollup && metadataOf(activeRollup.metadata)[ARCHIVE_IN_PROGRESS] === true) {
-            sessionArchiveInProgress = true;
-          } else if (await this.findInProgressHistoryId(tx, ctx.sessionId)) {
-            sessionArchiveInProgress = true;
-          }
-        }
-
-        // Mark any legacy archived histories BEFORE deleting their linked messages so
-        // deleting the last linked message never turns an archived rollup active.
-        // Never mark or delete rows belonging to an `ARCHIVE_IN_PROGRESS` history.
-        const historyIds = [
-          ...new Set(
-            toDelete
-              .map((r) => r.historyId)
-              .filter(
-                (id): id is string =>
-                  typeof id === 'string' &&
-                  id.length > 0 &&
-                  !markedHistories.has(id) &&
-                  !inProgressHistories.has(id),
-              ),
-          ),
-        ];
-        for (const hid of historyIds) {
-          const hist = await tx.aiChatHistory.findFirst({
-            where: { id: hid },
-            select: { id: true, metadata: true },
-          });
-          if (hist && metadataOf(hist.metadata)[ARCHIVE_IN_PROGRESS] === true) {
-            inProgressHistories.add(hid);
-            continue;
-          }
-          if (hist && !isArchivedHistory(hist.metadata)) {
-            await tx.aiChatHistory.update({
-              where: { id: hist.id },
-              data: {
-                metadata: this.jsonField({
-                  ...metadataOf(hist.metadata),
-                  [ARCHIVED_HISTORY_KEY]: true,
-                }),
-              },
-            });
-          }
-          markedHistories.add(hid);
-        }
-
-        let deletedTotal = 0;
-        let expectedTotal = 0;
-        if (activeRows.length > 0) {
-          if (sessionArchiveInProgress) {
-            skippedInProgress = true;
-          } else {
-            const res = await deleteGroup(tx, null, activeRows);
-            deletedTotal += res.count;
-            expectedTotal += res.expected;
-          }
-        }
-
-        const byHistory = new Map<string, Array<{ id: string; updatedAt: Date | null }>>();
+        // Group candidates by historyId (null = active segment) and guard against ARCHIVE_IN_PROGRESS.
+        const byHistory = new Map<string | null, Array<{ id: string; updatedAt: Date | null }>>();
         for (const r of toDelete) {
-          if (r.historyId === null) continue;
-          if (inProgressHistories.has(r.historyId)) {
-            skippedInProgress = true;
-            continue;
-          }
           const list = byHistory.get(r.historyId) ?? [];
-          list.push({ id: r.id, updatedAt: effectiveUpdatedAt(r) });
+          list.push({ id: r.id, updatedAt: lockedModelUpdatedAt.get(r.id) ?? r.updatedAt });
           byHistory.set(r.historyId, list);
         }
+
+        let skippedInProgress = false;
+        let deletedTotal = 0;
+        let expectedTotal = 0;
+
         for (const [hid, rows] of byHistory) {
-          const res = await deleteGroup(tx, hid, rows);
-          deletedTotal += res.count;
-          expectedTotal += res.expected;
+          if (hid === null) {
+            const [activeRollup] = await this.findActiveRollups(tx, ctx.sessionId, {
+              onlyFirst: true,
+            });
+            const activeInProgress =
+              (activeRollup && metadataOf(activeRollup.metadata)[ARCHIVE_IN_PROGRESS] === true) ||
+              Boolean(await this.findInProgressHistoryId(tx, ctx.sessionId));
+            if (activeInProgress) {
+              skippedInProgress = true;
+              continue;
+            }
+          } else {
+            if (!markedHistories.has(hid) && !inProgressHistories.has(hid)) {
+              const hist = await tx.aiChatHistory.findFirst({
+                where: { id: hid },
+                select: { id: true, metadata: true },
+              });
+              if (hist && metadataOf(hist.metadata)[ARCHIVE_IN_PROGRESS] === true) {
+                inProgressHistories.add(hid);
+              } else {
+                if (hist && !isArchivedHistory(hist.metadata)) {
+                  await tx.aiChatHistory.update({
+                    where: { id: hist.id },
+                    data: {
+                      metadata: this.jsonField({
+                        ...metadataOf(hist.metadata),
+                        [ARCHIVED_HISTORY_KEY]: true,
+                      }),
+                    },
+                  });
+                }
+                markedHistories.add(hid);
+              }
+            }
+            if (inProgressHistories.has(hid)) {
+              skippedInProgress = true;
+              continue;
+            }
+          }
+          const res = await tx.aiMessage.deleteMany({ where: rowPredicate(rows, hid) });
+          deletedTotal += (res?.count as number) ?? rows.length;
+          expectedTotal += rows.length;
         }
 
         return {
@@ -1339,8 +1276,22 @@ export class DatabaseBackend implements StorageBackend {
     if (!check.ok) return check.result;
 
     // Pass 1 (O(1) memory): verify zero divergence across all prunable candidates BEFORE deleting.
-    const validation = await this.validatePruneCandidates(client, check);
-    if (!validation.ok) {
+    let divergent = false;
+    let hasCandidates = false;
+    let skippedActiveForMissingCheckpoint = false;
+    await this.forEachMessagePage(client, check.sessionId, check.batchSize, (page) => {
+      for (const row of page) {
+        const verdict = this.classifyPruneRow(row, check);
+        if (verdict.kind === 'divergent') {
+          divergent = true;
+          return false;
+        }
+        if (verdict.kind === 'missing-checkpoint') skippedActiveForMissingCheckpoint = true;
+        if (verdict.kind === 'candidate') hasCandidates = true;
+      }
+      return true;
+    });
+    if (divergent) {
       return {
         prunedCount: 0,
         cleanupWatermark: check.archiveRow.cleanupWatermark,
@@ -1354,10 +1305,9 @@ export class DatabaseBackend implements StorageBackend {
     const inProgressHistories = new Set<string>();
     let skippedInProgress = false;
     let concurrentMutation = false;
-    let skippedActiveForMissingCheckpoint = validation.skippedActiveForMissingCheckpoint;
     let earlyReturn: PruneArchivedMessagesResult | null = null;
 
-    if (validation.hasCandidates) {
+    if (hasCandidates) {
       await this.forEachMessagePage(client, check.sessionId, check.batchSize, async (page) => {
         const batch: Array<{
           id: string;

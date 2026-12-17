@@ -680,17 +680,19 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
         trackArchiveTrigger(
           archived
             .then((historyId) => {
-              if (historyId) {
-                return archiveWorker!
-                  .requestSync(sessionId, {
-                    scope,
-                    reportOnDrain: true,
-                    forcePrune: pruneRequested && (!router.isDynamic || Boolean(leasedTargetId)),
-                    expectedTargetId: leasedTargetId,
-                  })
-                  .then(() => {})
-                  .catch((error) => console.error('[dsh-storage] archive sync error:', error));
-              }
+              if (!historyId) return;
+              // When pruning is enabled on a dynamic resolver without a stable targetId, do not
+              // trigger a separate cross-lease rollover sync that could land on another database.
+              if (pruneRequested && router.isDynamic && !leasedTargetId) return;
+              return archiveWorker!
+                .requestSync(sessionId, {
+                  scope,
+                  reportOnDrain: true,
+                  forcePrune: pruneRequested,
+                  expectedTargetId: leasedTargetId,
+                })
+                .then(() => {})
+                .catch((error) => console.error('[dsh-storage] archive sync error:', error));
             })
             .catch(() => {}),
         );

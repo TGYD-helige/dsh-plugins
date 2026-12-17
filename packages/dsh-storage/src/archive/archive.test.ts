@@ -3094,6 +3094,29 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
       await service.archiveSession(sessId, { scope: 'scope-r', expectedTargetId: 'db-target-a' });
       await expect(service.drainArchive()).rejects.toThrow(/target mismatch/i);
       expect(backendB.pruneArchivedMessages).not.toHaveBeenCalled();
+
+      // Dynamic resolver WITHOUT targetId: when cleanup fails on backend A and resolver switches
+      // to backend B, drainArchive() surfaces the error and MUST NOT auto-replay or prune on B.
+      let useBackendB = false;
+      (ctx.get('dshStorageResolver') as any).leaseBackend = async () =>
+        useBackendB ? { backend: backendB, release: () => {} } : { backend, release: () => {} };
+      backend.archives.set(`scope-r\0${sessId}`, {
+        ...backend.archives.get(`scope-r\0${sessId}`)!,
+        cleanupWatermark: null,
+      });
+      backend.pruneArchivedMessages.mockImplementationOnce(async () => {
+        useBackendB = true;
+        throw new Error('unpinned A prune crashed');
+      });
+      await expect(
+        service.requestSync(sessId, {
+          scope: 'scope-r',
+          localScopeVerified: true,
+          reportOnDrain: true,
+        }),
+      ).rejects.toThrow(/unpinned A prune crashed/);
+      await expect(service.drainArchive()).rejects.toThrow(/unpinned A prune crashed/);
+      expect(backendB.pruneArchivedMessages).not.toHaveBeenCalled();
     } finally {
       (ctx.get('dshStorageResolver') as any).leaseBackend = origLease;
     }

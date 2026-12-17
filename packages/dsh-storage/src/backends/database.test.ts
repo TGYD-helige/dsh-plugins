@@ -1506,6 +1506,34 @@ describe('DatabaseBackend', () => {
     });
     expect(prisma.aiMessage.deleteMany).not.toHaveBeenCalled();
 
+    // 6b. Malformed / non-array toolCalls on a model row -> fail closed with divergent-rows (0 deletions).
+    prisma.aiMessage.findMany
+      .mockResolvedValueOnce([{ id: 'cp-15', metadata: { id: 'cp-15', seq: 15 } }])
+      .mockResolvedValueOnce([
+        {
+          id: 'pk-malformed-tc',
+          historyId: null,
+          type: 'model',
+          metadata: { id: 'msg-M2', seq: 10 },
+          toolCalls: { unexpected: 'object-shape' },
+        },
+      ]);
+    const malformedTool = await backend.pruneArchivedMessages({
+      scope: 'scope-a',
+      sessionId: 's1',
+      expectedRevision: 2,
+      coveredSeq: 15,
+      pruneActiveBeforeCheckpoint: { compactionId: 'cp-15', seq: 15 },
+      verifiedMessageEvents: [{ id: 'msg-M2', seq: 10 }],
+      verifiedToolResults: [],
+    });
+    expect(malformedTool).toEqual({
+      prunedCount: 0,
+      cleanupWatermark: null,
+      skippedReason: 'divergent-rows',
+    });
+    expect(prisma.aiMessage.deleteMany).not.toHaveBeenCalled();
+
     // 7. Unverified linked utility_compressor row -> fail closed with divergent-rows.
     prisma.aiMessage.findMany.mockResolvedValueOnce([
       {

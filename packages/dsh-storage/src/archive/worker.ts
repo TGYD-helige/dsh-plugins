@@ -91,7 +91,8 @@ interface FailedSyncEntry {
   readonly provenance: 'native' | 'sql-seed';
   readonly forcePrune: boolean;
   readonly expectedTargetId?: string;
-  readonly pruneOnly?: boolean;
+  /** 'retry': auto-retry on drain; 'prune': deferred cleanup retry; 'report-only': surface error without cross-lease replay. */
+  readonly mode: 'retry' | 'prune' | 'report-only';
   error: unknown;
   unreported: boolean;
 }
@@ -176,6 +177,27 @@ export class SessionArchiveWorker {
     return valid;
   }
 
+  private mergeSlotOptions(
+    slot: SyncSlot,
+    sessionId: string,
+    options: SyncSessionOptions | undefined,
+  ): void {
+    if (
+      options?.expectedTargetId &&
+      slot.expectedTargetId &&
+      slot.expectedTargetId !== options.expectedTargetId
+    ) {
+      throw new Error(
+        `Database target mismatch for session '${sessionId}': expected '${slot.expectedTargetId}', got '${options.expectedTargetId}'`,
+      );
+    }
+    if (options?.provenance === 'sql-seed') slot.pendingProvenance = 'sql-seed';
+    if (options?.localScopeVerified) slot.localScopeVerified = true;
+    if (options?.reportOnDrain) slot.reportOnDrain = true;
+    if (options?.forcePrune) slot.forcePrune = true;
+    if (options?.expectedTargetId) slot.expectedTargetId = options.expectedTargetId;
+  }
+
   /**
    * Schedule a debounced sync after turn completion with a bounded wait.
    * Multiple calls within `debounceMs` coalesce into one pass.
@@ -199,22 +221,11 @@ export class SessionArchiveWorker {
     }
     const key = scopedSessionKey(scope, sessionId);
     const slot = this.getOrCreateSlot(key, scope, sessionId);
-    if (
-      options?.expectedTargetId &&
-      slot.expectedTargetId &&
-      slot.expectedTargetId !== options.expectedTargetId
-    ) {
-      return Promise.reject(
-        new Error(
-          `Database target mismatch for session '${sessionId}': expected '${slot.expectedTargetId}', got '${options.expectedTargetId}'`,
-        ),
-      );
+    try {
+      this.mergeSlotOptions(slot, sessionId, options);
+    } catch (error) {
+      return Promise.reject(error);
     }
-    if (options?.provenance === 'sql-seed') slot.pendingProvenance = 'sql-seed';
-    if (options?.localScopeVerified) slot.localScopeVerified = true;
-    if (options?.reportOnDrain) slot.reportOnDrain = true;
-    if (options?.forcePrune) slot.forcePrune = true;
-    if (options?.expectedTargetId) slot.expectedTargetId = options.expectedTargetId;
 
     const promise = new Promise<SyncSessionOutcome>((resolvePromise, rejectPromise) => {
       slot.debounceResolvers.push({ resolve: resolvePromise, reject: rejectPromise });
@@ -274,6 +285,7 @@ export class SessionArchiveWorker {
           provenance: options.provenance ?? 'native',
           forcePrune: Boolean(options.forcePrune),
           expectedTargetId: options.expectedTargetId,
+          mode: 'retry',
           error,
           unreported: true,
         });
@@ -283,15 +295,11 @@ export class SessionArchiveWorker {
 
     const key = scopedSessionKey(scope, sessionId);
     const slot = this.getOrCreateSlot(key, scope, sessionId);
-    if (
-      options?.expectedTargetId &&
-      slot.expectedTargetId &&
-      slot.expectedTargetId !== options.expectedTargetId
-    ) {
+    try {
+      this.mergeSlotOptions(slot, sessionId, options);
+    } catch (error) {
       releaseClaim();
-      throw new Error(
-        `Database target mismatch for session '${sessionId}': expected '${slot.expectedTargetId}', got '${options.expectedTargetId}'`,
-      );
+      throw error;
     }
 
     if (slot.debounceTimer) {
@@ -299,11 +307,6 @@ export class SessionArchiveWorker {
       slot.debounceTimer = undefined;
     }
     const pendingWaiters = slot.debounceResolvers.splice(0);
-    if (options?.provenance === 'sql-seed') slot.pendingProvenance = 'sql-seed';
-    if (options?.localScopeVerified) slot.localScopeVerified = true;
-    if (options?.reportOnDrain) slot.reportOnDrain = true;
-    if (options?.forcePrune) slot.forcePrune = true;
-    if (options?.expectedTargetId) slot.expectedTargetId = options.expectedTargetId;
 
     let run: Promise<SyncSessionOutcome>;
     if (slot.inFlight) {
@@ -343,15 +346,16 @@ export class SessionArchiveWorker {
         // Snapshot previously failed syncs and deferred cleanup retries once per explicit drain
         // so transient outages and skipped cleanups retry cleanly without spinning.
         for (const [key, entry] of [...this.failedSyncs.entries()]) {
+          if (entry.mode === 'report-only') continue;
           const existingSlot = this.slots.get(key);
           if (existingSlot?.inFlight || existingSlot?.debounceTimer) {
-            if (entry.pruneOnly) {
+            if (entry.mode === 'prune') {
+              this.failedSyncs.delete(key);
               if (
                 entry.expectedTargetId &&
                 existingSlot.expectedTargetId &&
                 existingSlot.expectedTargetId !== entry.expectedTargetId
               ) {
-                this.failedSyncs.delete(key);
                 failures.push(
                   new Error(
                     `Database target mismatch for session '${entry.sessionId}': expected '${entry.expectedTargetId}', got '${existingSlot.expectedTargetId}'`,
@@ -359,7 +363,6 @@ export class SessionArchiveWorker {
                 );
                 continue;
               }
-              this.failedSyncs.delete(key);
               existingSlot.forcePrune = true;
               if (entry.expectedTargetId && !existingSlot.expectedTargetId) {
                 existingSlot.expectedTargetId = entry.expectedTargetId;
@@ -373,8 +376,8 @@ export class SessionArchiveWorker {
             scope: entry.scope,
             localScopeVerified: entry.localScopeVerified,
             provenance: entry.provenance,
-            reportOnDrain: !entry.pruneOnly,
-            forcePrune: entry.forcePrune,
+            reportOnDrain: entry.mode === 'retry',
+            forcePrune: entry.mode === 'prune' || entry.forcePrune,
             expectedTargetId: entry.expectedTargetId,
           }).catch(() => {});
         }
@@ -518,8 +521,29 @@ export class SessionArchiveWorker {
           const onTargetResolved = (id: string | undefined) => {
             if (id) resolvedTargetId = id;
           };
-          const retryForcePrune = (targetId: string | undefined): boolean =>
-            forcePrune && (!this.deps.backendRouter.isDynamic || Boolean(targetId));
+          const recordFailure = (error: unknown) => {
+            const retryTargetId = resolvedTargetId ?? expectedTargetId;
+            const unpinnedDestructive =
+              Boolean(this.deps.pruneArchivedMessages) &&
+              this.deps.backendRouter.isDynamic &&
+              !retryTargetId;
+            if (provenance === 'sql-seed') slot.pendingProvenance = 'sql-seed';
+            if (forcePrune && !unpinnedDestructive) slot.forcePrune = true;
+            if (retryTargetId) slot.expectedTargetId ??= retryTargetId;
+            if (slot.reportOnDrain) {
+              this.failedSyncs.set(key, {
+                scope,
+                sessionId,
+                localScopeVerified: slot.localScopeVerified,
+                provenance,
+                forcePrune: forcePrune && !unpinnedDestructive,
+                expectedTargetId: retryTargetId,
+                mode: unpinnedDestructive ? 'report-only' : 'retry',
+                error,
+                unreported: true,
+              });
+            }
+          };
           try {
             const outcome = await this.executeOnce(
               sessionId,
@@ -532,49 +556,17 @@ export class SessionArchiveWorker {
             );
             if (outcome.status === 'committed' || outcome.status === 'unchanged') {
               const existingFailed = this.failedSyncs.get(key);
-              if (existingFailed && !existingFailed.pruneOnly) {
+              if (existingFailed && existingFailed.mode !== 'prune') {
                 this.failedSyncs.delete(key);
               }
             } else {
-              const retryTargetId = resolvedTargetId ?? expectedTargetId;
-              const keepForcePrune = retryForcePrune(retryTargetId);
-              if (provenance === 'sql-seed') slot.pendingProvenance = 'sql-seed';
-              if (keepForcePrune) slot.forcePrune = true;
-              if (retryTargetId) slot.expectedTargetId ??= retryTargetId;
-              if (slot.reportOnDrain) {
-                const detail =
-                  outcome.status === 'blocked' ? `blocked (${outcome.reason})` : outcome.status;
-                this.failedSyncs.set(key, {
-                  scope,
-                  sessionId,
-                  localScopeVerified: slot.localScopeVerified,
-                  provenance,
-                  forcePrune: keepForcePrune,
-                  expectedTargetId: retryTargetId,
-                  error: new Error(`Archive sync did not commit for ${key}: ${detail}`),
-                  unreported: true,
-                });
-              }
+              const detail =
+                outcome.status === 'blocked' ? `blocked (${outcome.reason})` : outcome.status;
+              recordFailure(new Error(`Archive sync did not commit for ${key}: ${detail}`));
             }
             if (!slot.rerun) return outcome;
           } catch (error) {
-            const retryTargetId = resolvedTargetId ?? expectedTargetId;
-            const keepForcePrune = retryForcePrune(retryTargetId);
-            if (provenance === 'sql-seed') slot.pendingProvenance = 'sql-seed';
-            if (keepForcePrune) slot.forcePrune = true;
-            if (retryTargetId) slot.expectedTargetId ??= retryTargetId;
-            if (slot.reportOnDrain) {
-              this.failedSyncs.set(key, {
-                scope,
-                sessionId,
-                localScopeVerified: slot.localScopeVerified,
-                provenance,
-                forcePrune: keepForcePrune,
-                expectedTargetId: retryTargetId,
-                error,
-                unreported: true,
-              });
-            }
+            recordFailure(error);
             // If a coalesced caller requested a rerun while this pass failed, execute the follow-up pass.
             if (!slot.rerun) throw error;
           }
@@ -893,12 +885,12 @@ export class SessionArchiveWorker {
               provenance: 'native',
               forcePrune: true,
               expectedTargetId: pinnedTargetId,
-              pruneOnly: true,
+              mode: 'prune',
               error: undefined,
               unreported: false,
             });
           }
-        } else if (this.failedSyncs.get(scopedKey)?.pruneOnly) {
+        } else if (this.failedSyncs.get(scopedKey)?.mode === 'prune') {
           this.failedSyncs.delete(scopedKey);
         }
       };
