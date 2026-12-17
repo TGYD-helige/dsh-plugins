@@ -18,6 +18,8 @@ import {
   type DshStorageResolverService,
   type NativeAttachmentStoreLike,
   type ObjectStorageTransport,
+  type PruneArchivedMessagesInput,
+  type PruneArchivedMessagesResult,
   type SessionArchiveRecord,
   type StorageBackend,
 } from '../index.js';
@@ -139,22 +141,28 @@ function createArchiveMemoryBackend(label: string) {
         archives.set(key, { ...current, status: 'blocked', blockedReason: reason });
       }
     }),
-    pruneArchivedMessages: vi.fn(async (input) => {
-      const key = archiveKey(input.scope, input.sessionId);
-      const current = archives.get(key);
-      if (current?.status !== 'committed' || !current.objectKey) {
-        return { prunedCount: 0, cleanupWatermark: null, skippedReason: 'not-committed' as const };
-      }
-      if (current.revision !== input.expectedRevision) {
-        return {
-          prunedCount: 0,
-          cleanupWatermark: current.cleanupWatermark ?? null,
-          skippedReason: 'revision-mismatch' as const,
-        };
-      }
-      archives.set(key, { ...current, cleanupWatermark: input.coveredSeq });
-      return { prunedCount: 1, cleanupWatermark: input.coveredSeq };
-    }),
+    pruneArchivedMessages: vi.fn(
+      async (input: PruneArchivedMessagesInput): Promise<PruneArchivedMessagesResult> => {
+        const key = archiveKey(input.scope, input.sessionId);
+        const current = archives.get(key);
+        if (current?.status !== 'committed' || !current.objectKey) {
+          return {
+            prunedCount: 0,
+            cleanupWatermark: null,
+            skippedReason: 'not-committed' as const,
+          };
+        }
+        if (current.revision !== input.expectedRevision) {
+          return {
+            prunedCount: 0,
+            cleanupWatermark: current.cleanupWatermark ?? null,
+            skippedReason: 'revision-mismatch' as const,
+          };
+        }
+        archives.set(key, { ...current, cleanupWatermark: input.coveredSeq });
+        return { prunedCount: 1, cleanupWatermark: input.coveredSeq };
+      },
+    ),
   } satisfies StorageBackend & {
     archives: Map<string, SessionArchiveRecord>;
     sessions: Map<string, any>;
@@ -2916,7 +2924,44 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
       expectedRevision: 1,
       coveredSeq: 6,
       pruneActiveBeforeSeq: 4,
+      verifiedMessageEvents: [
+        { id: 'u1', seq: 1 },
+        { id: 'u2', seq: 6 },
+      ],
     });
+    expect(backend.archives.get(`scope-p\0${sessId}`)?.cleanupWatermark).toBe(6);
+
+    // 4. If the remote object was deleted/corrupted before an unchanged cleanup retry,
+    //    do NOT prune on the missing backup — re-upload a fresh verified revision (rev 2) first.
+    const committedRev1 = backend.archives.get(`scope-p\0${sessId}`)!;
+    transport.objects.delete(committedRev1.objectKey);
+    backend.archives.set(`scope-p\0${sessId}`, { ...committedRev1, cleanupWatermark: null });
+    const healOutcome = await service.requestSync(sessId, {
+      scope: 'scope-p',
+      localScopeVerified: true,
+    });
+    expect(healOutcome.status).toBe('committed');
+    if (healOutcome.status === 'committed') {
+      expect(healOutcome.revision).toBe(2);
+    }
+    expect(backend.archives.get(`scope-p\0${sessId}`)?.cleanupWatermark).toBe(6);
+
+    // 5. When cleanup is skipped due to `checkpoint-missing`, drainArchive() retries cleanup once
+    //    the checkpoint arrives and advances cleanupWatermark.
+    const rev2 = backend.archives.get(`scope-p\0${sessId}`)!;
+    backend.archives.set(`scope-p\0${sessId}`, { ...rev2, cleanupWatermark: null });
+    backend.pruneArchivedMessages.mockResolvedValueOnce({
+      prunedCount: 0,
+      cleanupWatermark: null,
+      skippedReason: 'checkpoint-missing',
+    });
+    const skippedSync = await service.requestSync(sessId, {
+      scope: 'scope-p',
+      localScopeVerified: true,
+    });
+    expect(skippedSync).toEqual({ status: 'unchanged', revision: 2 });
+    expect(backend.archives.get(`scope-p\0${sessId}`)?.cleanupWatermark).toBeNull();
+    await service.drainArchive();
     expect(backend.archives.get(`scope-p\0${sessId}`)?.cleanupWatermark).toBe(6);
   });
 

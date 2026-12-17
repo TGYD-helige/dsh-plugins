@@ -132,6 +132,18 @@ export class SessionArchiveWorker {
    * Retried once per explicit `drain()` after transient outages and cleared on commit/unchanged.
    */
   private readonly failedSyncs = new Map<string, FailedSyncEntry>();
+  /**
+   * Bounded one-shot retry queue for cleanup deferred due to `checkpoint-missing` or
+   * `archive-in-progress`. Drained once per explicit `drain()` without spinning.
+   */
+  private readonly pendingPruneRetries = new Map<
+    string,
+    {
+      readonly scope: StorageScope | undefined;
+      readonly sessionId: string;
+      readonly localScopeVerified: boolean;
+    }
+  >();
   /** Shared session destination ownership map (`scopedSessionKey -> destinationId`). */
   private readonly sessionDestinations: Map<string, string>;
   /** Active coalesced drain promise so concurrent callers share the exact same result/error. */
@@ -319,6 +331,17 @@ export class SessionArchiveWorker {
             provenance: entry.provenance,
             reportOnDrain: true,
             forcePrune: entry.forcePrune,
+          }).catch(() => {});
+        }
+        // Snapshot deferred cleanup retries once per explicit drain (bounded).
+        for (const [key, entry] of [...this.pendingPruneRetries.entries()]) {
+          const existingSlot = this.slots.get(key);
+          if (existingSlot?.inFlight || existingSlot?.debounceTimer) continue;
+          this.pendingPruneRetries.delete(key);
+          void this.requestSync(entry.sessionId, {
+            scope: entry.scope,
+            localScopeVerified: entry.localScopeVerified,
+            forcePrune: true,
           }).catch(() => {});
         }
 
@@ -588,6 +611,7 @@ export class SessionArchiveWorker {
     let bytes: Uint8Array | undefined;
     let coveredSeq = -1;
     let latestCompactionSeq: number | null = null;
+    let verifiedMessageEvents: Array<{ readonly id: string; readonly seq: number }> = [];
     let attachmentRefs: TypedAttachmentRef[] = [];
     let stableSnapshot = snapshot;
     for (let attempt = 0; attempt < this.maxStabilityRetries; attempt++) {
@@ -610,6 +634,7 @@ export class SessionArchiveWorker {
         bytes = candidateBytes;
         coveredSeq = inspected.coveredSeq;
         latestCompactionSeq = inspected.latestCompactionSeq;
+        verifiedMessageEvents = inspected.verifiedMessageEvents;
         attachmentRefs = inspected.attachmentRefs;
         stableSnapshot = after;
         break;
@@ -693,7 +718,10 @@ export class SessionArchiveWorker {
           );
 
           // Skip redundant uploads only when the file digest, path, destination, AND every
-          // verified attachment identity/key/version/digest are unchanged.
+          // verified attachment identity/key/version/digest are unchanged. When SQL pruning
+          // will run on this unchanged pass, first verify that the committed remote object
+          // still exists and matches its expected checksum — if missing or damaged, fall
+          // through to upload a fresh verified revision before pruning any SQL rows.
           if (
             existing &&
             existing.status === 'committed' &&
@@ -703,10 +731,31 @@ export class SessionArchiveWorker {
             existing.coveredSeq >= coveredSeq &&
             attachmentsManifestEqual(existing.attachments, syncedAttachments)
           ) {
-            return {
-              unchanged: true as const,
-              revision: existing.revision,
-            };
+            const needsCleanup = Boolean(
+              this.deps.pruneArchivedMessages &&
+                (forcePrune ||
+                  existing.cleanupWatermark == null ||
+                  existing.cleanupWatermark < existing.coveredSeq),
+            );
+            if (!needsCleanup) {
+              return {
+                unchanged: true as const,
+                revision: existing.revision,
+              };
+            }
+            const remoteVerified = await verifyStoredObjectChecksum(destination.transport, {
+              key: existing.objectKey,
+              versionId: existing.objectVersion ?? undefined,
+              expectedSha256: existing.sha256,
+              expectedSizeBytes: existing.sizeBytes,
+              signal,
+            });
+            if (remoteVerified.verified) {
+              return {
+                unchanged: true as const,
+                revision: existing.revision,
+              };
+            }
           }
 
           // Use a unique candidate object key per revision so failed CAS never clobbers committed objects.
@@ -754,6 +803,17 @@ export class SessionArchiveWorker {
         expectedDestinationId ? { expectedDestinationId } : undefined,
       );
 
+      const handlePruneResult = (pruneRes: PruneArchivedMessagesResult | undefined) => {
+        if (
+          pruneRes?.skippedReason === 'checkpoint-missing' ||
+          pruneRes?.skippedReason === 'archive-in-progress'
+        ) {
+          this.pendingPruneRetries.set(scopedKey, { scope, sessionId, localScopeVerified });
+        } else {
+          this.pendingPruneRetries.delete(scopedKey);
+        }
+      };
+
       if (uploadPhase.unchanged) {
         if (
           this.deps.pruneArchivedMessages &&
@@ -762,13 +822,15 @@ export class SessionArchiveWorker {
             existing.cleanupWatermark == null ||
             existing.cleanupWatermark < existing.coveredSeq)
         ) {
-          await pruneOnBackend({
+          const pruneRes = await pruneOnBackend({
             scope: archiveScope,
             sessionId,
             expectedRevision: existing.revision,
             coveredSeq: existing.coveredSeq,
             pruneActiveBeforeSeq: latestCompactionSeq,
+            verifiedMessageEvents,
           });
+          handlePruneResult(pruneRes);
         }
         return { status: 'unchanged', revision: uploadPhase.revision };
       }
@@ -796,13 +858,15 @@ export class SessionArchiveWorker {
       this.deps.localOwnership?.confirm(sessionId, scope);
       this.deps.pendingSqlSeedProvenance?.delete(scopedKey);
       if (this.deps.pruneArchivedMessages) {
-        await pruneOnBackend({
+        const pruneRes = await pruneOnBackend({
           scope: archiveScope,
           sessionId,
           expectedRevision: commit.revision,
           coveredSeq,
           pruneActiveBeforeSeq: latestCompactionSeq,
+          verifiedMessageEvents,
         });
+        handlePruneResult(pruneRes);
       }
       return {
         status: 'committed',
@@ -876,6 +940,7 @@ export class SessionArchiveWorker {
   ): Promise<{
     coveredSeq: number;
     latestCompactionSeq: number | null;
+    verifiedMessageEvents: Array<{ readonly id: string; readonly seq: number }>;
     attachmentRefs: TypedAttachmentRef[];
   }> {
     const handle = await persistence.open(sessionId as any, 'read', { signal });
@@ -884,11 +949,19 @@ export class SessionArchiveWorker {
       const events = read.events;
       let coveredSeq = -1;
       let latestCompactionSeq: number | null = null;
+      const verifiedMessageEvents: Array<{ readonly id: string; readonly seq: number }> = [];
       for (const rawEvent of events) {
         const event = rawEvent as any;
         if (typeof event.seq === 'number') {
           if (event.seq > coveredSeq) coveredSeq = event.seq;
-          if (
+          if (event.type === 'user/message' && typeof event.data?.id === 'string') {
+            verifiedMessageEvents.push({ id: event.data.id, seq: event.seq });
+          } else if (
+            event.type === 'assistant/message' &&
+            typeof event.data?.message?.id === 'string'
+          ) {
+            verifiedMessageEvents.push({ id: event.data.message.id, seq: event.seq });
+          } else if (
             event.type === 'compaction/end' &&
             event.data?.error === undefined &&
             (latestCompactionSeq === null || event.seq > latestCompactionSeq)
@@ -897,7 +970,12 @@ export class SessionArchiveWorker {
           }
         }
       }
-      return { coveredSeq, latestCompactionSeq, attachmentRefs: collectAttachmentRefs(events) };
+      return {
+        coveredSeq,
+        latestCompactionSeq,
+        verifiedMessageEvents,
+        attachmentRefs: collectAttachmentRefs(events),
+      };
     } finally {
       await handle.close();
     }

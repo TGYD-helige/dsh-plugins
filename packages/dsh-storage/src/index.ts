@@ -267,6 +267,7 @@ interface SessionAccum {
 /** Metadata key for our usage bookkeeping — namespaced so other writers' fields never collide with it. */
 const LAST_USAGE_KEY = 'dsh-storage:lastUsage';
 const TOKEN_BASELINE_KEY = 'dsh-storage:token-baseline';
+const MESSAGE_COUNT_BASELINE_KEY = 'dsh-storage:message-count-baseline';
 const ARCHIVE_IN_PROGRESS = 'dsh-storage:archive-in-progress';
 const PARENT_SESSION_KEY = 'dsh-storage:parentSessionId';
 
@@ -550,7 +551,11 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
           // Preserve every existing metadata field; we only own our key.
           // The baseline distinguishes cumulative active totals from a
           // restart's fresh-segment deltas during archive recovery.
-          metadata: { [TOKEN_BASELINE_KEY]: row.totalTokens, ...(row.metadata ?? {}) },
+          metadata: {
+            [TOKEN_BASELINE_KEY]: row.totalTokens,
+            [MESSAGE_COUNT_BASELINE_KEY]: row.messageCount,
+            ...(row.metadata ?? {}),
+          },
           usageSample: usageSampleOfMetadata(row.metadata?.[LAST_USAGE_KEY]),
         };
       }
@@ -558,7 +563,11 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       console.error(`[dsh-storage] ${backend.name} error:`, error);
       throw error;
     }
-    return { messageCount: 0, totalTokens: 0, metadata: { [TOKEN_BASELINE_KEY]: 0 } };
+    return {
+      messageCount: 0,
+      totalTokens: 0,
+      metadata: { [TOKEN_BASELINE_KEY]: 0, [MESSAGE_COUNT_BASELINE_KEY]: 0 },
+    };
   }
 
   ctx.effect(() => {
@@ -641,6 +650,7 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
               // committed, and this first baseline survives every retry until
               // the archive actually succeeds.
               accum.metadata[TOKEN_BASELINE_KEY] = accum.totalTokens;
+              accum.metadata[MESSAGE_COUNT_BASELINE_KEY] = accum.messageCount;
               accum.metadata[ARCHIVE_IN_PROGRESS] = true;
             }
             const id = await backend.archiveSession(sessionId);

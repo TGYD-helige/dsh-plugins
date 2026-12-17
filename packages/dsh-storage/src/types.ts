@@ -139,6 +139,12 @@ export interface PruneArchivedMessagesInput {
    * checkpoint row is persisted in SQL.
    */
   readonly pruneActiveBeforeSeq?: number | null;
+  /**
+   * Projected message identities (`{ id, seq }`) verified to exist in the committed native
+   * archive object. When supplied, any prunable SQL candidate missing from this set (or with a
+   * mismatched seq) indicates a divergent tail and causes pruning to fail closed without deletion.
+   */
+  readonly verifiedMessageEvents?: ReadonlyArray<{ readonly id: string; readonly seq: number }>;
   /** Maximum rows deleted per short transaction batch (default 100). */
   readonly batchSize?: number;
 }
@@ -150,7 +156,8 @@ export interface PruneArchivedMessagesResult {
     | 'revision-mismatch'
     | 'not-committed'
     | 'checkpoint-missing'
-    | 'archive-in-progress';
+    | 'archive-in-progress'
+    | 'divergent-rows';
 }
 
 /** Opaque, stable storage scope supplied by the host for multi-tenant isolation. */

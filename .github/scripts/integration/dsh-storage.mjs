@@ -1010,97 +1010,8 @@ async function backendOnlyLeg(dbProvider) {
       },
     };
 
-    const sessId = SessionId('sess-seaweedfs-e2e');
-    const seedCtx = new Context();
-    new PersistedSessionDataService(seedCtx);
-    const seedSession = Session.fromData(
-      await seedCtx.sessionData.create({
-        version: SESSION_FORMAT_VERSION,
-        id: sessId,
-        cwd: s3WorkDir,
-        createdAt: 1700002000000,
-        isSeeded: false,
-        delegationDepth: 0,
-      }),
-      { mode: 'create' },
-    );
-    seedSession.append('turn/start', { turn: 1 });
-    seedSession.append(
-      'user/message',
-      {
-        id: 'sw-u1',
-        role: 'user',
-        content: [
-          { type: 'text', text: 'upload me to seaweedfs' },
-          { type: 'file', attachment: attRef },
-        ],
-        source: { kind: 'user' },
-      },
-      { surfaceOp: 'append' },
-    );
-    seedSession.append('compaction/start', { compactionId: 'sw-cmp-1', turn: 1 });
-    seedSession.append('compaction/summary', {
-      compactionId: 'sw-cmp-1',
-      turn: 1,
-      shadowedRange: { start: 1, end: 1 },
-      shadowedSeqs: [1],
-      summary: 'summary',
-    });
-    seedSession.append('compaction/end', { compactionId: 'sw-cmp-1', turn: 1 });
-    seedSession.append('turn/end', { turn: 1 });
-    seedSession.append(
-      'user/message',
-      {
-        id: 'sw-u2',
-        role: 'user',
-        content: [{ type: 'text', text: 'after compaction' }],
-        source: { kind: 'user' },
-      },
-      { surfaceOp: 'append' },
-    );
-    const seedHeader = seedSession.header;
-    const seedEvents = seedSession.snapshotEvents();
-    await seedCtx.fiber.dispose();
-
-    const ctx = new Context();
-    await jsonl.apply(ctx, { root: sessionsRoot, compression: 'none' });
-    ctx.provide('attachments', attStore);
-    const persistence = ctx.get('sessionPersistence');
-    const handle = await persistence.create(seedHeader);
-    await handle.append(seedEvents);
-    await handle.flush();
-    await handle.close();
-
-    // Seed matching SQL rows including the utility_compressor checkpoint so pruning can run.
-    await backend.upsertMessage({
-      id: 'sw-u1',
-      sessionId: sessId,
-      historyId: null,
-      type: 'user',
-      content: 'upload me to seaweedfs',
-      metadata: { event: 'user/message', seq: 1 },
-      createdAt: new Date(1700002000100),
-    });
-    await backend.upsertMessage({
-      id: 'sw-cmp-1',
-      sessionId: sessId,
-      historyId: null,
-      type: 'utility_compressor',
-      content: '[]',
-      metadata: { event: 'compaction/end', seq: 4 },
-      createdAt: new Date(1700002000200),
-    });
-    await backend.upsertMessage({
-      id: 'sw-u2',
-      sessionId: sessId,
-      historyId: null,
-      type: 'user',
-      content: 'after compaction',
-      metadata: { event: 'user/message', seq: 6 },
-      createdAt: new Date(1700002000300),
-    });
-
-    apply(ctx, {
+    const sessId = SessionId('sess-s3-multiprocess-e2e');
+    const storageConfig = {
       enabled: true,
       database: { enabled: true, provider: dbProvider, url },
       archive: {
@@ -1118,50 +1029,249 @@ async function backendOnlyLeg(dbProvider) {
         },
         retention: { pruneArchivedMessages: true },
       },
-    });
-    const service = ctx.get('dshStorage');
+    };
 
-    const syncOutcome = await service.requestSync(sessId, { localScopeVerified: true });
-    assert(
-      syncOutcome.status === 'committed' && syncOutcome.revision === 1,
-      `SeaweedFS archive sync failed: ${JSON.stringify(syncOutcome)}`,
+    const bootWorker = async () => {
+      const workerCtx = new Context();
+      new PersistedSessionDataService(workerCtx);
+      await jsonl.apply(workerCtx, { root: sessionsRoot, compression: 'none' });
+      workerCtx.provide('attachments', attStore);
+      apply(workerCtx, storageConfig);
+      return {
+        ctx: workerCtx,
+        persistence: workerCtx.get('sessionPersistence'),
+        service: workerCtx.get('dshStorage'),
+      };
+    };
+
+    // Process 1: project real DSH events (attachment, tool-call/result, real compaction snapshot,
+    // post-compaction message), flush, archive to S3, and verify opt-in SQL pruning.
+    const p1 = await bootWorker();
+    const session1 = Session.fromData(
+      await p1.ctx.sessionData.create({
+        version: SESSION_FORMAT_VERSION,
+        id: sessId,
+        cwd: s3WorkDir,
+        createdAt: 1700002000000,
+        isSeeded: false,
+        delegationDepth: 0,
+      }),
+      { mode: 'create' },
     );
-    const archivedManifest = await backend.readArchive('', sessId);
+    const appendAndEmit = async (worker, session, type, data, opts) => {
+      const ev = session.append(type, data, opts);
+      await worker.ctx.events.parallel('session/event', session, ev);
+      return ev;
+    };
+    await appendAndEmit(p1, session1, 'turn/start', { turn: 1 });
+    await appendAndEmit(
+      p1,
+      session1,
+      'user/message',
+      {
+        id: 'sw-u1',
+        role: 'user',
+        content: [
+          { type: 'text', text: 'upload me to s3' },
+          { type: 'file', attachment: attRef },
+        ],
+        source: { kind: 'user' },
+      },
+      { surfaceOp: 'append' },
+    );
+    await appendAndEmit(
+      p1,
+      session1,
+      'assistant/message',
+      {
+        message: {
+          id: 'sw-a1',
+          role: 'assistant',
+          content: [
+            {
+              type: 'tool-call',
+              id: 'sw-call-1',
+              name: 'read_file',
+              arguments: JSON.stringify({ path: 'report.txt' }),
+            },
+          ],
+          source: { kind: 'model', model: 'deepseek-v4-flash' },
+        },
+        usage: { inputTokens: 10, outputTokens: 5 },
+      },
+      { surfaceOp: 'append' },
+    );
+    await appendAndEmit(
+      p1,
+      session1,
+      'tool/result',
+      {
+        message: {
+          id: 'sw-tr-1',
+          role: 'tool',
+          toolCallId: 'sw-call-1',
+          content: [{ type: 'text', text: 'tool-output-verified' }],
+          source: { kind: 'tool', callId: 'sw-call-1' },
+        },
+      },
+      { surfaceOp: 'append' },
+    );
+    await appendAndEmit(p1, session1, 'compaction/start', { compactionId: 'sw-cmp-1', turn: 1 });
+    await appendAndEmit(p1, session1, 'compaction/summary', {
+      compactionId: 'sw-cmp-1',
+      turn: 1,
+      shadowedRange: { start: 1, end: 3 },
+      shadowedSeqs: [1, 2, 3],
+      summary: 'summary with tool output',
+    });
+    await appendAndEmit(p1, session1, 'compaction/end', { compactionId: 'sw-cmp-1', turn: 1 });
+    await appendAndEmit(p1, session1, 'turn/end', { turn: 1 });
+    await appendAndEmit(
+      p1,
+      session1,
+      'user/message',
+      {
+        id: 'sw-u2',
+        role: 'user',
+        content: [{ type: 'text', text: 'after compaction' }],
+        source: { kind: 'user' },
+      },
+      { surfaceOp: 'append' },
+    );
+
+    const p1Events = session1.snapshotEvents();
+    const h1 = await p1.persistence.create(session1.header);
+    await h1.append(p1Events);
+    await h1.flush();
+    await h1.close();
+    await p1.ctx.events.parallel('session/flush', session1);
+
+    const sync1 = await p1.service.requestSync(sessId, { localScopeVerified: true });
     assert(
-      archivedManifest?.cleanupWatermark === 6,
-      `expected cleanupWatermark=6 after SeaweedFS sync, got ${archivedManifest?.cleanupWatermark}`,
+      sync1.status === 'committed' && sync1.revision === 1,
+      `Process 1 S3 archive sync failed: ${JSON.stringify(sync1)}`,
+    );
+    await p1.service.drainArchive();
+
+    const p1LastSeq = p1Events.at(-1).seq;
+    const manifest1 = await backend.readArchive('', sessId);
+    assert(
+      manifest1?.cleanupWatermark === p1LastSeq,
+      `expected cleanupWatermark=${p1LastSeq} after Process 1 sync, got ${manifest1?.cleanupWatermark}`,
     );
     const postPruneMsgs = await prisma.aiMessage.findMany({
       where: { sessionId: sessId },
-      select: { metadata: true },
+      select: { type: true, content: true, metadata: true },
     });
     const postPruneIds = postPruneMsgs.map(
       (r) => (typeof r.metadata === 'string' ? JSON.parse(r.metadata) : r.metadata)?.id,
     );
-    assert(!postPruneIds.includes('sw-u1'), 'pre-compaction SQL row was not pruned');
     assert(
-      postPruneIds.includes('sw-cmp-1') && postPruneIds.includes('sw-u2'),
-      `checkpoint or post-compaction row missing: ${JSON.stringify(postPruneIds)}`,
+      !postPruneIds.includes('sw-u1') && !postPruneIds.includes('sw-a1'),
+      `pre-compaction SQL rows were not pruned: ${JSON.stringify(postPruneIds)}`,
     );
+    const cpRow = postPruneMsgs.find((r) => r.type === 'utility_compressor');
+    assert(
+      cpRow && JSON.parse(cpRow.content).length > 0 && postPruneIds.includes('sw-u2'),
+      `real utility_compressor checkpoint or post-compaction row missing: ${JSON.stringify(postPruneIds)}`,
+    );
+    await p1.ctx.fiber.dispose();
 
-    // Simulate ephemeral local loss: wipe both the local JSONL session dir and the attachment file.
+    // Wipe ALL local state before starting Process 2.
     rmSync(sessionsRoot, { recursive: true, force: true });
     mkdirSync(sessionsRoot, { recursive: true });
     rmSync(attPath, { force: true });
 
-    const prep = await service.prepareSession(sessId);
+    // Process 2: fresh Cordis context + fresh persistence, cold restore, verify ordered history,
+    // tool result, and attachment hash, then append a new turn and archive rev 2.
+    const p2 = await bootWorker();
+    const prep2 = await p2.service.prepareSession(sessId);
     assert(
-      prep.state === 'restored-from-archive',
-      `expected restored-from-archive from SeaweedFS, got ${JSON.stringify(prep)}`,
+      prep2.state === 'restored-from-archive',
+      `Process 2 expected restored-from-archive, got ${JSON.stringify(prep2)}`,
     );
-    const restoredAtt = await service.ensureLocalAttachment(sessId, { kind: 'file', ref: attRef });
+    const readH2 = await p2.persistence.open(sessId, 'read');
+    const restored2 = await readH2.read(0);
+    await readH2.close();
+    assert(
+      restored2.events.length === p1Events.length,
+      `Process 2 restored event count mismatch: ${restored2.events.length} !== ${p1Events.length}`,
+    );
+    assert(
+      restored2.events.some(
+        (e) => e.type === 'tool/result' && JSON.stringify(e.data).includes('tool-output-verified'),
+      ),
+      'Process 2 restored history missing tool/result payload',
+    );
+    const restoredAtt = await p2.service.ensureLocalAttachment(sessId, {
+      kind: 'file',
+      ref: attRef,
+    });
     assert(
       restoredAtt.restored === true &&
-        readFileSync(attPath, 'utf8') === 'seaweedfs-verified-attachment-payload',
-      `attachment restore from SeaweedFS failed: ${JSON.stringify(restoredAtt)}`,
+        createHash('sha256').update(readFileSync(attPath)).digest('hex') === attId,
+      `Process 2 attachment restore hash mismatch: ${JSON.stringify(restoredAtt)}`,
     );
-    await ctx.fiber.dispose();
-    console.log(`${dbProvider} + RustFS S3 archive/prune/cold-restore E2E passed`);
+
+    const session2 = Session.fromData(
+      await p2.ctx.sessionData.open(readH2.header, restored2.events),
+      { mode: 'resume' },
+    );
+    const evU3 = await appendAndEmit(
+      p2,
+      session2,
+      'user/message',
+      {
+        id: 'sw-u3',
+        role: 'user',
+        content: [{ type: 'text', text: 'turn 2 after cold restore' }],
+        source: { kind: 'user' },
+      },
+      { surfaceOp: 'append' },
+    );
+    const writeH2 = await p2.persistence.open(sessId, 'write');
+    await writeH2.append([evU3]);
+    await writeH2.flush();
+    await writeH2.close();
+    await p2.ctx.events.parallel('session/flush', session2);
+
+    const sync2 = await p2.service.requestSync(sessId, { localScopeVerified: true });
+    assert(
+      sync2.status === 'committed' && sync2.revision === 2,
+      `Process 2 S3 archive sync rev 2 failed: ${JSON.stringify(sync2)}`,
+    );
+    await p2.ctx.fiber.dispose();
+
+    // Wipe local state a second time and cold-restore in Process 3 to assert exactly-once history.
+    rmSync(sessionsRoot, { recursive: true, force: true });
+    mkdirSync(sessionsRoot, { recursive: true });
+
+    const p3 = await bootWorker();
+    const prep3 = await p3.service.prepareSession(sessId);
+    assert(
+      prep3.state === 'restored-from-archive',
+      `Process 3 expected restored-from-archive, got ${JSON.stringify(prep3)}`,
+    );
+    const readH3 = await p3.persistence.open(sessId, 'read');
+    const restored3 = await readH3.read(0);
+    await readH3.close();
+    const expectedTotal = p1Events.length + 1;
+    assert(
+      restored3.events.length === expectedTotal,
+      `Process 3 exactly-once count mismatch: ${restored3.events.length} !== ${expectedTotal}`,
+    );
+    const seqs3 = restored3.events.map((e) => e.seq);
+    assert(
+      seqs3.every((s, idx) => s === idx),
+      `Process 3 restored seqs are not strictly monotonic 0..N-1: ${JSON.stringify(seqs3)}`,
+    );
+    assert(
+      restored3.events.filter((e) => e.type === 'user/message' && e.data?.id === 'sw-u3').length ===
+        1,
+      'Process 3 missing or duplicated sw-u3 turn',
+    );
+    await p3.ctx.fiber.dispose();
+    console.log(`${dbProvider} + S3 multi-process archive/prune/cold-restore E2E passed`);
   }
 
   await prisma.$disconnect();
