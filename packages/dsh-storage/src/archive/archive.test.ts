@@ -1314,4 +1314,209 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
     expect(transportA.putObject).not.toHaveBeenCalled();
     expect(transportA.getObject).not.toHaveBeenCalled();
   });
+
+  it('archives changed child sessions independently without compaction, does not block drainArchive on unrelated SQL writes, and authorizes prepared historical attachments', async () => {
+    const persistenceRoot = join(tempRoot, 'isolation', 'sessions');
+    const attachmentRoot = join(tempRoot, 'isolation', 'att');
+    const { mkdir } = await import('node:fs/promises');
+    const storagePersistence = await import('../persistence.js');
+    await storagePersistence.apply(ctx, { root: persistenceRoot, compression: 'none' });
+    const persistence = ctx.get('sessionPersistence')!;
+    const attStore = createDiskAttachmentStore(attachmentRoot);
+
+    const allowedBytes = new Uint8Array(Buffer.from('historical-seed-attachment'));
+    const unrelatedBytes = new Uint8Array(Buffer.from('unrelated-attachment-on-disk'));
+    const allowedId = sha256(allowedBytes);
+    const unrelatedId = sha256(unrelatedBytes);
+    const allowedRef = {
+      attachmentId: allowedId,
+      name: 'seed.txt',
+      bytes: allowedBytes.byteLength,
+    };
+    const unrelatedRef = {
+      attachmentId: unrelatedId,
+      name: 'other.txt',
+      bytes: unrelatedBytes.byteLength,
+    };
+    await mkdir(join(attachmentRoot, 'attachments', 'v1', 'files'), { recursive: true });
+    await writeFile(attStore.fileHostPath(allowedRef)!, allowedBytes);
+    await writeFile(attStore.fileHostPath(unrelatedRef)!, unrelatedBytes);
+
+    const backend = createArchiveMemoryBackend('isolation');
+    const transport = createMemoryTransport();
+    ctx.provide('attachments' as any, attStore);
+    ctx.provide('dshStorageResolver', {
+      leaseBackend: vi.fn(async () => ({ backend, release: vi.fn() })),
+    } satisfies DshStorageResolverService);
+    ctx.provide('dshArchiveTransport', transport);
+
+    // Default triggers: compaction=true, sessionRollover=true, turnDebounceMs=0 (no global turn backup).
+    apply(ctx, {
+      enabled: true,
+      database: { enabled: false, provider: 'sqlite', url: '' },
+      archive: { enabled: true, provider: 'custom', persistenceRoot },
+    });
+
+    const service = ctx.get('dshStorage')!;
+
+    // 1. P1: Uncompacted child session syncs independently on completion + dispose without global turn backups.
+    const childId = SessionId('child-uncompacted');
+    const childBuilt = await buildNativeSession(childId, tempRoot, (session) => {
+      session.append(
+        'user/message',
+        {
+          id: 'cu1' as any,
+          role: 'user',
+          content: [{ type: 'text', text: 'child task' }],
+          source: { kind: 'user' },
+        },
+        { surfaceOp: 'append' },
+      );
+    });
+    const ch = await persistence.create(childBuilt.header);
+    await ch.append(childBuilt.events);
+    await ch.flush();
+    await ch.close();
+
+    const childSess = { id: childId };
+    service.bindSession(childSess, 'scope-a');
+    ctx.emit(
+      'session/event',
+      childSess as any,
+      {
+        type: 'subagent/descriptor',
+        seq: 1,
+        time: 100,
+        data: { version: 1, mode: 'subagent', provider: 'test', label: 'worker' },
+      } as any,
+    );
+    ctx.emit(
+      'session/event',
+      childSess as any,
+      { type: 'turn/end', seq: 2, time: 101, data: {} } as any,
+    );
+    ctx.emit('session/disposed', childSess as any);
+    await service.drainArchive();
+
+    expect(transport.putObject).toHaveBeenCalledTimes(1);
+    expect(backend.archives.get(`scope-a\0${childId}`)?.revision).toBe(1);
+
+    // A regular root session with default turnDebounceMs=0 still does NOT trigger per-turn backup.
+    const rootId = SessionId('root-no-turn-backup');
+    const rootSess = { id: rootId };
+    service.bindSession(rootSess, 'scope-a');
+    ctx.emit(
+      'session/event',
+      rootSess as any,
+      { type: 'turn/end', seq: 1, time: 102, data: {} } as any,
+    );
+    await service.drainArchive();
+    expect(transport.putObject).toHaveBeenCalledTimes(1);
+
+    // 2. P2: Unrelated stalled SQL mirror write (e.g. session/title) MUST NOT block drainArchive().
+    let releaseHungSql!: () => void;
+    const hungSql = new Promise<void>((resolve) => {
+      releaseHungSql = resolve;
+    });
+    const origUpsert = backend.upsertEvent.getMockImplementation()!;
+    backend.upsertEvent.mockImplementationOnce(async (msg, sess) => {
+      await hungSql;
+      return origUpsert(msg, sess);
+    });
+    const slowTenantSess = { id: 'slow-tenant-session' };
+    service.bindSession(slowTenantSess, 'scope-slow');
+    ctx.emit(
+      'session/event',
+      slowTenantSess as any,
+      { type: 'session/title', seq: 1, time: 200, data: { title: 'Slow Title' } } as any,
+    );
+    // drainArchive resolves immediately while the unrelated SQL upsert is still pending.
+    let drainResolved = false;
+    const drainPromise = service.drainArchive().then(() => {
+      drainResolved = true;
+    });
+    await drainPromise;
+    expect(drainResolved).toBe(true);
+    // Release the hung SQL task so test teardown shutdown finishes cleanly.
+    releaseHungSql();
+
+    // 3. P2: Verified SQL seed and warm restart before first archive authorize referenced historical
+    //    attachments without eager downloads, while still rejecting unrelated references.
+    transport.getObject.mockClear();
+    const seedAttId = SessionId('sess-seed-att');
+    const seedBuilt = await buildNativeSession(seedAttId, tempRoot, (session) => {
+      session.append(
+        'user/message',
+        {
+          id: 'su1' as any,
+          role: 'user',
+          content: [{ type: 'file', attachment: allowedRef }],
+          source: { kind: 'user' },
+        } as any,
+        { surfaceOp: 'append' },
+      );
+    });
+    const seedPrep = await service.prepareSession(seedAttId, {
+      scope: 'scope-a',
+      loadUnarchivedSqlSeed: async () => ({
+        header: seedBuilt.header,
+        events: seedBuilt.events,
+        verifiedComplete: true,
+      }),
+    });
+    expect(seedPrep).toEqual({ state: 'reconstructed-from-sql' });
+
+    const seedLocal = await service.ensureLocalAttachment(
+      seedAttId,
+      { kind: 'file', ref: allowedRef },
+      { scope: 'scope-a' },
+    );
+    expect(seedLocal).toEqual({ restored: false, hostPath: attStore.fileHostPath(allowedRef) });
+    expect(transport.getObject).not.toHaveBeenCalled();
+
+    await expect(
+      service.ensureLocalAttachment(
+        seedAttId,
+        { kind: 'file', ref: unrelatedRef },
+        { scope: 'scope-a' },
+      ),
+    ).rejects.toThrow(/not authorized/i);
+
+    // Warm restart (fresh Context) before first archive: local-ready prepare also authorizes historical refs.
+    const ctxWarm = new Context();
+    onTestFinished(() => ctxWarm.fiber.dispose());
+    await storagePersistence.apply(ctxWarm, { root: persistenceRoot, compression: 'none' });
+    ctxWarm.provide('attachments' as any, attStore);
+    ctxWarm.provide('dshStorageResolver', {
+      leaseBackend: vi.fn(async () => ({ backend, release: vi.fn() })),
+    } satisfies DshStorageResolverService);
+    ctxWarm.provide('dshArchiveTransport', transport);
+    apply(ctxWarm, {
+      enabled: true,
+      database: { enabled: false, provider: 'sqlite', url: '' },
+      archive: { enabled: true, provider: 'custom', persistenceRoot },
+    });
+    const warmService = ctxWarm.get('dshStorage')!;
+    const warmPrep = await warmService.prepareSession(seedAttId, {
+      scope: 'scope-a',
+      localScopeVerified: true,
+    });
+    expect(warmPrep.state).toBe('local-ready');
+
+    const warmLocal = await warmService.ensureLocalAttachment(
+      seedAttId,
+      { kind: 'file', ref: allowedRef },
+      { scope: 'scope-a' },
+    );
+    expect(warmLocal).toEqual({ restored: false, hostPath: attStore.fileHostPath(allowedRef) });
+    expect(transport.getObject).not.toHaveBeenCalled();
+
+    await expect(
+      warmService.ensureLocalAttachment(
+        seedAttId,
+        { kind: 'file', ref: unrelatedRef },
+        { scope: 'scope-a' },
+      ),
+    ).rejects.toThrow(/not authorized/i);
+  });
 });

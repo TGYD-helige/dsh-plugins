@@ -26,7 +26,12 @@ import type {
 } from '@deepseek-ai/dsh-session-persistence';
 import { type BackendRouter, normalizeScope, scopedSessionKey } from '../backend-router.js';
 import type { SessionArchiveRecord, StorageScope } from '../types.js';
-import { atomicWriteFile, extractAttachmentRefsFromEvent, sha256Hex } from './attachments.js';
+import {
+  atomicWriteFile,
+  extractAttachmentRefsFromEvent,
+  sha256Hex,
+  type TypedAttachmentRef,
+} from './attachments.js';
 import type { ArchiveDestinationRouter, LocalSessionOwnership } from './transport.js';
 
 export interface SqlReconstructionCandidate {
@@ -139,6 +144,21 @@ function verifyTranscriptMatchesSeed(
   return null;
 }
 
+function collectAttachmentRefs(events: readonly SessionEvent[]): TypedAttachmentRef[] {
+  const refs: TypedAttachmentRef[] = [];
+  const seen = new Set<string>();
+  for (const event of events) {
+    for (const item of extractAttachmentRefsFromEvent(event)) {
+      const key = `${item.kind}:${item.ref.attachmentId}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        refs.push(item);
+      }
+    }
+  }
+  return refs;
+}
+
 async function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return promise;
   signal.throwIfAborted();
@@ -166,6 +186,11 @@ export class SessionPreparer {
       readonly persistenceRoot?: string;
       readonly localOwnership?: LocalSessionOwnership;
       readonly pendingSqlSeedProvenance?: Set<string>;
+      readonly onVerifiedAttachments?: (
+        scope: StorageScope | undefined,
+        sessionId: string,
+        refs: readonly TypedAttachmentRef[],
+      ) => void;
     },
   ) {}
 
@@ -321,6 +346,7 @@ export class SessionPreparer {
       const localHandle = await persistence.open(sessionId as any, 'read', { signal });
       let localMaxSeq = -1;
       let localParent: string | undefined;
+      let localAttachments: TypedAttachmentRef[] = [];
       try {
         localParent =
           typeof (localHandle.header as any)?.parentSession === 'string'
@@ -331,6 +357,7 @@ export class SessionPreparer {
           (max, ev) => (typeof ev.seq === 'number' && ev.seq > max ? ev.seq : max),
           -1,
         );
+        localAttachments = collectAttachmentRefs(read.events);
       } finally {
         await localHandle.close();
       }
@@ -341,6 +368,7 @@ export class SessionPreparer {
       );
 
       if (!isStaleBehindArchive) {
+        this.deps.onVerifiedAttachments?.(scope, sessionId, localAttachments);
         return {
           result: { state: 'local-ready', archive },
           verifiedParent,
@@ -417,6 +445,7 @@ export class SessionPreparer {
         const handle = await persistence.open(sessionId as any, 'read', { signal });
         let currentMaxSeq = -1;
         let currentParent: string | undefined;
+        let currentAttachments: TypedAttachmentRef[] = [];
         try {
           currentParent =
             typeof (handle.header as any)?.parentSession === 'string'
@@ -427,6 +456,7 @@ export class SessionPreparer {
             (max, ev) => (typeof ev.seq === 'number' && ev.seq > max ? ev.seq : max),
             -1,
           );
+          currentAttachments = collectAttachmentRefs(read.events);
         } finally {
           await handle.close();
         }
@@ -441,6 +471,7 @@ export class SessionPreparer {
           };
         }
         this.deps.localOwnership?.confirm(sessionId, scope);
+        this.deps.onVerifiedAttachments?.(scope, sessionId, currentAttachments);
         return {
           result: { state: 'local-ready', archive },
           verifiedParent: currentParent ?? sqlParent,
@@ -469,6 +500,7 @@ export class SessionPreparer {
       // Reopen through DSH to verify the installed artifact, events, and coveredSeq.
       let restoredMaxSeq = -1;
       let restoredParent: string | undefined;
+      let restoredAttachments: TypedAttachmentRef[] = [];
       try {
         const handle = await persistence.open(sessionId as any, 'read', { signal });
         try {
@@ -486,6 +518,7 @@ export class SessionPreparer {
               `Restored archive log for '${sessionId}' only reaches seq ${restoredMaxSeq}, expected >= ${archive.coveredSeq}`,
             );
           }
+          restoredAttachments = collectAttachmentRefs(read.events);
         } finally {
           await handle.close();
         }
@@ -500,6 +533,7 @@ export class SessionPreparer {
       }
 
       this.deps.localOwnership?.confirm(sessionId, scope);
+      this.deps.onVerifiedAttachments?.(scope, sessionId, restoredAttachments);
       return {
         result: { state: 'restored-from-archive', archive },
         verifiedParent: restoredParent ?? sqlParent,
@@ -592,6 +626,7 @@ export class SessionPreparer {
 
       let seedMaxSeq = -1;
       let seedParent: string | undefined;
+      let seedAttachments: TypedAttachmentRef[] = [];
       try {
         const verifyHandle = await persistence.open(sessionId as any, 'read', { signal });
         try {
@@ -613,6 +648,7 @@ export class SessionPreparer {
             (max, ev) => (typeof ev.seq === 'number' && ev.seq > max ? ev.seq : max),
             -1,
           );
+          seedAttachments = collectAttachmentRefs(read.events);
         } finally {
           await verifyHandle.close();
         }
@@ -623,6 +659,7 @@ export class SessionPreparer {
 
       this.deps.localOwnership?.confirm(sessionId, scope);
       this.deps.pendingSqlSeedProvenance?.add(scopedKey);
+      this.deps.onVerifiedAttachments?.(scope, sessionId, seedAttachments);
       return {
         result: { state: 'reconstructed-from-sql' },
         verifiedParent: seedParent ?? sqlParent,

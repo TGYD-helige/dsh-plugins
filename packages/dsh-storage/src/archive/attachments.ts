@@ -262,6 +262,28 @@ export class AttachmentSyncManager {
   }
 
   /**
+   * Establish scoped session authorization for attachment references already verified
+   * from native persistence (e.g. after `prepareSession` warm reuse or SQL seed
+   * reconstruction) without triggering eager uploads or downloads.
+   */
+  authorizeSessionReferences(
+    scope: StorageScope | undefined,
+    sessionId: string,
+    refs: readonly TypedAttachmentRef[],
+  ): void {
+    if (refs.length === 0) return;
+    const sKey = this.sessionKey(scope, sessionId);
+    let allowed = this.authorizedBySession.get(sKey);
+    if (!allowed) {
+      allowed = new Set();
+      this.authorizedBySession.set(sKey, allowed);
+    }
+    for (const item of refs) {
+      allowed.add(`${item.kind}:${item.ref.attachmentId}`);
+    }
+  }
+
+  /**
    * Admit attachment references from an authorized `session/event` and queue
    * background whole-file uploads (raw saves without a session event are never admitted).
    */
