@@ -52,8 +52,6 @@ export interface SyncSessionOptions {
   readonly signal?: AbortSignal;
   /** Internal: mark fire-and-forget event/rollover triggers so failures surface on `drain()`. */
   readonly reportOnDrain?: boolean;
-  /** Internal: pin retry to the logical destination already resolved on a prior failed attempt. */
-  readonly expectedDestinationId?: string;
 }
 
 interface SyncSlot {
@@ -64,7 +62,6 @@ interface SyncSlot {
   pendingProvenance: 'native' | 'sql-seed';
   localScopeVerified: boolean;
   reportOnDrain: boolean;
-  pinnedDestinationId?: string;
   debounceTimer?: ReturnType<typeof setTimeout>;
   debounceResolvers: Array<{
     resolve: (outcome: SyncSessionOutcome) => void;
@@ -77,7 +74,6 @@ interface FailedSyncEntry {
   readonly sessionId: string;
   readonly localScopeVerified: boolean;
   readonly provenance: 'native' | 'sql-seed';
-  readonly pinnedDestinationId?: string;
   error: unknown;
   unreported: boolean;
 }
@@ -126,6 +122,11 @@ export class SessionArchiveWorker {
    * Retried once per explicit `drain()` after transient outages and cleared on commit/unchanged.
    */
   private readonly failedSyncs = new Map<string, FailedSyncEntry>();
+  /**
+   * Logical destination pinned for uncommitted sessions after a destination has been resolved,
+   * independent of `reportOnDrain` so both direct and automatic retries stay pinned until commit.
+   */
+  private readonly pinnedDestinations = new Map<string, string>();
   /** Active coalesced drain promise so concurrent callers share the exact same result/error. */
   private activeDrain?: Promise<void>;
   private readonly maxStabilityRetries = 3;
@@ -255,11 +256,6 @@ export class SessionArchiveWorker {
     if (options?.provenance === 'sql-seed') slot.pendingProvenance = 'sql-seed';
     if (options?.localScopeVerified) slot.localScopeVerified = true;
     if (options?.reportOnDrain) slot.reportOnDrain = true;
-    const pinnedFromPriorFailure =
-      options?.expectedDestinationId ?? this.failedSyncs.get(key)?.pinnedDestinationId;
-    if (pinnedFromPriorFailure && !slot.pinnedDestinationId) {
-      slot.pinnedDestinationId = pinnedFromPriorFailure;
-    }
 
     let run: Promise<SyncSessionOutcome>;
     if (slot.inFlight) {
@@ -306,7 +302,6 @@ export class SessionArchiveWorker {
             scope: entry.scope,
             localScopeVerified: entry.localScopeVerified,
             provenance: entry.provenance,
-            expectedDestinationId: entry.pinnedDestinationId,
             reportOnDrain: true,
           }).catch(() => {});
         }
@@ -326,7 +321,6 @@ export class SessionArchiveWorker {
               const promise = this.requestSync(slot.sessionId, {
                 scope: slot.scope,
                 localScopeVerified: slot.localScopeVerified,
-                expectedDestinationId: slot.pinnedDestinationId,
                 reportOnDrain: true,
               });
               if (waiters.length > 0) {
@@ -446,10 +440,6 @@ export class SessionArchiveWorker {
               scope,
               provenance,
               slot.localScopeVerified,
-              slot.pinnedDestinationId,
-              (resolvedDestId) => {
-                if (!slot.pinnedDestinationId) slot.pinnedDestinationId = resolvedDestId;
-              },
             );
             if (outcome.status === 'committed' || outcome.status === 'unchanged') {
               this.failedSyncs.delete(key);
@@ -463,7 +453,6 @@ export class SessionArchiveWorker {
                   sessionId,
                   localScopeVerified: slot.localScopeVerified,
                   provenance,
-                  pinnedDestinationId: slot.pinnedDestinationId,
                   error: new Error(`Archive sync did not commit for ${key}: ${detail}`),
                   unreported: true,
                 });
@@ -478,7 +467,6 @@ export class SessionArchiveWorker {
                 sessionId,
                 localScopeVerified: slot.localScopeVerified,
                 provenance,
-                pinnedDestinationId: slot.pinnedDestinationId,
                 error,
                 unreported: true,
               });
@@ -506,8 +494,6 @@ export class SessionArchiveWorker {
     scope: StorageScope | undefined,
     provenance: 'native' | 'sql-seed',
     localScopeVerified: boolean,
-    pinnedDestinationId?: string,
-    onDestinationResolved?: (destinationId: string) => void,
     signal?: AbortSignal,
   ): Promise<SyncSessionOutcome> {
     const persistence = this.deps.getPersistence();
@@ -641,11 +627,10 @@ export class SessionArchiveWorker {
     const expectedDestinationId =
       existing && existing.revision > 0 && existing.destinationId
         ? existing.destinationId
-        : pinnedDestinationId;
+        : this.pinnedDestinations.get(scopedKey);
     const uploadPhase = await this.deps.destinationRouter.withDestination(
       scope,
       async (destination) => {
-        onDestinationResolved?.(destination.destinationId);
         // Reuse verified manifest attachment entries from the same destination before
         // requiring local bytes (supports continuation after ephemeral local cache wipe).
         const syncedAttachments = await this.deps.attachmentSync.syncReferences(
@@ -688,6 +673,11 @@ export class SessionArchiveWorker {
           relativePath,
         );
 
+        // Pin this logical destination before sending session bytes so first-revision
+        // retries stay pinned to the same destination even after `putObject` failures.
+        if (!existing || existing.revision === 0) {
+          this.pinnedDestinations.set(scopedKey, destination.destinationId);
+        }
         const put = await destination.transport.putObject({
           key: candidateKey,
           body: bytes,
@@ -724,6 +714,7 @@ export class SessionArchiveWorker {
     );
 
     if (uploadPhase.unchanged) {
+      this.pinnedDestinations.delete(scopedKey);
       return { status: 'unchanged', revision: uploadPhase.revision };
     }
 
@@ -759,6 +750,7 @@ export class SessionArchiveWorker {
 
     this.deps.localOwnership?.confirm(sessionId, scope);
     this.deps.pendingSqlSeedProvenance?.delete(scopedKey);
+    this.pinnedDestinations.delete(scopedKey);
     return {
       status: 'committed',
       revision: commit.revision,

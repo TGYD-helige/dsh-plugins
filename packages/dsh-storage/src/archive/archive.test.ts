@@ -2132,6 +2132,97 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
     await service.drainArchive();
     expect(backendA.archives.get(`scope-a\0${sessId}`)?.revision).toBe(1);
 
+    // 1b. Direct public requestSync (without reportOnDrain) pins dest-a across retries too.
+    const directId = SessionId('pin-direct-sess');
+    const directBuilt = await buildNativeSession(directId, tempRoot, (session) => {
+      session.append(
+        'user/message',
+        {
+          id: 'd1' as any,
+          role: 'user',
+          content: [{ type: 'text', text: 'direct retry pin' }],
+          source: { kind: 'user' },
+        },
+        { surfaceOp: 'append' },
+      );
+    });
+    const dh = await persistence.create(directBuilt.header);
+    await dh.append(directBuilt.events);
+    await dh.flush();
+    await dh.close();
+    service.bindSession({ id: directId }, 'scope-a');
+
+    failPutA = true;
+    await expect(service.requestSync(directId, { scope: 'scope-a' })).rejects.toThrow(
+      /transient outage on dest-a/i,
+    );
+    activeDest = 'dest-b';
+    transportB.putObject.mockClear();
+    await expect(service.requestSync(directId, { scope: 'scope-a' })).rejects.toThrow(
+      /destination mismatch/i,
+    );
+    expect(transportB.putObject).not.toHaveBeenCalled();
+    activeDest = 'dest-a';
+    failPutA = false;
+    expect((await service.requestSync(directId, { scope: 'scope-a' })).status).toBe('committed');
+
+    // 1c. Attachment-only failure at dest-a prevents a subsequent first requestSync from writing to dest-b.
+    const attOnlyBytes = new Uint8Array(Buffer.from('att-only-pin-bytes'));
+    const attOnlyId = sha256(attOnlyBytes);
+    const attOnlyRef = { attachmentId: attOnlyId, name: 'ao.txt', bytes: attOnlyBytes.byteLength };
+    await writeFile(attStore.fileHostPath(attOnlyRef)!, attOnlyBytes);
+    const attOnlySessId = SessionId('pin-att-only-sess');
+    const attOnlyBuilt = await buildNativeSession(attOnlySessId, tempRoot, (session) => {
+      session.append(
+        'user/message',
+        {
+          id: 'ao1' as any,
+          role: 'user',
+          content: [{ type: 'file', attachment: attOnlyRef }],
+          source: { kind: 'user' },
+        } as any,
+        { surfaceOp: 'append' },
+      );
+    });
+    const aoh = await persistence.create(attOnlyBuilt.header);
+    await aoh.append(attOnlyBuilt.events);
+    await aoh.flush();
+    await aoh.close();
+
+    const attOnlySess = { id: attOnlySessId };
+    service.bindSession(attOnlySess, 'scope-a');
+    failPutA = true;
+    ctx.emit(
+      'session/event',
+      attOnlySess as any,
+      {
+        type: 'user/message',
+        seq: 0,
+        time: 105,
+        data: {
+          id: 'ao1',
+          role: 'user',
+          content: [{ type: 'file', attachment: attOnlyRef }],
+          source: { kind: 'user' },
+        },
+      } as any,
+    );
+    await expect(service.drainArchive()).rejects.toThrow(/transient outage on dest-a/i);
+
+    activeDest = 'dest-b';
+    transportB.putObject.mockClear();
+    await expect(service.requestSync(attOnlySessId, { scope: 'scope-a' })).rejects.toThrow(
+      /destination mismatch/i,
+    );
+    expect(transportB.putObject).not.toHaveBeenCalled();
+
+    activeDest = 'dest-a';
+    failPutA = false;
+    expect((await service.requestSync(attOnlySessId, { scope: 'scope-a' })).status).toBe(
+      'committed',
+    );
+    await service.drainArchive();
+
     // 2. P1: Empty drain followed by microtasks + new sync held on flush -> second drain MUST wait.
     let releaseFlush!: () => void;
     const holdFlush = new Promise<void>((resolve) => {

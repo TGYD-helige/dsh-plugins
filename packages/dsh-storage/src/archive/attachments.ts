@@ -522,6 +522,15 @@ export class AttachmentSyncManager {
 
       const cacheKey = this.dedupKey(scope, destination.destinationId, item.kind, id);
       const errKey = this.errorKey(scope, item.kind, id);
+      const pendingFailure = this.failedUploads.get(errKey);
+      if (
+        pendingFailure?.expectedDestinationId &&
+        pendingFailure.expectedDestinationId !== destination.destinationId
+      ) {
+        throw new Error(
+          `Archive destination mismatch for attachment '${id}': expected '${pendingFailure.expectedDestinationId}', got '${destination.destinationId}'`,
+        );
+      }
       const reusable = this.uploaded.get(cacheKey) ?? manifestByKey.get(seenKey);
       const reusableMatchesRef =
         Boolean(reusable) &&
