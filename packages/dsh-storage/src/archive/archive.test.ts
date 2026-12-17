@@ -1672,4 +1672,245 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
     );
     expect(merged?.metadata?.attachments).toEqual([{ kind: 'file', ref: toolFileRef }]);
   });
+
+  it('withholds attachment auth on failed parent checks, retries failed child and attachment uploads after recovery, and tracks non-SQL native child events', async () => {
+    const persistenceRoot = join(tempRoot, 'recovery', 'sessions');
+    const attachmentRoot = join(tempRoot, 'recovery', 'att');
+    const { mkdir } = await import('node:fs/promises');
+    await jsonl.apply(ctx, { root: persistenceRoot, compression: 'none' });
+    const persistence = ctx.get('sessionPersistence')!;
+    const attStore = createDiskAttachmentStore(attachmentRoot);
+
+    const childFileBytes = new Uint8Array(Buffer.from('child-secret-file'));
+    const childFileId = sha256(childFileBytes);
+    const childFileRef = {
+      attachmentId: childFileId,
+      name: 'child.txt',
+      bytes: childFileBytes.byteLength,
+    };
+    const retryFileBytes = new Uint8Array(Buffer.from('retry-attachment-file'));
+    const retryFileId = sha256(retryFileBytes);
+    const retryFileRef = {
+      attachmentId: retryFileId,
+      name: 'retry.txt',
+      bytes: retryFileBytes.byteLength,
+    };
+    await mkdir(join(attachmentRoot, 'attachments', 'v1', 'files'), { recursive: true });
+    await writeFile(attStore.fileHostPath(childFileRef)!, childFileBytes);
+    await writeFile(attStore.fileHostPath(retryFileRef)!, retryFileBytes);
+
+    const backend = createArchiveMemoryBackend('recovery');
+    const transport = createMemoryTransport();
+    let failLeaseOnce = false;
+    const archiveResolver: DshArchiveResolverService = {
+      leaseDestination: vi.fn(async () => {
+        if (failLeaseOnce) {
+          failLeaseOnce = false;
+          throw new Error('transient destination lease outage');
+        }
+        return { destinationId: 'dest-rec', prefix: 'rec/', transport };
+      }),
+    };
+
+    ctx.provide('attachments' as any, attStore);
+    ctx.provide('dshStorageResolver', {
+      leaseBackend: vi.fn(async () => ({ backend, release: vi.fn() })),
+    } satisfies DshStorageResolverService);
+    ctx.provide('dshArchiveResolver', archiveResolver);
+
+    apply(ctx, {
+      enabled: true,
+      database: { enabled: false, provider: 'sqlite', url: '' },
+      archive: { enabled: true, provider: 'custom', persistenceRoot },
+    });
+
+    const service = ctx.get('dshStorage')!;
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    // 1. P1: Failed expectedParentSessionId check MUST NOT authorize historical attachments.
+    const parentCheckedChildId = SessionId('child-parent-check');
+    const parentBuilt = await buildNativeSession(parentCheckedChildId, tempRoot, (session) => {
+      session.append(
+        'user/message',
+        {
+          id: 'p1' as any,
+          role: 'user',
+          content: [{ type: 'file', attachment: childFileRef }],
+          source: { kind: 'user' },
+        } as any,
+        { surfaceOp: 'append' },
+      );
+    });
+    const childHeaderWithParent = {
+      ...parentBuilt.header,
+      parentSession: SessionId('real-parent'),
+    };
+    const ph = await persistence.create(childHeaderWithParent as any);
+    await ph.append(parentBuilt.events);
+    await ph.flush();
+    await ph.close();
+
+    await expect(
+      service.ensureLocalAttachment(
+        parentCheckedChildId,
+        { kind: 'file', ref: childFileRef },
+        { scope: 'scope-a' },
+      ),
+    ).rejects.toThrow(/not authorized/i);
+
+    await expect(
+      service.prepareSession(parentCheckedChildId, {
+        scope: 'scope-a',
+        localScopeVerified: true,
+        expectedParentSessionId: 'wrong-parent',
+      }),
+    ).rejects.toThrow(/parent mismatch/i);
+
+    // Still rejected after failed parent check!
+    await expect(
+      service.ensureLocalAttachment(
+        parentCheckedChildId,
+        { kind: 'file', ref: childFileRef },
+        { scope: 'scope-a' },
+      ),
+    ).rejects.toThrow(/not authorized/i);
+
+    // Succeeds once caller validation passes.
+    const okPrep = await service.prepareSession(parentCheckedChildId, {
+      scope: 'scope-a',
+      localScopeVerified: true,
+      expectedParentSessionId: 'real-parent',
+    });
+    expect(okPrep.state).toBe('local-ready');
+    const okAtt = await service.ensureLocalAttachment(
+      parentCheckedChildId,
+      { kind: 'file', ref: childFileRef },
+      { scope: 'scope-a' },
+    );
+    expect(okAtt).toEqual({ restored: false, hostPath: attStore.fileHostPath(childFileRef) });
+
+    // 2. P1: Child upload failure at turn/end + disposal retains dirty state for next drainArchive after recovery.
+    const retryChildId = SessionId('child-retry-after-outage');
+    const retryChildBuilt = await buildNativeSession(retryChildId, tempRoot, (session) => {
+      session.append(
+        'user/message',
+        {
+          id: 'rc1' as any,
+          role: 'user',
+          content: [{ type: 'text', text: 'must survive outage' }],
+          source: { kind: 'user' },
+        },
+        { surfaceOp: 'append' },
+      );
+    });
+    const rch = await persistence.create(retryChildBuilt.header);
+    await rch.append(retryChildBuilt.events);
+    await rch.flush();
+    await rch.close();
+
+    let failChildPuts = true;
+    const origPut = transport.putObject.getMockImplementation()!;
+    transport.putObject.mockImplementation(async (params) => {
+      if (failChildPuts && params.key.includes(retryChildId)) {
+        throw new Error('transient S3 PUT outage');
+      }
+      return origPut(params);
+    });
+
+    const retryChildSess = { id: retryChildId, header: { parentSession: 'parent-1' } };
+    service.bindSession(retryChildSess, 'scope-a');
+    ctx.emit(
+      'session/event',
+      retryChildSess as any,
+      { type: 'turn/end', seq: 1, time: 100, data: {} } as any,
+    );
+    ctx.emit('session/disposed', retryChildSess as any);
+
+    await expect(service.drainArchive()).rejects.toThrow(/transient S3 PUT outage/i);
+    expect(backend.archives.get(`scope-a\0${retryChildId}`)).toBeUndefined();
+
+    // Storage recovers -> second drainArchive retries and commits revision 1.
+    failChildPuts = false;
+    await service.drainArchive();
+    expect(backend.archives.get(`scope-a\0${retryChildId}`)?.revision).toBe(1);
+
+    // Third drainArchive performs zero additional PUTs (dirty state cleared after commit).
+    transport.putObject.mockClear();
+    await service.drainArchive();
+    expect(transport.putObject).not.toHaveBeenCalled();
+
+    // 3. P2: Transient destination lease failure on attachment admission retries on re-admission/drain.
+    const attRetrySess = { id: 'sess-att-lease-retry' };
+    service.bindSession(attRetrySess, 'scope-a');
+    failLeaseOnce = true;
+    ctx.emit(
+      'session/event',
+      attRetrySess as any,
+      {
+        type: 'user/message',
+        seq: 1,
+        time: 200,
+        data: {
+          id: 'u-att-retry',
+          role: 'user',
+          content: [{ type: 'file', attachment: retryFileRef }],
+          source: { kind: 'user' },
+        },
+      } as any,
+    );
+    await expect(service.drainArchive()).rejects.toThrow(/transient destination lease outage/i);
+    expect([...transport.objects.keys()].some((k) => k.includes(retryFileId))).toBe(false);
+
+    // After destination recovers, re-admitting and draining uploads the attachment cleanly.
+    ctx.emit(
+      'session/event',
+      attRetrySess as any,
+      {
+        type: 'user/message',
+        seq: 2,
+        time: 201,
+        data: {
+          id: 'u-att-retry-2',
+          role: 'user',
+          content: [{ type: 'file', attachment: retryFileRef }],
+          source: { kind: 'user' },
+        },
+      } as any,
+    );
+    await service.drainArchive();
+    expect([...transport.objects.keys()].some((k) => k.includes(retryFileId))).toBe(true);
+
+    // 4. P2: Child with header.parentSession emitting only non-SQL native events still syncs on dispose/drain.
+    const nonSqlChildId = SessionId('child-non-sql-event');
+    const nonSqlBuilt = await buildNativeSession(nonSqlChildId, tempRoot, (session) => {
+      session.append(
+        'user/message',
+        {
+          id: 'ns1' as any,
+          role: 'user',
+          content: [{ type: 'text', text: 'native only' }],
+          source: { kind: 'user' },
+        },
+        { surfaceOp: 'append' },
+      );
+    });
+    const nsh = await persistence.create(nonSqlBuilt.header);
+    await nsh.append(nonSqlBuilt.events);
+    await nsh.flush();
+    await nsh.close();
+
+    backend.upsertEvent.mockClear();
+    const nonSqlChildSess = { id: nonSqlChildId, header: { parentSession: 'parent-1' } };
+    service.bindSession(nonSqlChildSess, 'scope-a');
+    ctx.emit(
+      'session/event',
+      nonSqlChildSess as any,
+      { type: 'model/selection', seq: 1, time: 300, data: { model: 'deepseek-chat' } } as any,
+    );
+    ctx.emit('session/disposed', nonSqlChildSess as any);
+    await service.drainArchive();
+
+    expect(backend.archives.get(`scope-a\0${nonSqlChildId}`)?.revision).toBe(1);
+    expect(backend.upsertEvent).not.toHaveBeenCalled();
+  });
 });

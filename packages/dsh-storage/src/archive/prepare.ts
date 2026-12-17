@@ -84,6 +84,7 @@ interface SharedPrepareOutcome {
   readonly result: PrepareSessionResult;
   readonly verifiedParent?: string;
   readonly maxSeq: number;
+  readonly verifiedAttachments?: readonly TypedAttachmentRef[];
   readonly absentEverywhere?: boolean;
   readonly unarchivedMissingLocal?: boolean;
 }
@@ -281,6 +282,12 @@ export class SessionPreparer {
         this.deps.localOwnership?.confirm(sessionId, scope);
       }
 
+      // Authorize verified historical attachments ONLY after caller-specific parent and continuity
+      // checks have passed, so a rejected caller never gains attachment access.
+      if (result.state !== 'gap' && outcome.verifiedAttachments?.length) {
+        this.deps.onVerifiedAttachments?.(scope, sessionId, outcome.verifiedAttachments);
+      }
+
       return result;
     } finally {
       releaseCallerClaim();
@@ -388,11 +395,11 @@ export class SessionPreparer {
       );
 
       if (!isStaleBehindArchive) {
-        this.deps.onVerifiedAttachments?.(scope, sessionId, localAttachments);
         return {
           result: { state: 'local-ready', archive },
           verifiedParent,
           maxSeq: localMaxSeq,
+          verifiedAttachments: localAttachments,
         };
       }
     }
@@ -491,11 +498,11 @@ export class SessionPreparer {
           };
         }
         this.deps.localOwnership?.confirm(sessionId, scope);
-        this.deps.onVerifiedAttachments?.(scope, sessionId, currentAttachments);
         return {
           result: { state: 'local-ready', archive },
           verifiedParent: currentParent ?? sqlParent,
           maxSeq: currentMaxSeq,
+          verifiedAttachments: currentAttachments,
         };
       }
       if (
@@ -553,11 +560,11 @@ export class SessionPreparer {
       }
 
       this.deps.localOwnership?.confirm(sessionId, scope);
-      this.deps.onVerifiedAttachments?.(scope, sessionId, restoredAttachments);
       return {
         result: { state: 'restored-from-archive', archive },
         verifiedParent: restoredParent ?? sqlParent,
         maxSeq: restoredMaxSeq,
+        verifiedAttachments: restoredAttachments,
       };
     }
 
@@ -679,11 +686,11 @@ export class SessionPreparer {
 
       this.deps.localOwnership?.confirm(sessionId, scope);
       this.deps.pendingSqlSeedProvenance?.add(scopedKey);
-      this.deps.onVerifiedAttachments?.(scope, sessionId, seedAttachments);
       return {
         result: { state: 'reconstructed-from-sql' },
         verifiedParent: seedParent ?? sqlParent,
         maxSeq: seedMaxSeq,
+        verifiedAttachments: seedAttachments,
       };
     }
 
