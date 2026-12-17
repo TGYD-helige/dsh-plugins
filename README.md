@@ -40,7 +40,7 @@ This is an early dsh-preview ecosystem. The plugin shapes, config schemas, and s
 
 | @amaster.ai/dsh-* | dsh | cordis | @a2a-js/sdk (dsh-a2a) |
 | --- | --- | --- | --- |
-| 0.1.x | `*` (peer) / `0.3.0-rc.2` (tested) | `^4.0.1` (tested `4.2.0`) | `^1.1.0` (A2A 1.0 + v0.3 compat) |
+| 0.1.x | `0.1.5-rc.1+` (min, `*` peer) / `0.3.0-rc.2` (tested) | `^4.0.1` (tested `4.2.0`) | `^1.1.0` (A2A 1.0 + v0.3 compat) |
 
 dsh is in developer preview and **will** break compatibility between releases. All `@deepseek-ai/dsh-*` peer dependencies use `*` so neither pnpm nor npm blocks installs when dsh moves to a new prerelease line (npm rejects prerelease versions against non-`*` ranges unless the exact release tuple is named). Minimum compatible and tested dsh versions are recorded in this matrix instead.
 
