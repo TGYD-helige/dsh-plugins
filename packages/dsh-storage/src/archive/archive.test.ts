@@ -1988,8 +1988,16 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
       { type: 'compaction/end', seq: 2, time: 500, data: { compactionId: 'c1', turn: 0 } } as any,
     );
 
-    // First drain rejects while S3 outage is active, and SQL lease was NOT held during S3 putObject.
-    await expect(service.drainArchive()).rejects.toThrow(/transient regular-session S3 outage/i);
+    // Concurrent first drains BOTH reject while S3 outage is active, and SQL lease was NOT held during S3 putObject.
+    const [d1, d2] = await Promise.allSettled([service.drainArchive(), service.drainArchive()]);
+    expect(d1.status).toBe('rejected');
+    expect(d2.status).toBe('rejected');
+    if (d1.status === 'rejected') {
+      expect(String(d1.reason)).toMatch(/transient regular-session S3 outage/i);
+    }
+    if (d2.status === 'rejected') {
+      expect(String(d2.reason)).toMatch(/transient regular-session S3 outage/i);
+    }
     expect(sqlLeasesDuringPut).toBe(0);
     expect(backend.archives.get(`scope-a\0${sessId}`)).toBeUndefined();
 

@@ -122,6 +122,8 @@ export class SessionArchiveWorker {
    * Retried once per explicit `drain()` after transient outages and cleared on commit/unchanged.
    */
   private readonly failedSyncs = new Map<string, FailedSyncEntry>();
+  /** Active coalesced drain promise so concurrent callers share the exact same result/error. */
+  private activeDrain?: Promise<void>;
   private readonly maxStabilityRetries = 3;
 
   constructor(
@@ -276,7 +278,16 @@ export class SessionArchiveWorker {
   }
 
   /** Flush every debounced, in-flight, and previously failed `reportOnDrain` sync job (plus event-driven attachment uploads). */
-  async drain(): Promise<void> {
+  drain(): Promise<void> {
+    if (this.activeDrain) return this.activeDrain;
+    const run = this.runDrain().finally(() => {
+      if (this.activeDrain === run) this.activeDrain = undefined;
+    });
+    this.activeDrain = run;
+    return run;
+  }
+
+  private async runDrain(): Promise<void> {
     const failures: unknown[] = [];
     const seenFailureKeys = new Set<string>();
 
@@ -294,6 +305,7 @@ export class SessionArchiveWorker {
       }).catch(() => {});
     }
 
+    let firstIteration = true;
     for (;;) {
       const syncTasks: Array<{
         key: string;
@@ -327,9 +339,11 @@ export class SessionArchiveWorker {
         }
       }
 
+      const retryFailedUploads = firstIteration;
+      firstIteration = false;
       const [syncResults, uploadResult] = await Promise.all([
         Promise.allSettled(syncTasks.map((t) => t.promise)),
-        this.deps.attachmentSync.drainUploads().then(
+        this.deps.attachmentSync.drainUploads({ retryFailed: retryFailedUploads }).then(
           () => ({ status: 'fulfilled' as const }),
           (reason) => ({ status: 'rejected' as const, reason }),
         ),

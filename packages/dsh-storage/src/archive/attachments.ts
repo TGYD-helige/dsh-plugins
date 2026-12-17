@@ -247,6 +247,9 @@ export class AttachmentSyncManager {
     }
   >();
 
+  /** Active coalesced drain promise so concurrent callers share the exact same result/error. */
+  private activeDrain?: Promise<void>;
+
   constructor(
     private readonly getAttachments: () => NativeAttachmentStoreLike | undefined,
     private readonly destinations: ArchiveDestinationRouter,
@@ -402,35 +405,46 @@ export class AttachmentSyncManager {
   }
 
   /** Wait for all queued event-driven attachment uploads to settle and surface any failures. */
-  async drainUploads(): Promise<void> {
-    // Snapshot previously failed admissions once per explicit drain so transient outages
-    // retry after recovery without spinning in a loop on persistent failures.
-    if (this.failedUploads.size > 0) {
-      const byScope = new Map<StorageScope | undefined, TypedAttachmentRef[]>();
-      for (const [key, entry] of [...this.failedUploads.entries()]) {
-        if (this.inFlightUploads.has(key)) continue;
-        const list = byScope.get(entry.scope) ?? [];
-        list.push(entry.item);
-        byScope.set(entry.scope, list);
+  drainUploads(options?: { retryFailed?: boolean }): Promise<void> {
+    if (this.activeDrain) return this.activeDrain;
+    const retryFailed = options?.retryFailed ?? true;
+    const run = (async () => {
+      // Snapshot previously failed admissions once per explicit drain so transient outages
+      // retry after recovery without spinning in a loop on persistent failures.
+      if (retryFailed && this.failedUploads.size > 0) {
+        const byScope = new Map<StorageScope | undefined, TypedAttachmentRef[]>();
+        for (const [key, entry] of [...this.failedUploads.entries()]) {
+          if (this.inFlightUploads.has(key)) continue;
+          const list = byScope.get(entry.scope) ?? [];
+          list.push(entry.item);
+          byScope.set(entry.scope, list);
+        }
+        for (const [scope, items] of byScope.entries()) {
+          this.enqueueUploadBatch(scope, items);
+        }
       }
-      for (const [scope, items] of byScope.entries()) {
-        this.enqueueUploadBatch(scope, items);
-      }
-    }
 
-    while (this.pendingUploads.size > 0) {
-      await Promise.allSettled([...this.pendingUploads]);
-    }
-    const errors: unknown[] = [];
-    for (const entry of this.failedUploads.values()) {
-      if (entry.unreported) {
-        entry.unreported = false;
-        errors.push(entry.error);
+      while (this.pendingUploads.size > 0) {
+        await Promise.allSettled([...this.pendingUploads]);
       }
-    }
-    if (errors.length === 0) return;
-    if (errors.length === 1) throw errors[0];
-    throw new AggregateError(errors, `Attachment upload drain failed with ${errors.length} errors`);
+      const errors: unknown[] = [];
+      for (const entry of this.failedUploads.values()) {
+        if (entry.unreported) {
+          entry.unreported = false;
+          errors.push(entry.error);
+        }
+      }
+      if (errors.length === 0) return;
+      if (errors.length === 1) throw errors[0];
+      throw new AggregateError(
+        errors,
+        `Attachment upload drain failed with ${errors.length} errors`,
+      );
+    })().finally(() => {
+      if (this.activeDrain === run) this.activeDrain = undefined;
+    });
+    this.activeDrain = run;
+    return run;
   }
 
   /**
