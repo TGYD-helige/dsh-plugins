@@ -68,6 +68,8 @@ import type {
   CommitArchiveResult,
   DshStorageResolverService,
   MessageRow,
+  PruneArchivedMessagesInput,
+  PruneArchivedMessagesResult,
   ScopedOperationOptions,
   SessionArchiveRecord,
   SessionRow,
@@ -96,6 +98,8 @@ export type {
   ObjectStorageTransport,
   PrepareSessionOptions,
   PrepareSessionResult,
+  PruneArchivedMessagesInput,
+  PruneArchivedMessagesResult,
   PutObjectParams,
   PutObjectResult,
   S3ArchiveConfig,
@@ -297,9 +301,6 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
   if (pruneRequested && !archiveEnabled) {
     throw new Error('dsh-storage: pruneArchivedMessages requires archive.enabled to be true');
   }
-  if (pruneRequested) {
-    throw new Error('dsh-storage: pruneArchivedMessages is not enabled in this release');
-  }
 
   // Row writes are fire-and-forget during the run, but tracked so the
   // session/flush checkpoint and shutdown can drain them — a one-shot
@@ -432,6 +433,7 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       localOwnership,
       pendingSqlSeedProvenance,
       sessionDestinations,
+      pruneArchivedMessages: pruneRequested,
     });
     sessionPreparer = new SessionPreparer({
       backendRouter: router,
@@ -664,7 +666,11 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
             .then((historyId) => {
               if (historyId) {
                 return archiveWorker!
-                  .requestSync(sessionId, { scope, reportOnDrain: true })
+                  .requestSync(sessionId, {
+                    scope,
+                    reportOnDrain: true,
+                    forcePrune: pruneRequested,
+                  })
                   .then(() => {})
                   .catch((error) => console.error('[dsh-storage] archive sync error:', error));
               }

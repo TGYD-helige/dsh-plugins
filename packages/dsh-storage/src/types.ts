@@ -61,6 +61,11 @@ export interface StorageBackend {
   commitArchiveRevision?(input: CommitArchiveInput): Promise<CommitArchiveResult>;
   /** Optional: record a blocked sync without overwriting committed archive pointers. */
   recordArchiveBlocked?(scope: string, sessionId: string, reason: string): Promise<void>;
+  /**
+   * Optional: bounded, CAS-guarded deletion of verified archived SQL message rows.
+   * Only runs when `archive.retention.pruneArchivedMessages` is explicitly enabled.
+   */
+  pruneArchivedMessages?(input: PruneArchivedMessagesInput): Promise<PruneArchivedMessagesResult>;
   close?(): Promise<void>;
 }
 
@@ -119,6 +124,34 @@ export interface CommitArchiveInput {
 export type CommitArchiveResult =
   | { readonly committed: true; readonly revision: number }
   | { readonly committed: false; readonly reason: 'conflict' };
+
+/** Input for bounded, CAS-guarded SQL pruning of verified archived message rows. */
+export interface PruneArchivedMessagesInput {
+  readonly scope: string;
+  readonly sessionId: string;
+  /** Must match the current committed revision in `dsh_session_archives` (CAS winner only). */
+  readonly expectedRevision: number;
+  /** Verified covered event sequence boundary from the committed archive. */
+  readonly coveredSeq: number;
+  /**
+   * When set, active (`historyId == null`) non-checkpoint rows strictly below this compaction
+   * sequence may be pruned — only after confirming the corresponding `utility_compressor`
+   * checkpoint row is persisted in SQL.
+   */
+  readonly pruneActiveBeforeSeq?: number | null;
+  /** Maximum rows deleted per short transaction batch (default 100). */
+  readonly batchSize?: number;
+}
+
+export interface PruneArchivedMessagesResult {
+  readonly prunedCount: number;
+  readonly cleanupWatermark: number | null;
+  readonly skippedReason?:
+    | 'revision-mismatch'
+    | 'not-committed'
+    | 'checkpoint-missing'
+    | 'archive-in-progress';
+}
 
 /** Opaque, stable storage scope supplied by the host for multi-tenant isolation. */
 export type StorageScope = string;

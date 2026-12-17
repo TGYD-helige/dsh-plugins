@@ -139,6 +139,22 @@ function createArchiveMemoryBackend(label: string) {
         archives.set(key, { ...current, status: 'blocked', blockedReason: reason });
       }
     }),
+    pruneArchivedMessages: vi.fn(async (input) => {
+      const key = archiveKey(input.scope, input.sessionId);
+      const current = archives.get(key);
+      if (current?.status !== 'committed' || !current.objectKey) {
+        return { prunedCount: 0, cleanupWatermark: null, skippedReason: 'not-committed' as const };
+      }
+      if (current.revision !== input.expectedRevision) {
+        return {
+          prunedCount: 0,
+          cleanupWatermark: current.cleanupWatermark ?? null,
+          skippedReason: 'revision-mismatch' as const,
+        };
+      }
+      archives.set(key, { ...current, cleanupWatermark: input.coveredSeq });
+      return { prunedCount: 1, cleanupWatermark: input.coveredSeq };
+    }),
   } satisfies StorageBackend & {
     archives: Map<string, SessionArchiveRecord>;
     sessions: Map<string, any>;
@@ -2785,5 +2801,207 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
     finishSlowQuery();
     await expect(p2).rejects.toThrow(/readSession failed/);
     expect(order.indexOf('readArchive-end')).toBeLessThan(order.indexOf('lease-release'));
+  });
+
+  it('runs opt-in SQL pruning only for CAS winners, retries post-commit cleanup without re-uploading, and respects failure boundaries', async () => {
+    await jsonl.apply(ctx, { root: tempRoot, compression: 'none' });
+    const persistence = ctx.get('sessionPersistence')!;
+    const backend = createArchiveMemoryBackend('prune-db');
+    const transport = createMemoryTransport();
+
+    const sessId = SessionId('sess-prune-1');
+    const built = await buildNativeSession(sessId, tempRoot, (session) => {
+      session.append('turn/start', { turn: 1 } as any);
+      session.append(
+        'user/message',
+        {
+          id: 'u1' as any,
+          role: 'user',
+          content: [{ type: 'text', text: 'before compaction' }],
+          source: { kind: 'user' },
+        } as any,
+        { surfaceOp: 'append' },
+      );
+      (session as any).append('compaction/start', { compactionId: 'cmp-1', turn: 1 });
+      (session as any).append('compaction/summary', {
+        compactionId: 'cmp-1',
+        turn: 1,
+        shadowedRange: { start: 1, end: 1 },
+        shadowedSeqs: [1],
+        summary: 'compact summary',
+      });
+      (session as any).append('compaction/end', { compactionId: 'cmp-1', turn: 1 });
+      session.append('turn/end', { turn: 1 } as any);
+      session.append(
+        'user/message',
+        {
+          id: 'u2' as any,
+          role: 'user',
+          content: [{ type: 'text', text: 'after compaction' }],
+          source: { kind: 'user' },
+        } as any,
+        { surfaceOp: 'append' },
+      );
+    });
+    const handle = await persistence.create(built.header);
+    await handle.append(built.events);
+    await handle.flush();
+    await handle.close();
+
+    ctx.provide('dshStorageResolver', {
+      leaseBackend: async () => ({
+        backend,
+        targetId: 'db-prune-1',
+        release: () => {},
+      }),
+    });
+    ctx.provide('dshArchiveResolver', {
+      leaseDestination: async () => ({
+        destinationId: 'dest-prune',
+        transport,
+      }),
+    });
+    apply(ctx, {
+      enabled: true,
+      database: { enabled: false, provider: 'sqlite', url: '' },
+      archive: {
+        enabled: true,
+        provider: 'custom',
+        persistenceRoot: tempRoot,
+        retention: { pruneArchivedMessages: true },
+      },
+    });
+    const service = ctx.get('dshStorage')!;
+    service.bindSession({ id: sessId }, 'scope-p');
+
+    // 1. Failure before upload -> neither commit nor prune runs.
+    transport.putObject.mockRejectedValueOnce(new Error('upload failed'));
+    await expect(
+      service.requestSync(sessId, { scope: 'scope-p', localScopeVerified: true }),
+    ).rejects.toThrow(/upload failed/);
+    expect(backend.commitArchiveRevision).not.toHaveBeenCalled();
+    expect(backend.pruneArchivedMessages).not.toHaveBeenCalled();
+
+    // 2. CAS conflict -> loser NEVER prunes.
+    backend.commitArchiveRevision.mockResolvedValueOnce({ committed: false, reason: 'conflict' });
+    const conflictOutcome = await service.requestSync(sessId, {
+      scope: 'scope-p',
+      localScopeVerified: true,
+    });
+    expect(conflictOutcome).toEqual({ status: 'conflict' });
+    expect(backend.pruneArchivedMessages).not.toHaveBeenCalled();
+
+    // 3. Failure AFTER manifest commit (during pruning) -> archive stays committed with null watermark,
+    //    and a retry on the unchanged file resumes pruning without re-uploading.
+    backend.pruneArchivedMessages.mockRejectedValueOnce(new Error('prune transient error'));
+    const putsBeforeCommit = transport.putObject.mock.calls.length;
+    await expect(
+      service.requestSync(sessId, { scope: 'scope-p', localScopeVerified: true }),
+    ).rejects.toThrow(/prune transient error/);
+    expect(transport.putObject.mock.calls.length).toBe(putsBeforeCommit + 1);
+    const committedBeforeRetry = backend.archives.get(`scope-p\0${sessId}`);
+    expect(committedBeforeRetry?.revision).toBe(1);
+    expect(committedBeforeRetry?.cleanupWatermark).toBeNull();
+
+    const retryOutcome = await service.requestSync(sessId, {
+      scope: 'scope-p',
+      localScopeVerified: true,
+    });
+    expect(retryOutcome).toEqual({ status: 'unchanged', revision: 1 });
+    // No extra upload was performed on the unchanged retry!
+    expect(transport.putObject.mock.calls.length).toBe(putsBeforeCommit + 1);
+    expect(backend.pruneArchivedMessages).toHaveBeenLastCalledWith({
+      scope: 'scope-p',
+      sessionId: sessId,
+      expectedRevision: 1,
+      coveredSeq: 6,
+      pruneActiveBeforeSeq: 4,
+    });
+    expect(backend.archives.get(`scope-p\0${sessId}`)?.cleanupWatermark).toBe(6);
+  });
+
+  it('triggers forcePrune on archiveSession rollover and rejects pruning if dynamic targetId changes', async () => {
+    await jsonl.apply(ctx, { root: tempRoot, compression: 'none' });
+    const persistence = ctx.get('sessionPersistence')!;
+    const backend = createArchiveMemoryBackend('rollover-db');
+    const transport = createMemoryTransport();
+
+    const sessId = SessionId('sess-rollover-prune');
+    const built = await buildNativeSession(sessId, tempRoot, (session) => {
+      session.append(
+        'user/message',
+        {
+          id: 'r1' as any,
+          role: 'user',
+          content: [{ type: 'text', text: 'rollover msg' }],
+          source: { kind: 'user' },
+        } as any,
+        { surfaceOp: 'append' },
+      );
+    });
+    const handle = await persistence.create(built.header);
+    await handle.append(built.events);
+    await handle.flush();
+    await handle.close();
+
+    let activeTargetId = 'db-target-a';
+    ctx.provide('dshStorageResolver', {
+      leaseBackend: async () => ({
+        backend,
+        targetId: activeTargetId,
+        release: () => {},
+      }),
+    });
+    ctx.provide('dshArchiveResolver', {
+      leaseDestination: async () => ({
+        destinationId: 'dest-rollover',
+        transport,
+      }),
+    });
+    apply(ctx, {
+      enabled: true,
+      database: { enabled: false, provider: 'sqlite', url: '' },
+      archive: {
+        enabled: true,
+        provider: 'custom',
+        persistenceRoot: tempRoot,
+        retention: { pruneArchivedMessages: true },
+      },
+    });
+    const service = ctx.get('dshStorage')!;
+    service.bindSession({ id: sessId }, 'scope-r');
+
+    // Initial sync commits rev 1 and sets cleanupWatermark = 0.
+    const first = await service.requestSync(sessId, {
+      scope: 'scope-r',
+      localScopeVerified: true,
+    });
+    expect(first.status).toBe('committed');
+    expect(backend.pruneArchivedMessages).toHaveBeenCalledTimes(1);
+
+    // archiveSession rollover triggers forcePrune even though the native file is unchanged,
+    // and preserves forcePrune across a transient failure so drainArchive() retries and prunes.
+    backend.pruneArchivedMessages.mockRejectedValueOnce(
+      new Error('transient rollover prune error'),
+    );
+    await service.archiveSession(sessId, { scope: 'scope-r' });
+    await service.drainArchive();
+    expect(backend.pruneArchivedMessages).toHaveBeenCalledTimes(3);
+
+    // If dynamic resolver switches database target between read and prune, pruning is rejected.
+    backend.archives.set(`scope-r\0${sessId}`, {
+      ...backend.archives.get(`scope-r\0${sessId}`)!,
+      cleanupWatermark: null,
+    });
+    const origReadArchive = backend.readArchive.getMockImplementation()!;
+    backend.readArchive.mockImplementationOnce(async (sc, sid) => {
+      const res = await origReadArchive(sc, sid);
+      activeTargetId = 'db-target-b';
+      return res;
+    });
+    await expect(
+      service.requestSync(sessId, { scope: 'scope-r', localScopeVerified: true }),
+    ).rejects.toThrow(/target mismatch/i);
+    expect(backend.pruneArchivedMessages).toHaveBeenCalledTimes(3);
   });
 });

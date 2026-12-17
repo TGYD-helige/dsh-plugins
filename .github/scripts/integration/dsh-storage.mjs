@@ -755,6 +755,415 @@ async function backendOnlyLeg(dbProvider) {
     }
   }
 
+  // 5. Real SQL archive CAS, opt-in bounded pruning, and deleted-last-message rollup identity
+  //    across every supported SQL provider (sqlite, mysql, postgresql, sqlserver).
+  {
+    const sid = 'archive-prune-e2e';
+    const t0 = new Date(1700001000000);
+    const t1 = new Date(1700001001000);
+    const t2 = new Date(1700001002000);
+    const t3 = new Date(1700001003000);
+    await backend.upsertEvent(
+      {
+        id: 'ap-old-1',
+        sessionId: sid,
+        historyId: null,
+        type: 'user',
+        content: 'archived segment message',
+        metadata: { event: 'user/message', seq: 1 },
+        createdAt: t0,
+      },
+      {
+        sessionId: sid,
+        title: 'Prune E2E',
+        messageCount: 1,
+        totalTokens: 50,
+        firstMessageAt: t0,
+        lastMessageAt: t0,
+      },
+    );
+    const archivedHistoryId = await backend.archiveSession(sid);
+    assert(archivedHistoryId, 'archiveSession did not create history for prune E2E');
+
+    // Write active rows: pre-compaction (seq 2), unverified (no seq), checkpoint (seq 4),
+    // post-compaction effective (seq 5), and newer uncovered (seq 8).
+    await backend.upsertEvent(
+      {
+        id: 'ap-pre-cmp',
+        sessionId: sid,
+        historyId: null,
+        type: 'user',
+        content: 'before compaction',
+        metadata: { event: 'user/message', seq: 2 },
+        createdAt: t1,
+      },
+      {
+        sessionId: sid,
+        title: 'Prune E2E',
+        messageCount: 2,
+        totalTokens: 80,
+        firstMessageAt: t0,
+        lastMessageAt: t1,
+      },
+    );
+    await backend.upsertMessage({
+      id: 'ap-unverified',
+      sessionId: sid,
+      historyId: null,
+      type: 'user',
+      content: 'legacy unverified row without seq',
+      metadata: { event: 'user/message' },
+      createdAt: t1,
+    });
+    await backend.upsertMessage({
+      id: 'ap-checkpoint',
+      sessionId: sid,
+      historyId: null,
+      type: 'utility_compressor',
+      content: '[]',
+      metadata: { event: 'compaction/end', seq: 4 },
+      createdAt: t2,
+    });
+    await backend.upsertMessage({
+      id: 'ap-post-cmp',
+      sessionId: sid,
+      historyId: null,
+      type: 'user',
+      content: 'after compaction',
+      metadata: { event: 'user/message', seq: 5 },
+      createdAt: t2,
+    });
+    await backend.upsertEvent(
+      {
+        id: 'ap-newer',
+        sessionId: sid,
+        historyId: null,
+        type: 'user',
+        content: 'newer uncovered write',
+        metadata: { event: 'user/message', seq: 8 },
+        createdAt: t3,
+      },
+      {
+        sessionId: sid,
+        title: 'Prune E2E',
+        messageCount: 5,
+        totalTokens: 150,
+        firstMessageAt: t0,
+        lastMessageAt: t3,
+      },
+    );
+
+    // CAS race: rev 0 -> 1 succeeds, competing rev 0 -> conflict.
+    const win1 = await backend.commitArchiveRevision({
+      scope: 'ci-scope',
+      sessionId: sid,
+      expectedRevision: 0,
+      destinationId: 'ci-dest',
+      objectKey: 'sessions/ci-scope/archive-prune-e2e/rev-1/session.v4.jsonl',
+      relativePath: 'session.v4.jsonl',
+      sha256: 'a'.repeat(64),
+      sizeBytes: 128,
+      coveredSeq: 6,
+      attachments: [],
+      provenance: 'native',
+    });
+    assert(win1.committed && win1.revision === 1, 'initial CAS commit failed');
+    const lose1 = await backend.commitArchiveRevision({
+      scope: 'ci-scope',
+      sessionId: sid,
+      expectedRevision: 0,
+      destinationId: 'ci-dest',
+      objectKey: 'sessions/ci-scope/archive-prune-e2e/rev-1-loser/session.v4.jsonl',
+      relativePath: 'session.v4.jsonl',
+      sha256: 'b'.repeat(64),
+      sizeBytes: 128,
+      coveredSeq: 6,
+      attachments: [],
+      provenance: 'native',
+    });
+    assert(!lose1.committed && lose1.reason === 'conflict', 'stale CAS should conflict');
+
+    // Stale revision cannot prune.
+    const stalePrune = await backend.pruneArchivedMessages({
+      scope: 'ci-scope',
+      sessionId: sid,
+      expectedRevision: 99,
+      coveredSeq: 6,
+      pruneActiveBeforeSeq: 4,
+    });
+    assert(
+      stalePrune.prunedCount === 0 && stalePrune.skippedReason === 'revision-mismatch',
+      `expected revision-mismatch, got ${JSON.stringify(stalePrune)}`,
+    );
+
+    // Winner prunes archived row (ap-old-1) + pre-compaction active row (ap-pre-cmp) = 2 rows.
+    const pruned = await backend.pruneArchivedMessages({
+      scope: 'ci-scope',
+      sessionId: sid,
+      expectedRevision: 1,
+      coveredSeq: 6,
+      pruneActiveBeforeSeq: 4,
+    });
+    assert(
+      pruned.prunedCount === 2 && pruned.cleanupWatermark === 6,
+      `expected 2 pruned & watermark 6, got ${JSON.stringify(pruned)}`,
+    );
+    const remainingIds = (
+      await prisma.aiMessage.findMany({ where: { sessionId: sid }, select: { metadata: true } })
+    ).map((r) => (typeof r.metadata === 'string' ? JSON.parse(r.metadata) : r.metadata)?.id);
+    assert(
+      !remainingIds.includes('ap-old-1') && !remainingIds.includes('ap-pre-cmp'),
+      `covered rows were not pruned: ${JSON.stringify(remainingIds)}`,
+    );
+    assert(
+      remainingIds.includes('ap-unverified') &&
+        remainingIds.includes('ap-checkpoint') &&
+        remainingIds.includes('ap-post-cmp') &&
+        remainingIds.includes('ap-newer'),
+      `retained rows missing after prune: ${JSON.stringify(remainingIds)}`,
+    );
+
+    // Deleting the last linked message of archivedHistoryId must NOT turn it into the active rollup.
+    const activeAfterPrune = await backend.readSession(sid);
+    assert(
+      activeAfterPrune &&
+        activeAfterPrune.messageCount === 5 &&
+        activeAfterPrune.totalTokens === 150 &&
+        activeAfterPrune.firstMessageAt?.getTime() === t0.getTime() &&
+        activeAfterPrune.lastMessageAt?.getTime() === t3.getTime(),
+      `active rollup corrupted after deleting last linked message: ${JSON.stringify(activeAfterPrune)}`,
+    );
+
+    // Archiving the remaining active segment must create/freeze a distinct history and preserve lifetime totals.
+    const secondHistoryId = await backend.archiveSession(sid);
+    assert(
+      secondHistoryId && secondHistoryId !== archivedHistoryId,
+      `archiveSession reused pruned archived history ${archivedHistoryId}`,
+    );
+    const secondHistory = await prisma.aiChatHistory.findFirst({ where: { id: secondHistoryId } });
+    assert(
+      secondHistory.messageCount === 5 &&
+        secondHistory.firstMessageAt?.getTime() === t0.getTime() &&
+        secondHistory.lastMessageAt?.getTime() === t3.getTime(),
+      `lifetime counts/timestamps lost on archiveSession after prune: count=${secondHistory.messageCount} first=${secondHistory.firstMessageAt} last=${secondHistory.lastMessageAt}`,
+    );
+  }
+
+  // 6. Real S3-compatible (RustFS / SeaweedFS) round-trip when DSH_S3_ENDPOINT is set.
+  if (process.env.DSH_S3_ENDPOINT) {
+    const { createHash } = await import('node:crypto');
+    const { createRequire } = await import('node:module');
+    const { pathToFileURL } = await import('node:url');
+    const pkgRequire = createRequire(pkgUrl('package.json'));
+    const importFromPkg = (spec) => import(pathToFileURL(pkgRequire.resolve(spec)).href);
+    const { CreateBucketCommand, S3Client } = await importFromPkg('@aws-sdk/client-s3');
+    const { Context } = await importFromPkg('@deepseek-ai/cordis');
+    const { SESSION_FORMAT_VERSION } = await importFromPkg('@deepseek-ai/dsh-session');
+    const { SessionId } = await importFromPkg('@deepseek-ai/dsh-session/types');
+    const PersistedSessionDataService = (
+      await importFromPkg('@deepseek-ai/dsh-session-data-persisted')
+    ).default;
+    const jsonl = await importFromPkg('@deepseek-ai/dsh-session-persistence-jsonl');
+    const { Session } = await importFromPkg('@deepseek-ai/dsh-session-store');
+    const { apply } = await import(pkgUrl('lib/index.js').href);
+
+    const s3Bucket = process.env.DSH_S3_BUCKET || 'dsh-archive';
+    const s3AccessKeyId = process.env.DSH_S3_ACCESS_KEY_ID || 'dsh-ci-key';
+    const s3SecretAccessKey = process.env.DSH_S3_SECRET_ACCESS_KEY || 'dsh-ci-secret';
+    const s3Setup = new S3Client({
+      endpoint: process.env.DSH_S3_ENDPOINT,
+      region: 'us-east-1',
+      forcePathStyle: true,
+      credentials: { accessKeyId: s3AccessKeyId, secretAccessKey: s3SecretAccessKey },
+    });
+    try {
+      await s3Setup.send(new CreateBucketCommand({ Bucket: s3Bucket }));
+    } catch (err) {
+      if (err?.name !== 'BucketAlreadyOwnedByYou' && err?.name !== 'BucketAlreadyExists') {
+        throw err;
+      }
+    } finally {
+      s3Setup.destroy();
+    }
+
+    const s3WorkDir = join(workDir, `${dbProvider}-rustfs-e2e`);
+    const sessionsRoot = join(s3WorkDir, 'sessions');
+    const attRoot = join(s3WorkDir, 'attachments');
+    mkdirSync(join(attRoot, 'attachments', 'v1', 'files'), { recursive: true });
+
+    const attBytes = new Uint8Array(Buffer.from('seaweedfs-verified-attachment-payload'));
+    const attId = createHash('sha256').update(attBytes).digest('hex');
+    const attRef = { attachmentId: attId, name: 'report.txt', bytes: attBytes.byteLength };
+    const attPath = join(attRoot, 'attachments', 'v1', 'files', attId);
+    writeFileSync(attPath, attBytes);
+
+    const attStore = {
+      imageHostPath: (ref) => join(attRoot, 'attachments', 'v1', 'images', ref.attachmentId),
+      fileHostPath: (ref) => join(attRoot, 'attachments', 'v1', 'files', ref.attachmentId),
+      readImage: async () => {
+        throw new Error('unexpected image read');
+      },
+      readFileStream: async function* (ref) {
+        yield new Uint8Array(
+          readFileSync(join(attRoot, 'attachments', 'v1', 'files', ref.attachmentId)),
+        );
+      },
+    };
+
+    const sessId = SessionId('sess-seaweedfs-e2e');
+    const seedCtx = new Context();
+    new PersistedSessionDataService(seedCtx);
+    const seedSession = Session.fromData(
+      await seedCtx.sessionData.create({
+        version: SESSION_FORMAT_VERSION,
+        id: sessId,
+        cwd: s3WorkDir,
+        createdAt: 1700002000000,
+        isSeeded: false,
+        delegationDepth: 0,
+      }),
+      { mode: 'create' },
+    );
+    seedSession.append('turn/start', { turn: 1 });
+    seedSession.append(
+      'user/message',
+      {
+        id: 'sw-u1',
+        role: 'user',
+        content: [
+          { type: 'text', text: 'upload me to seaweedfs' },
+          { type: 'file', attachment: attRef },
+        ],
+        source: { kind: 'user' },
+      },
+      { surfaceOp: 'append' },
+    );
+    seedSession.append('compaction/start', { compactionId: 'sw-cmp-1', turn: 1 });
+    seedSession.append('compaction/summary', {
+      compactionId: 'sw-cmp-1',
+      turn: 1,
+      shadowedRange: { start: 1, end: 1 },
+      shadowedSeqs: [1],
+      summary: 'summary',
+    });
+    seedSession.append('compaction/end', { compactionId: 'sw-cmp-1', turn: 1 });
+    seedSession.append('turn/end', { turn: 1 });
+    seedSession.append(
+      'user/message',
+      {
+        id: 'sw-u2',
+        role: 'user',
+        content: [{ type: 'text', text: 'after compaction' }],
+        source: { kind: 'user' },
+      },
+      { surfaceOp: 'append' },
+    );
+    const seedHeader = seedSession.header;
+    const seedEvents = seedSession.snapshotEvents();
+    await seedCtx.fiber.dispose();
+
+    const ctx = new Context();
+    await jsonl.apply(ctx, { root: sessionsRoot, compression: 'none' });
+    ctx.provide('attachments', attStore);
+    const persistence = ctx.get('sessionPersistence');
+    const handle = await persistence.create(seedHeader);
+    await handle.append(seedEvents);
+    await handle.flush();
+    await handle.close();
+
+    // Seed matching SQL rows including the utility_compressor checkpoint so pruning can run.
+    await backend.upsertMessage({
+      id: 'sw-u1',
+      sessionId: sessId,
+      historyId: null,
+      type: 'user',
+      content: 'upload me to seaweedfs',
+      metadata: { event: 'user/message', seq: 1 },
+      createdAt: new Date(1700002000100),
+    });
+    await backend.upsertMessage({
+      id: 'sw-cmp-1',
+      sessionId: sessId,
+      historyId: null,
+      type: 'utility_compressor',
+      content: '[]',
+      metadata: { event: 'compaction/end', seq: 4 },
+      createdAt: new Date(1700002000200),
+    });
+    await backend.upsertMessage({
+      id: 'sw-u2',
+      sessionId: sessId,
+      historyId: null,
+      type: 'user',
+      content: 'after compaction',
+      metadata: { event: 'user/message', seq: 6 },
+      createdAt: new Date(1700002000300),
+    });
+
+    apply(ctx, {
+      enabled: true,
+      database: { enabled: true, provider: dbProvider, url },
+      archive: {
+        enabled: true,
+        provider: 's3',
+        persistenceRoot: sessionsRoot,
+        s3: {
+          endpoint: process.env.DSH_S3_ENDPOINT,
+          region: 'us-east-1',
+          bucket: s3Bucket,
+          prefix: 'ci-e2e/',
+          forcePathStyle: true,
+          accessKeyId: s3AccessKeyId,
+          secretAccessKey: s3SecretAccessKey,
+        },
+        retention: { pruneArchivedMessages: true },
+      },
+    });
+    const service = ctx.get('dshStorage');
+
+    const syncOutcome = await service.requestSync(sessId, { localScopeVerified: true });
+    assert(
+      syncOutcome.status === 'committed' && syncOutcome.revision === 1,
+      `SeaweedFS archive sync failed: ${JSON.stringify(syncOutcome)}`,
+    );
+    const archivedManifest = await backend.readArchive('', sessId);
+    assert(
+      archivedManifest?.cleanupWatermark === 6,
+      `expected cleanupWatermark=6 after SeaweedFS sync, got ${archivedManifest?.cleanupWatermark}`,
+    );
+    const postPruneMsgs = await prisma.aiMessage.findMany({
+      where: { sessionId: sessId },
+      select: { metadata: true },
+    });
+    const postPruneIds = postPruneMsgs.map(
+      (r) => (typeof r.metadata === 'string' ? JSON.parse(r.metadata) : r.metadata)?.id,
+    );
+    assert(!postPruneIds.includes('sw-u1'), 'pre-compaction SQL row was not pruned');
+    assert(
+      postPruneIds.includes('sw-cmp-1') && postPruneIds.includes('sw-u2'),
+      `checkpoint or post-compaction row missing: ${JSON.stringify(postPruneIds)}`,
+    );
+
+    // Simulate ephemeral local loss: wipe both the local JSONL session dir and the attachment file.
+    rmSync(sessionsRoot, { recursive: true, force: true });
+    mkdirSync(sessionsRoot, { recursive: true });
+    rmSync(attPath, { force: true });
+
+    const prep = await service.prepareSession(sessId);
+    assert(
+      prep.state === 'restored-from-archive',
+      `expected restored-from-archive from SeaweedFS, got ${JSON.stringify(prep)}`,
+    );
+    const restoredAtt = await service.ensureLocalAttachment(sessId, { kind: 'file', ref: attRef });
+    assert(
+      restoredAtt.restored === true &&
+        readFileSync(attPath, 'utf8') === 'seaweedfs-verified-attachment-payload',
+      `attachment restore from SeaweedFS failed: ${JSON.stringify(restoredAtt)}`,
+    );
+    await ctx.fiber.dispose();
+    console.log(`${dbProvider} + RustFS S3 archive/prune/cold-restore E2E passed`);
+  }
+
   await prisma.$disconnect();
   await backend.close();
 

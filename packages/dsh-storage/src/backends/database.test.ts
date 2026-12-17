@@ -13,12 +13,18 @@ const prismaMock = vi.hoisted(() => {
       findMany: vi.fn(),
       aggregate: vi.fn(),
       updateMany: vi.fn(),
+      deleteMany: vi.fn(),
     };
     aiChatHistory = {
       findFirst: vi.fn(),
       findMany: vi.fn(),
       create: vi.fn(),
       update: vi.fn(),
+      updateMany: vi.fn(),
+    };
+    dshSessionArchive = {
+      findUnique: vi.fn(),
+      create: vi.fn(),
       updateMany: vi.fn(),
     };
     $queryRawUnsafe = vi.fn(async () => []);
@@ -500,13 +506,13 @@ describe('DatabaseBackend', () => {
   it('creates a session row when none exists, with BigInt totalTokens', async () => {
     await backend.init();
     const prisma = prismaMock.instances[0];
-    prisma.aiChatHistory.findFirst.mockResolvedValue(null);
+    prisma.aiChatHistory.findMany.mockResolvedValue([]);
 
     await backend.upsertSession(sessionRow);
 
-    expect(prisma.aiChatHistory.findFirst).toHaveBeenCalledWith({
+    expect(prisma.aiChatHistory.findMany).toHaveBeenCalledWith({
       where: { sessionId: 's1', deletedAt: null, messages: { none: {} } },
-      select: { id: true },
+      orderBy: [{ lastMessageAt: 'desc' }, { id: 'desc' }],
     });
     expect(prisma.aiChatHistory.create).toHaveBeenCalledWith({
       data: expect.objectContaining({
@@ -523,7 +529,7 @@ describe('DatabaseBackend', () => {
   it('updates the existing session row found by sessionId', async () => {
     await backend.init();
     const prisma = prismaMock.instances[0];
-    prisma.aiChatHistory.findFirst.mockResolvedValue({ id: 'legacy-cuid' });
+    prisma.aiChatHistory.findMany.mockResolvedValue([{ id: 'legacy-cuid' }]);
 
     await backend.upsertSession(sessionRow);
 
@@ -537,12 +543,13 @@ describe('DatabaseBackend', () => {
   it('writes one event message and its rollup through the Prisma transaction client', async () => {
     await backend.init();
     const prisma = prismaMock.instances[0];
+    prisma.aiChatHistory.findMany.mockResolvedValue([]);
 
     await backend.upsertEvent(messageRow, sessionRow);
 
     expect(prisma.$transaction).toHaveBeenCalledTimes(1);
     expect(prisma.aiMessage.upsert).toHaveBeenCalledTimes(1);
-    expect(prisma.aiChatHistory.findFirst).toHaveBeenCalledTimes(1);
+    expect(prisma.aiChatHistory.findMany).toHaveBeenCalledTimes(1);
     expect(prisma.aiChatHistory.create).toHaveBeenCalledTimes(1);
   });
 
@@ -554,7 +561,7 @@ describe('DatabaseBackend', () => {
     await expect(backend.upsertEvent(messageRow, sessionRow)).rejects.toThrow(
       'message write failed',
     );
-    expect(prisma.aiChatHistory.findFirst).not.toHaveBeenCalled();
+    expect(prisma.aiChatHistory.findMany).not.toHaveBeenCalled();
     expect(prisma.aiChatHistory.create).not.toHaveBeenCalled();
   });
 
@@ -568,6 +575,9 @@ describe('DatabaseBackend', () => {
       _min: { createdAt: first },
       _max: { createdAt: last },
     });
+    prisma.aiChatHistory.findMany
+      .mockResolvedValueOnce([{ id: 'history-1' }])
+      .mockResolvedValueOnce([]);
     prisma.aiChatHistory.findFirst.mockResolvedValue({ id: 'history-1' });
     prisma.aiChatHistory.update.mockResolvedValue({ id: 'history-1' });
     prisma.aiMessage.findMany.mockResolvedValue([{ id: 'm1' }, { id: 'm2' }]);
@@ -581,9 +591,9 @@ describe('DatabaseBackend', () => {
       _min: { createdAt: true },
       _max: { createdAt: true },
     });
-    expect(prisma.aiChatHistory.findFirst).toHaveBeenCalledWith({
+    expect(prisma.aiChatHistory.findMany).toHaveBeenCalledWith({
       where: { sessionId: 's1', deletedAt: null, messages: { none: {} } },
-      select: { id: true, metadata: true, totalTokens: true },
+      orderBy: [{ lastMessageAt: 'desc' }, { id: 'desc' }],
     });
     expect(prisma.aiMessage.updateMany).toHaveBeenCalledWith({
       where: { id: { in: ['m1', 'm2'] } },
@@ -596,7 +606,7 @@ describe('DatabaseBackend', () => {
         totalTokens: 0n,
         firstMessageAt: first,
         lastMessageAt: last,
-        metadata: {},
+        metadata: { 'dsh-storage:archived-history': true },
       },
     });
   });
@@ -648,6 +658,9 @@ describe('DatabaseBackend', () => {
       _min: { createdAt: first },
       _max: { createdAt: last },
     });
+    prisma.aiChatHistory.findMany
+      .mockResolvedValueOnce([{ id: 'history-1' }])
+      .mockResolvedValueOnce([]);
     prisma.aiChatHistory.findFirst.mockResolvedValue({ id: 'history-1' });
     prisma.aiChatHistory.update.mockResolvedValue({ id: 'history-1' });
     prisma.aiMessage.findMany
@@ -678,7 +691,7 @@ describe('DatabaseBackend', () => {
         totalTokens: 0n,
         firstMessageAt: first,
         lastMessageAt: last,
-        metadata: {},
+        metadata: { 'dsh-storage:archived-history': true },
       },
     });
   });
@@ -692,13 +705,12 @@ describe('DatabaseBackend', () => {
       .mockResolvedValueOnce({ _count: { _all: 150 }, _min: first, _max: last })
       .mockResolvedValueOnce({ _count: { _all: 50 }, _min: first, _max: last })
       .mockResolvedValueOnce({ _count: { _all: 50 }, _min: first, _max: last });
+    prisma.aiChatHistory.findMany.mockResolvedValue([]);
     prisma.aiChatHistory.findFirst
-      .mockResolvedValueOnce(null)
       .mockResolvedValueOnce({
         id: 'history-2',
         metadata: { 'dsh-storage:archive-in-progress': true },
       })
-      .mockResolvedValueOnce({ metadata: { 'dsh-storage:archive-in-progress': true } })
       .mockResolvedValueOnce({ metadata: { 'dsh-storage:archive-in-progress': true } });
     prisma.aiChatHistory.create
       .mockResolvedValueOnce({ id: 'history-2' })
@@ -788,7 +800,6 @@ describe('DatabaseBackend', () => {
       .mockResolvedValueOnce({ _count: { _all: 50 }, _min: first, _max: last })
       .mockResolvedValueOnce({ _count: { _all: 150 }, _min: first, _max: last });
     prisma.aiChatHistory.findFirst
-      .mockResolvedValueOnce(null)
       .mockResolvedValueOnce({
         id: 'history-1',
         metadata: { 'dsh-storage:archive-in-progress': true },
@@ -796,22 +807,18 @@ describe('DatabaseBackend', () => {
       .mockResolvedValueOnce({
         metadata: { 'dsh-storage:archive-in-progress': true },
         totalTokens: 100n,
-      })
-      .mockResolvedValueOnce(newerActive)
-      .mockResolvedValueOnce(newerActive);
+      });
     const recovered = { id: 'history-1', totalTokens: 100n };
     prisma.aiChatHistory.create.mockResolvedValueOnce(recovered);
-    prisma.aiChatHistory.findMany.mockResolvedValue([newerActive]);
-    prisma.aiChatHistory.update.mockImplementation(async ({ data }: any) => {
+    prisma.aiChatHistory.findMany.mockResolvedValueOnce([]).mockResolvedValue([newerActive]);
+    prisma.aiChatHistory.update.mockImplementation(async ({ where, data }: any) => {
+      if (where.id === 'newer-active') {
+        Object.assign(newerActive, data);
+        return newerActive;
+      }
       if (data.totalTokens?.increment) recovered.totalTokens += data.totalTokens.increment;
       else if (data.totalTokens !== undefined) recovered.totalTokens = data.totalTokens;
-      if (data.metadata !== undefined && data.messageCount === undefined)
-        newerActive.metadata = data.metadata;
       return recovered;
-    });
-    prisma.aiChatHistory.updateMany.mockImplementation(async ({ data }: any) => {
-      Object.assign(newerActive, data);
-      return { count: 1 };
     });
     prisma.aiMessage.findFirst
       .mockResolvedValueOnce(undefined)
@@ -837,14 +844,15 @@ describe('DatabaseBackend', () => {
       lastMessageAt: null,
     });
     expect(resumed?.metadata).toEqual({ custom: 'keep-me' });
-    expect(prisma.aiChatHistory.updateMany).toHaveBeenCalledWith({
-      where: {
-        sessionId: 's1',
-        id: { not: 'history-1' },
-        deletedAt: null,
-        messages: { none: {} },
+    expect(prisma.aiChatHistory.update).toHaveBeenCalledWith({
+      where: { id: 'newer-active' },
+      data: {
+        messageCount: 0,
+        totalTokens: 0n,
+        firstMessageAt: null,
+        lastMessageAt: null,
+        metadata: { custom: 'keep-me' },
       },
-      data: { messageCount: 0, totalTokens: 0n, firstMessageAt: null, lastMessageAt: null },
     });
   });
 
@@ -868,7 +876,6 @@ describe('DatabaseBackend', () => {
       .mockResolvedValueOnce({ _count: { _all: 50 }, _min: first, _max: last })
       .mockResolvedValueOnce({ _count: { _all: 150 }, _min: first, _max: last });
     prisma.aiChatHistory.findFirst
-      .mockResolvedValueOnce(null)
       .mockResolvedValueOnce({
         id: 'history-1',
         metadata: { 'dsh-storage:archive-in-progress': true },
@@ -876,18 +883,17 @@ describe('DatabaseBackend', () => {
       .mockResolvedValueOnce({
         metadata: { 'dsh-storage:archive-in-progress': true },
         totalTokens: 100n,
-      })
-      .mockResolvedValueOnce(newerActive)
-      .mockResolvedValueOnce(newerActive);
+      });
     const recovered = { id: 'history-1', totalTokens: 100n };
     prisma.aiChatHistory.create.mockResolvedValueOnce(recovered);
-    prisma.aiChatHistory.update.mockImplementation(async ({ data }: any) => {
+    prisma.aiChatHistory.findMany.mockResolvedValueOnce([]).mockResolvedValue([newerActive]);
+    prisma.aiChatHistory.update.mockImplementation(async ({ where, data }: any) => {
+      if (where.id === 'restart-active') {
+        Object.assign(newerActive, data);
+        return newerActive;
+      }
       if (data.totalTokens !== undefined) recovered.totalTokens = data.totalTokens;
       return recovered;
-    });
-    prisma.aiChatHistory.updateMany.mockImplementation(async ({ data }: any) => {
-      Object.assign(newerActive, data);
-      return { count: 1 };
     });
     prisma.aiMessage.findFirst
       .mockResolvedValueOnce(undefined)
@@ -911,7 +917,7 @@ describe('DatabaseBackend', () => {
       totalTokens: 0,
       firstMessageAt: null,
       lastMessageAt: null,
-      metadata: { 'dsh-storage:token-baseline': 0 },
+      metadata: {},
     });
   });
 
@@ -990,7 +996,7 @@ describe('DatabaseBackend', () => {
         totalTokens: 0n,
         firstMessageAt: first,
         lastMessageAt: last,
-        metadata: {},
+        metadata: { 'dsh-storage:archived-history': true },
       },
     });
   });
@@ -1003,7 +1009,7 @@ describe('DatabaseBackend', () => {
       _min: { createdAt: new Date(1700000000000) },
       _max: { createdAt: new Date(1700000000000) },
     });
-    prisma.aiChatHistory.findFirst.mockResolvedValue({ id: 'history-1' });
+    prisma.aiChatHistory.findMany.mockResolvedValue([{ id: 'history-1' }]);
     prisma.aiChatHistory.update.mockResolvedValue({ id: 'history-1' });
     prisma.aiMessage.findMany.mockResolvedValue([{ id: 'm1' }]);
     prisma.aiMessage.updateMany.mockResolvedValue({ count: 0 });
@@ -1037,19 +1043,22 @@ describe('DatabaseBackend', () => {
   it('reads a stored session row for resume seeding', async () => {
     await backend.init();
     const prisma = prismaMock.instances[0];
-    prisma.aiChatHistory.findFirst.mockResolvedValue({
-      sessionId: 's1',
-      title: 'old',
-      messageCount: 50,
-      totalTokens: 1000n,
-      firstMessageAt: new Date(1600000000000),
-      lastMessageAt: new Date(1600000100000),
-    });
+    prisma.aiChatHistory.findMany.mockResolvedValue([
+      {
+        sessionId: 's1',
+        title: 'old',
+        messageCount: 50,
+        totalTokens: 1000n,
+        firstMessageAt: new Date(1600000000000),
+        lastMessageAt: new Date(1600000100000),
+      },
+    ]);
 
     const row = await backend.readSession('s1');
 
-    expect(prisma.aiChatHistory.findFirst).toHaveBeenCalledWith({
+    expect(prisma.aiChatHistory.findMany).toHaveBeenCalledWith({
       where: { sessionId: 's1', deletedAt: null, messages: { none: {} } },
+      orderBy: [{ lastMessageAt: 'desc' }, { id: 'desc' }],
     });
     expect(row).toEqual({
       sessionId: 's1',
@@ -1064,7 +1073,7 @@ describe('DatabaseBackend', () => {
   it('returns null from readSession when no row exists', async () => {
     await backend.init();
     const prisma = prismaMock.instances[0];
-    prisma.aiChatHistory.findFirst.mockResolvedValue(null);
+    prisma.aiChatHistory.findMany.mockResolvedValue([]);
     await expect(backend.readSession('s1')).resolves.toBeNull();
   });
 
@@ -1082,10 +1091,10 @@ describe('DatabaseBackend', () => {
       _min: { createdAt: first },
       _max: { createdAt: last },
     });
-    prisma.aiChatHistory.findFirst
-      .mockResolvedValueOnce({ id: 'history-1', metadata: {}, totalTokens: 100n })
-      .mockResolvedValueOnce({ metadata: {} })
-      .mockResolvedValueOnce(null);
+    prisma.aiChatHistory.findMany
+      .mockResolvedValueOnce([{ id: 'history-1', metadata: {}, totalTokens: 100n }])
+      .mockResolvedValueOnce([]);
+    prisma.aiChatHistory.findFirst.mockResolvedValueOnce({ metadata: {} });
     prisma.aiMessage.findMany.mockResolvedValue([{ id: 'm1' }]);
     prisma.aiMessage.updateMany.mockResolvedValue({ count: 1 });
 
@@ -1106,7 +1115,7 @@ describe('DatabaseBackend', () => {
     });
     await backend.init();
     const prisma = prismaMock.instances[0];
-    prisma.aiChatHistory.findFirst.mockResolvedValue(null);
+    prisma.aiChatHistory.findMany.mockResolvedValue([]);
 
     await backend.upsertSession({
       ...sessionRow,
@@ -1122,18 +1131,199 @@ describe('DatabaseBackend', () => {
   it('parses string-stored metadata back on readSession (sqlserver)', async () => {
     await backend.init();
     const prisma = prismaMock.instances[0];
-    prisma.aiChatHistory.findFirst.mockResolvedValue({
-      sessionId: 's1',
-      title: null,
-      messageCount: 5,
-      totalTokens: 120n,
-      firstMessageAt: null,
-      lastMessageAt: null,
-      metadata: JSON.stringify({ usageByStep: { '0:0': { input: 100, output: 20 } } }),
-    });
+    prisma.aiChatHistory.findMany.mockResolvedValue([
+      {
+        sessionId: 's1',
+        title: null,
+        messageCount: 5,
+        totalTokens: 120n,
+        firstMessageAt: null,
+        lastMessageAt: null,
+        metadata: JSON.stringify({ usageByStep: { '0:0': { input: 100, output: 20 } } }),
+      },
+    ]);
 
     const row = await backend.readSession('s1');
     expect(row?.metadata).toEqual({ usageByStep: { '0:0': { input: 100, output: 20 } } });
+  });
+
+  it('ignores archived histories whose linked messages were deleted across read, write, and archiveSession', async () => {
+    await backend.init();
+    const prisma = prismaMock.instances[0];
+    const archivedHistory = {
+      id: 'history-pruned',
+      sessionId: 's1',
+      title: 'Archived segment',
+      messageCount: 12,
+      totalTokens: 500n,
+      firstMessageAt: new Date(1600000000000),
+      lastMessageAt: new Date(1600000100000),
+      metadata: { 'dsh-storage:archived-history': true },
+    };
+
+    prisma.aiChatHistory.findMany.mockResolvedValue([archivedHistory]);
+
+    // readSession must NOT treat the pruned archived history as the active rollup.
+    await expect(backend.readSession('s1')).resolves.toBeNull();
+
+    // upsertSession must create a fresh active rollup instead of overwriting the archived history.
+    await backend.upsertSession(sessionRow);
+    expect(prisma.aiChatHistory.create).toHaveBeenCalledTimes(1);
+    expect(prisma.aiChatHistory.update).not.toHaveBeenCalled();
+  });
+
+  it('preserves lifetime counts and timestamps in archiveSession when earlier messages were pruned', async () => {
+    await backend.init();
+    const prisma = prismaMock.instances[0];
+    const lifetimeFirst = new Date(1600000000000);
+    const remainingFirst = new Date(1700000000000);
+    const remainingLast = new Date(1700000001000);
+    prisma.aiMessage.aggregate.mockResolvedValue({
+      _count: { _all: 2 },
+      _min: { createdAt: remainingFirst },
+      _max: { createdAt: remainingLast },
+    });
+    const activeRollup = {
+      id: 'active-1',
+      messageCount: 10,
+      totalTokens: 900n,
+      firstMessageAt: lifetimeFirst,
+      lastMessageAt: remainingLast,
+      metadata: {},
+    };
+    prisma.aiChatHistory.findMany.mockResolvedValueOnce([activeRollup]).mockResolvedValueOnce([]);
+    prisma.aiChatHistory.findFirst.mockResolvedValue(activeRollup);
+    prisma.aiChatHistory.update.mockResolvedValue(activeRollup);
+    prisma.aiMessage.findMany.mockResolvedValue([{ id: 'm9' }, { id: 'm10' }]);
+    prisma.aiMessage.updateMany.mockResolvedValue({ count: 2 });
+
+    await expect(backend.archiveSession('s1')).resolves.toBe('active-1');
+    expect(prisma.aiChatHistory.update).toHaveBeenLastCalledWith({
+      where: { id: 'active-1' },
+      data: {
+        messageCount: 10,
+        totalTokens: 900n,
+        firstMessageAt: lifetimeFirst,
+        lastMessageAt: remainingLast,
+        metadata: { 'dsh-storage:archived-history': true },
+      },
+    });
+  });
+
+  it('prunes only verified covered rows guarded by revision CAS and SQL checkpoint durability', async () => {
+    await backend.init();
+    const prisma = prismaMock.instances[0];
+
+    // 1. Revision mismatch -> refuses pruning (only CAS winner can prune).
+    prisma.dshSessionArchive.findUnique.mockResolvedValueOnce({
+      revision: 2,
+      status: 'committed',
+      objectKey: 'k2',
+      cleanupWatermark: 1,
+    });
+    await expect(
+      backend.pruneArchivedMessages({
+        scope: 'scope-a',
+        sessionId: 's1',
+        expectedRevision: 1,
+        coveredSeq: 10,
+        pruneActiveBeforeSeq: 6,
+      }),
+    ).resolves.toEqual({
+      prunedCount: 0,
+      cleanupWatermark: 1,
+      skippedReason: 'revision-mismatch',
+    });
+    expect(prisma.aiMessage.deleteMany).not.toHaveBeenCalled();
+
+    // 2. Missing SQL utility_compressor checkpoint -> refuses pruning active rows and does not advance watermark.
+    prisma.dshSessionArchive.findUnique.mockResolvedValue({
+      revision: 2,
+      status: 'committed',
+      objectKey: 'k2',
+      cleanupWatermark: null,
+    });
+    prisma.aiMessage.findMany
+      .mockResolvedValueOnce([]) // checkpoint lookup
+      .mockResolvedValueOnce([{ id: 'm1', historyId: null, type: 'user', metadata: { seq: 1 } }]);
+    await expect(
+      backend.pruneArchivedMessages({
+        scope: 'scope-a',
+        sessionId: 's1',
+        expectedRevision: 2,
+        coveredSeq: 10,
+        pruneActiveBeforeSeq: 6,
+      }),
+    ).resolves.toEqual({
+      prunedCount: 0,
+      cleanupWatermark: null,
+      skippedReason: 'checkpoint-missing',
+    });
+    expect(prisma.aiMessage.deleteMany).not.toHaveBeenCalled();
+
+    // 3. Verified checkpoint present -> prunes covered archived rows (stamping legacy history) + active rows < compaction seq,
+    //    while preserving utility_compressor, newer writes, and unverified rows without seq.
+    prisma.aiMessage.findMany
+      .mockResolvedValueOnce([{ id: 'cp1', metadata: { seq: 6 } }]) // checkpoint lookup
+      .mockResolvedValueOnce([
+        { id: 'm-archived', historyId: 'hist-legacy', type: 'user', metadata: { seq: 1 } },
+        { id: 'm-old-active', historyId: null, type: 'user', metadata: { seq: 2 } },
+        { id: 'm-unverified', historyId: null, type: 'user', metadata: {} },
+        { id: 'cp1', historyId: null, type: 'utility_compressor', metadata: { seq: 6 } },
+        { id: 'm-effective', historyId: null, type: 'user', metadata: { seq: 7 } },
+        { id: 'm-newer', historyId: null, type: 'user', metadata: { seq: 12 } },
+      ]);
+    prisma.aiChatHistory.findFirst.mockResolvedValueOnce({ id: 'hist-legacy', metadata: {} });
+    prisma.aiMessage.deleteMany.mockResolvedValueOnce({ count: 2 });
+    prisma.dshSessionArchive.updateMany.mockResolvedValueOnce({ count: 1 });
+
+    const pruned = await backend.pruneArchivedMessages({
+      scope: 'scope-a',
+      sessionId: 's1',
+      expectedRevision: 2,
+      coveredSeq: 10,
+      pruneActiveBeforeSeq: 6,
+    });
+    expect(pruned).toEqual({ prunedCount: 2, cleanupWatermark: 10 });
+    expect(prisma.aiChatHistory.update).toHaveBeenCalledWith({
+      where: { id: 'hist-legacy' },
+      data: { metadata: { 'dsh-storage:archived-history': true } },
+    });
+    expect(prisma.aiMessage.deleteMany).toHaveBeenCalledWith({
+      where: { id: { in: ['m-archived', 'm-old-active'] } },
+    });
+
+    // 4. In-progress archiveSession history -> skipped without stamping archived-history or advancing watermark.
+    prisma.aiMessage.deleteMany.mockClear();
+    prisma.aiChatHistory.update.mockClear();
+    prisma.dshSessionArchive.updateMany.mockClear();
+    prisma.dshSessionArchive.findUnique.mockResolvedValue({
+      revision: 2,
+      status: 'committed',
+      objectKey: 'k2',
+      cleanupWatermark: null,
+    });
+    prisma.aiMessage.findMany.mockResolvedValueOnce([
+      { id: 'm-in-progress', historyId: 'hist-in-progress', type: 'user', metadata: { seq: 1 } },
+    ]);
+    prisma.aiChatHistory.findFirst.mockResolvedValueOnce({
+      id: 'hist-in-progress',
+      metadata: { 'dsh-storage:archive-in-progress': true },
+    });
+    const skippedInProgress = await backend.pruneArchivedMessages({
+      scope: 'scope-a',
+      sessionId: 's1',
+      expectedRevision: 2,
+      coveredSeq: 10,
+    });
+    expect(skippedInProgress).toEqual({
+      prunedCount: 0,
+      cleanupWatermark: null,
+      skippedReason: 'archive-in-progress',
+    });
+    expect(prisma.aiChatHistory.update).not.toHaveBeenCalled();
+    expect(prisma.aiMessage.deleteMany).not.toHaveBeenCalled();
+    expect(prisma.dshSessionArchive.updateMany).not.toHaveBeenCalled();
   });
 
   it('disconnects on close', async () => {
