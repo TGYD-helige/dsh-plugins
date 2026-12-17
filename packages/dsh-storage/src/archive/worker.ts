@@ -1039,6 +1039,7 @@ export class SessionArchiveWorker {
         const event = rawEvent as any;
         if (typeof event.seq === 'number') {
           if (event.seq > coveredSeq) coveredSeq = event.seq;
+          if (!this.deps.pruneArchivedMessages) continue;
           if (event.type === 'user/message' && typeof event.data?.id === 'string') {
             verifiedMessageEvents.push({ id: event.data.id, seq: event.seq });
           } else if (
