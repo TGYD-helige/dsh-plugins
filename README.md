@@ -40,21 +40,21 @@ This is an early dsh-preview ecosystem. The plugin shapes, config schemas, and s
 
 | @amaster.ai/dsh-* | dsh | cordis | @a2a-js/sdk (dsh-a2a) |
 | --- | --- | --- | --- |
-| 0.1.x | `>=0.1.5-rc.1 || >=0.1.6-alpha.1 || >=0.1.7-alpha.1 || >=0.2.0-rc.1 || >=0.2.1-rc.1 || >=0.2.2-rc.1 || >=0.3.0-rc.1` (peer floor) / `0.3.0-rc.2` (tested) | `^4.0.1` (tested `4.2.0`) | `^1.1.0` (A2A 1.0 + v0.3 compat) |
+| 0.1.x | `0.1.5-rc.1+` (min, `*` peer) / `0.3.0-rc.2` (tested) | `^4.0.1` (tested `4.2.0`) | `^1.1.0` (A2A 1.0 + v0.3 compat) |
 
-dsh is in developer preview and **will** break compatibility between releases. Plugins declare the oldest compatible dsh version as a fixed peer floor and every release records the tested dsh version in this matrix; the floor moves only when a plugin starts requiring a newer dsh API. Installs ride `dsh plugin add`, which is pnpm-only — pnpm's peer matching has no prerelease gate, so any newer dsh (alpha or stable) satisfies the floor without warnings. npm consumers are gated differently: npm never lets a prerelease satisfy a range unless the range names that release tuple with a prerelease comparator, so the peer ranges also name the 0.1.6, 0.1.7, 0.2.0, 0.2.1, 0.2.2, and 0.3.0 prerelease tuples. Drop each union member once that line ships a final release.
+dsh is in developer preview and **will** break compatibility between releases. All `@deepseek-ai/dsh-*` peer dependencies use `*` so neither pnpm nor npm blocks installs when dsh moves to a new prerelease line (npm rejects prerelease versions against non-`*` ranges unless the exact release tuple is named). Minimum compatible and tested dsh versions are recorded in this matrix instead.
 
-`dsh-a2a` inbox execution additionally tests the unmodified official DSH `0.3.0-rc.2` npm runtime. Its agent peer floor is `>=0.2.2-rc.1 || >=0.3.0-rc.1`, for initial model selection through agent options and the scoped model-switch notice hook. Queueing uses `Agent.send`; no core patch is required.
+`dsh-a2a` inbox execution additionally tests the unmodified official DSH `0.3.0-rc.2` npm runtime. It requires `@deepseek-ai/dsh-agent` `0.2.2-rc.1+` for initial model selection through agent options and the scoped model-switch notice hook. Queueing uses `Agent.send`; no core patch is required.
 
-`dsh-a2a`'s optional Goal integration consumes `@deepseek-ai/dsh-goal >=0.2.0-rc.2 || >=0.2.1-alpha.1 || >=0.2.2-rc.1 || >=0.3.0-rc.1` and preserves official Goal round validation (tested with the Goal service and round driver at `0.3.0-rc.2`).
+`dsh-a2a`'s optional Goal integration requires `@deepseek-ai/dsh-goal` `0.2.0-rc.2+` and preserves official Goal round validation (tested with the Goal service and round driver at `0.3.0-rc.2`).
 
-`dsh-a2a`'s approval bridge has an optional `@deepseek-ai/dsh-user-approval` peer floor of `>=0.1.6-alpha.2 || >=0.1.7-alpha.1 || >=0.2.0-rc.1 || >=0.2.1-rc.1 || >=0.2.2-rc.1 || >=0.3.0-rc.1` (tested at `0.3.0-rc.2`).
+`dsh-a2a`'s approval bridge optionally uses `@deepseek-ai/dsh-user-approval` `0.1.6-alpha.2+` (tested at `0.3.0-rc.2`).
 
-`dsh-a2a` requires `@deepseek-ai/dsh-session >=0.2.1-rc.5 || >=0.2.2-rc.1 || >=0.3.0-rc.1` for the owner-scoped `SessionStore.flush` durability barrier used by native inbox operations and checkpointed invalidations. Optional subagent streaming also consumes the session lifecycle offset to distinguish new children from restored sessions.
+`dsh-a2a` requires `@deepseek-ai/dsh-session` `0.2.1-rc.5+` for the owner-scoped `SessionStore.flush` durability barrier used by native inbox operations and checkpointed invalidations. Optional subagent streaming also consumes the session lifecycle offset to distinguish new children from restored sessions.
 
-`dsh-langfuse`'s optional image display uses `@deepseek-ai/dsh-attachment >=0.2.0-rc.1 || >=0.2.1-rc.1 || >=0.2.2-rc.1 || >=0.3.0-rc.1` (tested at `0.3.0-rc.2`); metadata-only tracing does not require an attachment backend.
+`dsh-langfuse`'s optional image display uses `@deepseek-ai/dsh-attachment` `0.2.0-rc.1+` (tested at `0.3.0-rc.2`); metadata-only tracing does not require an attachment backend.
 
-`dsh-subagent-filesystem` requires `@deepseek-ai/dsh-subagent >=0.2.2-rc.2 || >=0.3.0-rc.1` (tested at `0.3.0-rc.2`) and the native in-process `spawn` provider. It supports foreground reports and continuable background children; Markdown definitions cannot override models, tools, or permissions.
+`dsh-subagent-filesystem` requires `@deepseek-ai/dsh-subagent` `0.2.2-rc.2+` (tested at `0.3.0-rc.2`) and the native in-process `spawn` provider. It supports foreground reports and continuable background children; Markdown definitions cannot override models, tools, or permissions.
 
 `dsh-telemetry` tests the same dsh `0.3.0-rc.2` collector with OTel API `1.9.1`, SDK/resources `2.10.0`, and OTLP/HTTP protobuf exporter `0.221.0`. It needs no Langfuse SDK. See its README for backend server/version limits, project configuration and migration; enable one collector per profile.
 
