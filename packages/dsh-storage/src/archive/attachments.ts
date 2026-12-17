@@ -1,0 +1,475 @@
+/**
+ * Native DSH attachment sync and on-demand verified restoration.
+ *
+ * Uses the native `AttachmentStore` (`readImage`, `readFileStream`, `imageHostPath`,
+ * `fileHostPath`) without introducing a separate attachment root or re-encoding images.
+ * Uploads are admitted only when referenced by an authorized session event, deduplicated
+ * by `(scope, attachmentId)`, and verified before archival commit or local installation.
+ */
+
+/* eslint-disable @typescript-eslint/no-explicit-any */
+
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import type { ArchivedAttachmentEntry, StorageScope } from '../types.js';
+import {
+  type ArchiveDestination,
+  type ArchiveDestinationRouter,
+  joinObjectKey,
+} from './transport.js';
+
+export interface ImageAttachmentRefLike {
+  readonly attachmentId: string;
+  readonly mediaType: string;
+  readonly bytes: number;
+  readonly width: number;
+  readonly height: number;
+  readonly name?: string;
+  readonly originalDimensions?: { readonly width: number; readonly height: number };
+}
+
+export interface FileAttachmentRefLike {
+  readonly attachmentId: string;
+  readonly name: string;
+  readonly bytes: number;
+}
+
+export type TypedAttachmentRef =
+  | { readonly kind: 'image'; readonly ref: ImageAttachmentRefLike }
+  | { readonly kind: 'file'; readonly ref: FileAttachmentRefLike };
+
+/** Minimal structural subset of `@deepseek-ai/dsh-attachment` `AttachmentStore`. */
+export interface NativeAttachmentStoreLike {
+  readImage(
+    ref: any,
+    signal?: AbortSignal,
+  ): Promise<{ readonly data: Uint8Array; readonly ref?: any }>;
+  readFileStream(ref: any, signal?: AbortSignal): AsyncIterable<Uint8Array>;
+  imageHostPath(ref: any): string | undefined;
+  fileHostPath(ref: any): string | undefined;
+}
+
+const SHA256_HEX = /^[a-f0-9]{64}$/i;
+
+export function sha256Hex(bytes: Uint8Array): string {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+function isImageAttachmentRef(value: any): value is ImageAttachmentRefLike {
+  return (
+    Boolean(value) &&
+    typeof value === 'object' &&
+    typeof value.attachmentId === 'string' &&
+    value.attachmentId.length > 0 &&
+    typeof value.mediaType === 'string' &&
+    typeof value.bytes === 'number' &&
+    typeof value.width === 'number' &&
+    typeof value.height === 'number'
+  );
+}
+
+function isFileAttachmentRef(value: any): value is FileAttachmentRefLike {
+  return (
+    Boolean(value) &&
+    typeof value === 'object' &&
+    typeof value.attachmentId === 'string' &&
+    value.attachmentId.length > 0 &&
+    typeof value.name === 'string' &&
+    typeof value.bytes === 'number'
+  );
+}
+
+/** Extract deduplicated typed image and file attachment references from message content blocks. */
+export function extractAttachmentRefsFromContent(content: unknown): TypedAttachmentRef[] {
+  if (!Array.isArray(content)) return [];
+  const seen = new Set<string>();
+  const refs: TypedAttachmentRef[] = [];
+  for (const block of content) {
+    if (!block || typeof block !== 'object') continue;
+    const typed = block as any;
+    if (typed.type === 'image' && isImageAttachmentRef(typed.attachment)) {
+      const key = `image:${typed.attachment.attachmentId}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        refs.push({ kind: 'image', ref: typed.attachment });
+      }
+    } else if (typed.type === 'file' && isFileAttachmentRef(typed.attachment)) {
+      const key = `file:${typed.attachment.attachmentId}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        refs.push({ kind: 'file', ref: typed.attachment });
+      }
+    } else if (typed.type === 'tool-result' && Array.isArray(typed.content)) {
+      for (const nested of extractAttachmentRefsFromContent(typed.content)) {
+        const key = `${nested.kind}:${nested.ref.attachmentId}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          refs.push(nested);
+        }
+      }
+    }
+  }
+  return refs;
+}
+
+/** Extract typed attachment references from any session event envelope. */
+export function extractAttachmentRefsFromEvent(event: any): TypedAttachmentRef[] {
+  if (!event || typeof event !== 'object') return [];
+  const data = event.data;
+  if (!data || typeof data !== 'object') return [];
+  if (event.type === 'user/message') {
+    return extractAttachmentRefsFromContent(data.content);
+  }
+  if (event.type === 'assistant/message' || event.type === 'tool/result') {
+    return extractAttachmentRefsFromContent(data.message?.content);
+  }
+  return [];
+}
+
+async function collectAsyncBytes(stream: AsyncIterable<Uint8Array>): Promise<Uint8Array> {
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for await (const chunk of stream) {
+    chunks.push(chunk);
+    total += chunk.byteLength;
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
+}
+
+async function readExactLocalBytes(
+  store: NativeAttachmentStoreLike,
+  item: TypedAttachmentRef,
+  signal?: AbortSignal,
+): Promise<Uint8Array> {
+  if (item.kind === 'image') {
+    // Prefer exact stored bytes from imageHostPath so images are never re-encoded.
+    const hostPath = store.imageHostPath(item.ref);
+    if (hostPath) {
+      return new Uint8Array(await readFile(hostPath));
+    }
+    const stored = await store.readImage(item.ref, signal);
+    return stored.data;
+  }
+  const hostPath = store.fileHostPath(item.ref);
+  if (hostPath) {
+    return new Uint8Array(await readFile(hostPath));
+  }
+  return collectAsyncBytes(store.readFileStream(item.ref, signal));
+}
+
+async function verifyViaNativeStore(
+  store: NativeAttachmentStoreLike,
+  item: TypedAttachmentRef,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  try {
+    if (item.kind === 'image') {
+      await store.readImage(item.ref, signal);
+      return true;
+    }
+    for await (const _chunk of store.readFileStream(item.ref, signal)) {
+      // Iterate to completion so the provider verifies integrity of the full stream.
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function atomicWriteFile(targetPath: string, bytes: Uint8Array): Promise<void> {
+  const dir = dirname(targetPath);
+  await mkdir(dir, { recursive: true });
+  const tempPath = join(dir, `.dsh-tmp-${randomUUID()}`);
+  try {
+    await writeFile(tempPath, bytes);
+    await rename(tempPath, targetPath);
+  } catch (error) {
+    await unlink(tempPath).catch(() => {});
+    throw error;
+  }
+}
+
+export interface EnsureLocalAttachmentResult {
+  readonly restored: boolean;
+  readonly hostPath: string;
+}
+
+const UPLOADED_CACHE_LIMIT = 4096;
+
+export class AttachmentSyncManager {
+  /** Bounded scoped deduplication cache: `(scope, destinationId, kind, attachmentId) -> verified entry`. */
+  private readonly uploaded = new Map<string, ArchivedAttachmentEntry>();
+  /** Authorized attachment keys seen in live session events: `scopedSessionKey -> Set<kind:id>`. */
+  private readonly authorizedBySession = new Map<string, Set<string>>();
+  /** In-flight event-driven background uploads tracked for drain. */
+  private readonly pendingUploads = new Set<Promise<void>>();
+
+  constructor(
+    private readonly getAttachments: () => NativeAttachmentStoreLike | undefined,
+    private readonly destinations: ArchiveDestinationRouter,
+  ) {}
+
+  private dedupKey(
+    scope: StorageScope | undefined,
+    destinationId: string,
+    kind: 'image' | 'file',
+    id: string,
+  ): string {
+    return JSON.stringify([scope ?? '', destinationId, kind, id]);
+  }
+
+  private sessionKey(scope: StorageScope | undefined, sessionId: string): string {
+    return JSON.stringify([scope ?? '', sessionId]);
+  }
+
+  private rememberUploaded(cacheKey: string, entry: ArchivedAttachmentEntry): void {
+    if (!this.uploaded.has(cacheKey) && this.uploaded.size >= UPLOADED_CACHE_LIMIT) {
+      const oldest = this.uploaded.keys().next().value;
+      if (oldest !== undefined) this.uploaded.delete(oldest);
+    }
+    this.uploaded.set(cacheKey, entry);
+  }
+
+  /**
+   * Admit attachment references from an authorized `session/event` and queue
+   * background whole-file uploads (raw saves without a session event are never admitted).
+   */
+  admitEventReferences(
+    scope: StorageScope | undefined,
+    sessionId: string,
+    refs: readonly TypedAttachmentRef[],
+  ): void {
+    if (refs.length === 0) return;
+    const sKey = this.sessionKey(scope, sessionId);
+    let allowed = this.authorizedBySession.get(sKey);
+    if (!allowed) {
+      allowed = new Set();
+      this.authorizedBySession.set(sKey, allowed);
+    }
+    const newlyAdmitted: TypedAttachmentRef[] = [];
+    for (const item of refs) {
+      const refKey = `${item.kind}:${item.ref.attachmentId}`;
+      if (!allowed.has(refKey)) {
+        allowed.add(refKey);
+        newlyAdmitted.push(item);
+      }
+    }
+    if (newlyAdmitted.length === 0) return;
+
+    const job = this.destinations
+      .withDestination(scope, (destination) =>
+        this.syncReferences(scope, newlyAdmitted, destination).then(() => {}),
+      )
+      .catch((error) => {
+        console.error('[dsh-storage] attachment upload error:', error);
+      });
+    this.pendingUploads.add(job);
+    void job.finally(() => this.pendingUploads.delete(job));
+  }
+
+  /** Check whether an attachment reference was admitted for `(scope, sessionId)` in live events. */
+  isAuthorizedInSession(
+    scope: StorageScope | undefined,
+    sessionId: string,
+    item: TypedAttachmentRef,
+  ): boolean {
+    const allowed = this.authorizedBySession.get(this.sessionKey(scope, sessionId));
+    return Boolean(allowed?.has(`${item.kind}:${item.ref.attachmentId}`));
+  }
+
+  /** Release per-session live authorization cache on session disposal. */
+  clearSession(scope: StorageScope | undefined, sessionId: string): void {
+    this.authorizedBySession.delete(this.sessionKey(scope, sessionId));
+  }
+
+  /** Wait for all queued event-driven attachment uploads to settle. */
+  async drainUploads(): Promise<void> {
+    while (this.pendingUploads.size > 0) {
+      await Promise.allSettled([...this.pendingUploads]);
+    }
+  }
+
+  /**
+   * Sync and verify every referenced attachment under the authorized `scope` and `destination`.
+   * Fails if any referenced attachment is missing locally (and remotely) or fails digest checks.
+   */
+  async syncReferences(
+    scope: StorageScope | undefined,
+    refs: readonly TypedAttachmentRef[],
+    destination: ArchiveDestination,
+    signal?: AbortSignal,
+  ): Promise<ArchivedAttachmentEntry[]> {
+    if (refs.length === 0) return [];
+    const attachments = this.getAttachments();
+    if (!attachments) {
+      throw new Error('Native AttachmentStore is required to sync referenced attachments');
+    }
+
+    const entries: ArchivedAttachmentEntry[] = [];
+    const seen = new Set<string>();
+    const scopeSegment = scope ?? 'default';
+
+    for (const item of refs) {
+      const id = item.ref.attachmentId;
+      const seenKey = `${item.kind}:${id}`;
+      if (seen.has(seenKey)) continue;
+      seen.add(seenKey);
+
+      const cacheKey = this.dedupKey(scope, destination.destinationId, item.kind, id);
+      const cached = this.uploaded.get(cacheKey);
+      if (cached) {
+        const head = await destination.transport.headObject({
+          key: cached.objectKey,
+          versionId: cached.objectVersion,
+          signal,
+        });
+        if (head.exists && (head.sizeBytes === undefined || head.sizeBytes === cached.sizeBytes)) {
+          entries.push(cached);
+          continue;
+        }
+        this.uploaded.delete(cacheKey);
+      }
+
+      const objectKey = joinObjectKey(
+        destination.prefix,
+        'attachments',
+        'v1',
+        encodeURIComponent(scopeSegment),
+        item.kind,
+        encodeURIComponent(id),
+      );
+
+      const bytes = await readExactLocalBytes(attachments, item, signal);
+      const digest = sha256Hex(bytes);
+      if (bytes.byteLength !== item.ref.bytes) {
+        throw new Error(
+          `Attachment byte length mismatch for '${id}': expected ${item.ref.bytes}, got ${bytes.byteLength}`,
+        );
+      }
+      if (SHA256_HEX.test(id) && digest !== id.toLowerCase()) {
+        throw new Error(`Attachment SHA-256 mismatch for '${id}'`);
+      }
+
+      // Deduplicate in object storage by scoped content-addressed key + verified size before uploading.
+      const existingHead = await destination.transport.headObject({ key: objectKey, signal });
+      let objectVersion = existingHead.versionId;
+      const remoteMatches =
+        existingHead.exists &&
+        (existingHead.sizeBytes === undefined || existingHead.sizeBytes === bytes.byteLength);
+      if (!remoteMatches) {
+        const put = await destination.transport.putObject({
+          key: objectKey,
+          body: bytes,
+          contentType: item.kind === 'image' ? item.ref.mediaType : 'application/octet-stream',
+          sha256: digest,
+          signal,
+        });
+        objectVersion = put.versionId;
+      }
+
+      const entry: ArchivedAttachmentEntry = {
+        attachmentId: id,
+        kind: item.kind,
+        objectKey,
+        ...(objectVersion ? { objectVersion } : {}),
+        sha256: digest,
+        sizeBytes: bytes.byteLength,
+        ...(item.ref.name ? { name: item.ref.name } : {}),
+        ...(item.kind === 'image' ? { mediaType: item.ref.mediaType } : {}),
+      };
+      this.rememberUploaded(cacheKey, entry);
+      entries.push(entry);
+    }
+
+    return entries;
+  }
+
+  /**
+   * Ensure one authorized attachment exists locally and passes native DSH verification.
+   * Performs zero downloads on a valid local hit; on a miss, downloads the whole object,
+   * verifies its SHA-256 digest, installs atomically at the native host path, and re-verifies
+   * via `AttachmentStore` (unlinking the file if verification fails).
+   */
+  async ensureLocal(
+    scope: StorageScope | undefined,
+    item: TypedAttachmentRef,
+    entry: ArchivedAttachmentEntry | undefined,
+    options?: { expectedDestinationId?: string; signal?: AbortSignal },
+  ): Promise<EnsureLocalAttachmentResult> {
+    const attachments = this.getAttachments();
+    if (!attachments) {
+      throw new Error('Native AttachmentStore is not available for attachment restoration');
+    }
+    if (entry && (entry.attachmentId !== item.ref.attachmentId || entry.kind !== item.kind)) {
+      throw new Error('Attachment reference does not match archive manifest entry');
+    }
+
+    const hostPath =
+      item.kind === 'image'
+        ? attachments.imageHostPath(item.ref)
+        : attachments.fileHostPath(item.ref);
+    if (!hostPath) {
+      throw new Error(
+        `Attachment provider exposes no safe local host path for '${item.ref.attachmentId}' (unsupported restoration)`,
+      );
+    }
+
+    if (await verifyViaNativeStore(attachments, item, options?.signal)) {
+      return { restored: false, hostPath };
+    }
+
+    if (!entry) {
+      throw new Error(
+        `Attachment '${item.ref.attachmentId}' is missing locally and has no committed archive entry`,
+      );
+    }
+
+    const bytes = await this.destinations.withDestination(
+      scope,
+      async (destination) => {
+        const result = await destination.transport.getObject({
+          key: entry.objectKey,
+          versionId: entry.objectVersion,
+          signal: options?.signal,
+        });
+        if (!result) {
+          throw new Error(
+            `Archived attachment object missing: '${entry.objectKey}' for '${entry.attachmentId}'`,
+          );
+        }
+        return result.body;
+      },
+      { expectedDestinationId: options?.expectedDestinationId },
+    );
+
+    const digest = sha256Hex(bytes);
+    if (digest !== entry.sha256.toLowerCase()) {
+      throw new Error(
+        `Archived attachment checksum mismatch for '${entry.attachmentId}': expected ${entry.sha256}, got ${digest}`,
+      );
+    }
+    if (bytes.byteLength !== entry.sizeBytes) {
+      throw new Error(
+        `Archived attachment size mismatch for '${entry.attachmentId}': expected ${entry.sizeBytes}, got ${bytes.byteLength}`,
+      );
+    }
+
+    await atomicWriteFile(hostPath, bytes);
+    const verified = await verifyViaNativeStore(attachments, item, options?.signal);
+    if (!verified) {
+      await unlink(hostPath).catch(() => {});
+      throw new Error(
+        `Restored attachment failed native DSH verification for '${entry.attachmentId}'`,
+      );
+    }
+
+    return { restored: true, hostPath };
+  }
+}

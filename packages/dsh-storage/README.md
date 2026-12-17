@@ -127,6 +127,15 @@ Before a live session (including a subagent child session) emits its first event
 - **Host-owned pools**: concurrent operations for the same scope coalesce onto one lease, and leases are released once pending work settles (`session/flush`, `session/disposed`, `archiveSession`, or unload). The plugin never calls `init()` or `close()` on host-leased backends.
 - **Explicit scope for non-session operations**: in dynamic mode, pass `{ scope, expectedTargetId }` to `archiveSession(sessionId, options)`. Missing scope or a mismatched logical `targetId` rejects without mutating the database.
 
+## Verified whole-file archival (optional)
+
+Deployments that want whole-file native session backup and cold restoration can enable `archive` alongside SQL mirroring. Archival is disabled by default: existing SQL-only deployments require neither `@aws-sdk/client-s3` nor the optional `dsh_session_archives` table.
+
+- **Unified whole-file transport**: uses `putObject`, `getObject` (never byte ranges), and `headObject`. Either configure the built-in S3-compatible provider (`@aws-sdk/client-s3` is an optional peer imported dynamically only when initialized) or inject a host transport via `ctx.provide('dshArchiveTransport', transport)` / scoped `ctx.provide('dshArchiveResolver', resolver)`.
+- **Verified publication**: flushes native persistence, migrates `migration-required` logs via native exclusive write open, verifies file stability and referenced native attachments (`AttachmentStore`), uploads to a unique candidate key, and commits atomically via scalar `revision` CAS in `dsh_session_archives`.
+- **Cold preparation & attachments**: call `prepareSession(sessionId, options)` before opening a writer (reuses valid local hits with zero downloads; restores committed archives atomically and re-verifies via DSH reopen; allows initial SQL reconstruction only when confirmed never archived and verified complete). Call `ensureLocalAttachment(sessionId, ref, options)` to verify authorization and restore missing native attachments on demand.
+- **Retention**: SQL row pruning (`pruneArchivedMessages`) stays off in this release and is rejected if `archive.enabled` is false.
+
 ## Archive a session
 
 When handling a session-clear request, call `await ctx.get('dshStorage').archiveSession(sessionId)` (or `archiveSession(sessionId, { scope, expectedTargetId })` in dynamic mode) after stopping the live turn. It waits for queued mirror writes, then transactionally assigns all current, non-deleted `ai_messages` rows (`history_id IS NULL`) to a non-deleted `ai_chat_histories` row. The returned history ID can be used to query those rows directly from the database; a second call with no active messages returns `null`. A database failure rejects this explicit operation instead of reporting a successful clear.

@@ -17,6 +17,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { extractAttachmentRefsFromContent } from './archive/attachments.js';
 import type { MessageRow } from './types.js';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -83,17 +84,24 @@ export function projectEvent(session: any, event: any, sessionId: string): Messa
     case 'user/message': {
       // data IS the UserMessage.
       const message = data;
+      const attachments = extractAttachmentRefsFromContent(message?.content);
       return {
         ...base,
         id: message.id ?? randomUUID(),
         type: 'user',
         content: textOf(message),
-        metadata: { event: event.type, seq: event.seq, message },
+        metadata: {
+          event: event.type,
+          seq: event.seq,
+          message,
+          ...(attachments.length > 0 ? { attachments } : {}),
+        },
       };
     }
 
     case 'assistant/message': {
       const message = data.message;
+      const attachments = extractAttachmentRefsFromContent(message?.content);
       return {
         ...base,
         id: message?.id ?? randomUUID(),
@@ -108,6 +116,7 @@ export function projectEvent(session: any, event: any, sessionId: string): Messa
           seq: event.seq,
           ...(message?.source ? { source: message.source } : {}),
           ...(data.interrupted ? { interrupted: true } : {}),
+          ...(attachments.length > 0 ? { attachments } : {}),
         },
       };
     }

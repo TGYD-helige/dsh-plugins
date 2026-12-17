@@ -1,0 +1,483 @@
+/**
+ * Verified whole-file archive worker for native DSH session logs.
+ *
+ * - Coalesces concurrent sync requests per `(scope, sessionId)` and schedules
+ *   another pass when new writes arrive mid-upload.
+ * - Supports bounded debounced sync after turn completion plus immediate flush
+ *   on compaction, session rollover, or drain.
+ * - Verifies file stability via native `flush()` + `stat()` metadata, handles
+ *   `migration-required` through native exclusive write open, verifies referenced
+ *   attachments, uploads to a unique candidate key, and publishes via scalar CAS.
+ * - Keeps SQL pruning off (Delivery 2).
+ */
+
+/* eslint-disable @typescript-eslint/no-explicit-any */
+
+import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { basename, isAbsolute, relative, resolve } from 'node:path';
+import type {
+  SessionPersistence,
+  SessionPersistenceSnapshot,
+} from '@deepseek-ai/dsh-session-persistence';
+import { type BackendRouter, scopedSessionKey } from '../backend-router.js';
+import type { StorageScope } from '../types.js';
+import {
+  type AttachmentSyncManager,
+  extractAttachmentRefsFromEvent,
+  sha256Hex,
+  type TypedAttachmentRef,
+} from './attachments.js';
+import { type ArchiveDestinationRouter, joinObjectKey } from './transport.js';
+
+export type SyncSessionOutcome =
+  | { readonly status: 'committed'; readonly revision: number; readonly objectKey: string }
+  | { readonly status: 'unchanged'; readonly revision: number }
+  | { readonly status: 'conflict' }
+  | { readonly status: 'missing-source' }
+  | { readonly status: 'blocked'; readonly reason: string };
+
+export interface SyncSessionOptions {
+  readonly scope?: StorageScope;
+  readonly provenance?: 'native' | 'sql-seed';
+  readonly signal?: AbortSignal;
+}
+
+interface SyncSlot {
+  inFlight?: Promise<SyncSessionOutcome>;
+  rerun: boolean;
+  pendingProvenance: 'native' | 'sql-seed';
+  debounceTimer?: ReturnType<typeof setTimeout>;
+  debounceResolvers: Array<{
+    resolve: (outcome: SyncSessionOutcome) => void;
+    reject: (error: unknown) => void;
+  }>;
+}
+
+/** Compute a normalized POSIX relative path under `root`, rejecting traversal outside `root`. */
+export function safeRelativePath(root: string | undefined, artifactPath: string): string {
+  if (!root) return basename(artifactPath);
+  const absRoot = resolve(root);
+  const absArtifact = resolve(artifactPath);
+  const rel = relative(absRoot, absArtifact);
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
+    throw new Error(`Session artifact path escapes configured persistence root: '${artifactPath}'`);
+  }
+  return rel.split('\\').join('/');
+}
+
+function revisionsEqual(
+  a: SessionPersistenceSnapshot['revision'],
+  b: SessionPersistenceSnapshot['revision'],
+): boolean {
+  if (a === b) return true;
+  if (a && b && typeof (a as any).equals === 'function') {
+    return Boolean((a as any).equals(b));
+  }
+  return String(a) === String(b);
+}
+
+export class SessionArchiveWorker {
+  private readonly slots = new Map<string, SyncSlot>();
+  private readonly maxStabilityRetries = 3;
+
+  constructor(
+    private readonly deps: {
+      readonly backendRouter: BackendRouter;
+      readonly destinationRouter: ArchiveDestinationRouter;
+      readonly attachmentSync: AttachmentSyncManager;
+      readonly getPersistence: () => SessionPersistence | undefined;
+      readonly persistenceRoot?: string;
+    },
+  ) {}
+
+  private archiveScopeOf(scope: StorageScope | undefined): string {
+    return scope ?? '';
+  }
+
+  /**
+   * Schedule a debounced sync after turn completion with a bounded wait.
+   * Multiple calls within `debounceMs` coalesce into one pass.
+   */
+  scheduleDebouncedSync(
+    sessionId: string,
+    debounceMs: number,
+    options?: SyncSessionOptions,
+  ): Promise<SyncSessionOutcome> {
+    if (debounceMs <= 0) {
+      return this.requestSync(sessionId, options);
+    }
+    const key = scopedSessionKey(options?.scope, sessionId);
+    const slot = this.getOrCreateSlot(key);
+    if (options?.provenance === 'sql-seed') slot.pendingProvenance = 'sql-seed';
+
+    return new Promise<SyncSessionOutcome>((resolvePromise, rejectPromise) => {
+      slot.debounceResolvers.push({ resolve: resolvePromise, reject: rejectPromise });
+      if (slot.debounceTimer) return;
+      slot.debounceTimer = setTimeout(() => {
+        slot.debounceTimer = undefined;
+        const waiters = slot.debounceResolvers.splice(0);
+        const provenance = slot.pendingProvenance;
+        slot.pendingProvenance = 'native';
+        void this.requestSync(sessionId, { ...options, provenance }).then(
+          (outcome) => {
+            for (const waiter of waiters) waiter.resolve(outcome);
+          },
+          (error) => {
+            for (const waiter of waiters) waiter.reject(error);
+          },
+        );
+      }, debounceMs);
+    });
+  }
+
+  /**
+   * Immediately request a verified whole-file sync for `(scope, sessionId)`.
+   * Cancels any pending debounce timer and coalesces with an in-flight pass
+   * (scheduling a follow-up pass if writes arrived mid-upload).
+   */
+  async requestSync(sessionId: string, options?: SyncSessionOptions): Promise<SyncSessionOutcome> {
+    const scope = options?.scope;
+    const key = scopedSessionKey(scope, sessionId);
+    const slot = this.getOrCreateSlot(key);
+
+    if (slot.debounceTimer) {
+      clearTimeout(slot.debounceTimer);
+      slot.debounceTimer = undefined;
+    }
+    const pendingWaiters = slot.debounceResolvers.splice(0);
+    if (options?.provenance === 'sql-seed') slot.pendingProvenance = 'sql-seed';
+
+    let run: Promise<SyncSessionOutcome>;
+    if (slot.inFlight) {
+      slot.rerun = true;
+      run = slot.inFlight;
+    } else {
+      run = this.startPass(key, slot, sessionId, scope, options?.signal);
+    }
+
+    if (pendingWaiters.length > 0) {
+      void run.then(
+        (outcome) => {
+          for (const waiter of pendingWaiters) waiter.resolve(outcome);
+        },
+        (error) => {
+          for (const waiter of pendingWaiters) waiter.reject(error);
+        },
+      );
+    }
+
+    return run;
+  }
+
+  /** Flush every debounced and in-flight sync job (plus event-driven attachment uploads) and report any failures. */
+  async drain(): Promise<void> {
+    const tasks: Promise<unknown>[] = [];
+    for (const [key, slot] of [...this.slots.entries()]) {
+      if (slot.debounceTimer) {
+        clearTimeout(slot.debounceTimer);
+        slot.debounceTimer = undefined;
+        // Parse back (scope, sessionId) from key for immediate execution.
+        const { scope, sessionId } = parseScopedKey(key);
+        tasks.push(this.requestSync(sessionId, { scope }));
+      } else if (slot.inFlight) {
+        tasks.push(slot.inFlight);
+      }
+    }
+    tasks.push(this.deps.attachmentSync.drainUploads());
+    if (tasks.length === 0) return;
+    const results = await Promise.allSettled(tasks);
+    const failures = results
+      .filter((r): r is PromiseRejectedResult => r.status === 'rejected')
+      .map((r) => r.reason);
+    if (failures.length === 1) throw failures[0];
+    if (failures.length > 1) {
+      throw new AggregateError(failures, `Archive drain failed with ${failures.length} errors`);
+    }
+  }
+
+  private getOrCreateSlot(key: string): SyncSlot {
+    let slot = this.slots.get(key);
+    if (!slot) {
+      slot = { rerun: false, pendingProvenance: 'native', debounceResolvers: [] };
+      this.slots.set(key, slot);
+    }
+    return slot;
+  }
+
+  private startPass(
+    key: string,
+    slot: SyncSlot,
+    sessionId: string,
+    scope: StorageScope | undefined,
+    signal?: AbortSignal,
+  ): Promise<SyncSessionOutcome> {
+    const pass = (async (): Promise<SyncSessionOutcome> => {
+      let lastOutcome: SyncSessionOutcome;
+      for (;;) {
+        slot.rerun = false;
+        const provenance = slot.pendingProvenance;
+        slot.pendingProvenance = 'native';
+        lastOutcome = await this.executeOnce(sessionId, scope, provenance, signal);
+        if (!slot.rerun) return lastOutcome;
+      }
+    })();
+
+    slot.inFlight = pass;
+    const cleanup = () => {
+      if (slot.inFlight === pass) slot.inFlight = undefined;
+      if (!slot.inFlight && !slot.debounceTimer && slot.debounceResolvers.length === 0) {
+        if (this.slots.get(key) === slot) this.slots.delete(key);
+      }
+    };
+    void pass.then(cleanup, cleanup);
+    return pass;
+  }
+
+  private async executeOnce(
+    sessionId: string,
+    scope: StorageScope | undefined,
+    provenance: 'native' | 'sql-seed',
+    signal?: AbortSignal,
+  ): Promise<SyncSessionOutcome> {
+    const persistence = this.deps.getPersistence();
+    if (!persistence) {
+      return { status: 'blocked', reason: 'SessionPersistence service is not available' };
+    }
+
+    const archiveScope = this.archiveScopeOf(scope);
+
+    // Flush native writers before reading physical artifacts.
+    await persistence.flush();
+
+    let snapshot = await persistence.stat(sessionId as any, { signal });
+    if (!snapshot) {
+      return { status: 'missing-source' };
+    }
+
+    // Handle historical generations via native exclusive writable open before archiving.
+    if (snapshot.formatStatus === 'migration-required') {
+      try {
+        const writeHandle = await persistence.open(sessionId as any, 'write', { signal });
+        try {
+          await writeHandle.flush();
+        } finally {
+          await writeHandle.close();
+        }
+        snapshot = await persistence.stat(sessionId as any, { signal });
+        if (!snapshot || snapshot.formatStatus === 'migration-required') {
+          const reason = 'Native format migration did not publish a current generation';
+          await this.recordBlocked(scope, archiveScope, sessionId, reason);
+          return { status: 'blocked', reason };
+        }
+      } catch (error) {
+        const reason = `Native format migration failed: ${error instanceof Error ? error.message : String(error)}`;
+        await this.recordBlocked(scope, archiveScope, sessionId, reason);
+        return { status: 'blocked', reason };
+      }
+    }
+
+    if (!snapshot.location?.path) {
+      const reason = 'Native persistence snapshot has no materialized file location';
+      await this.recordBlocked(scope, archiveScope, sessionId, reason);
+      return { status: 'blocked', reason };
+    }
+
+    // Copy a stable whole-file snapshot AND inspect events under the same physical revision
+    // so bytes, coveredSeq, and referenced attachments never suffer a TOCTOU mismatch.
+    let bytes: Uint8Array | undefined;
+    let coveredSeq = -1;
+    let attachmentRefs: TypedAttachmentRef[] = [];
+    let stableSnapshot = snapshot;
+    for (let attempt = 0; attempt < this.maxStabilityRetries; attempt++) {
+      signal?.throwIfAborted();
+      const candidatePath = stableSnapshot.location?.path;
+      if (!candidatePath) {
+        const reason = 'Session artifact location disappeared during copy';
+        await this.recordBlocked(scope, archiveScope, sessionId, reason);
+        return { status: 'blocked', reason };
+      }
+      const candidateBytes = new Uint8Array(await readFile(candidatePath));
+      const inspected = await this.inspectNativeEvents(persistence, sessionId, signal);
+      const after = await persistence.stat(sessionId as any, { signal });
+      if (
+        after &&
+        after.location?.path === candidatePath &&
+        revisionsEqual(stableSnapshot.revision, after.revision) &&
+        (after.sizeBytes === undefined || after.sizeBytes === candidateBytes.byteLength)
+      ) {
+        bytes = candidateBytes;
+        coveredSeq = inspected.coveredSeq;
+        attachmentRefs = inspected.attachmentRefs;
+        stableSnapshot = after;
+        break;
+      }
+      if (!after) return { status: 'missing-source' };
+      stableSnapshot = after;
+    }
+
+    if (!bytes) {
+      const reason = 'Source session file kept changing during archive copy';
+      return { status: 'blocked', reason };
+    }
+
+    const relativePath = safeRelativePath(this.deps.persistenceRoot, stableSnapshot.location!.path);
+    const sha256 = sha256Hex(bytes);
+
+    return this.deps.backendRouter.withBackend(scope, async (backend) => {
+      if (!backend.readArchive || !backend.commitArchiveRevision) {
+        throw new Error('Storage backend does not support archive manifest operations');
+      }
+
+      const existing = await backend.readArchive(archiveScope, sessionId);
+      // Never replace a verified archive with a shorter / partial local log.
+      if (existing && existing.revision > 0 && coveredSeq < existing.coveredSeq) {
+        const reason = `Local session log (seq ${coveredSeq}) is behind committed archive (seq ${existing.coveredSeq})`;
+        await backend.recordArchiveBlocked?.(archiveScope, sessionId, reason);
+        return { status: 'blocked', reason } satisfies SyncSessionOutcome;
+      }
+      const expectedRevision = existing?.revision ?? 0;
+
+      return this.deps.destinationRouter.withDestination(
+        scope,
+        async (destination) => {
+          // Verify and sync referenced attachments before marking the archive recoverable.
+          const syncedAttachments = await this.deps.attachmentSync.syncReferences(
+            scope,
+            attachmentRefs,
+            destination,
+            signal,
+          );
+
+          // Skip redundant uploads when the file digest, path, and destination are unchanged.
+          if (
+            existing &&
+            existing.status === 'committed' &&
+            existing.sha256 === sha256 &&
+            existing.relativePath === relativePath &&
+            existing.destinationId === destination.destinationId &&
+            existing.coveredSeq >= coveredSeq &&
+            existing.attachments.length === syncedAttachments.length
+          ) {
+            return {
+              status: 'unchanged',
+              revision: existing.revision,
+            } satisfies SyncSessionOutcome;
+          }
+
+          // Use a unique candidate object key per revision so failed CAS never clobbers committed objects.
+          const candidateKey = joinObjectKey(
+            destination.prefix,
+            'sessions',
+            encodeURIComponent(archiveScope || 'default'),
+            encodeURIComponent(sessionId),
+            `rev-${expectedRevision + 1}-${randomUUID()}`,
+            relativePath,
+          );
+
+          const put = await destination.transport.putObject({
+            key: candidateKey,
+            body: bytes,
+            contentType: 'application/octet-stream',
+            sha256,
+            signal,
+          });
+
+          // Verify the uploaded object is readable/present before publishing its manifest revision.
+          const head = await destination.transport.headObject({
+            key: candidateKey,
+            versionId: put.versionId,
+            signal,
+          });
+          if (
+            !head.exists ||
+            (head.sizeBytes !== undefined && head.sizeBytes !== bytes.byteLength)
+          ) {
+            throw new Error(`Uploaded archive object failed verification: '${candidateKey}'`);
+          }
+
+          const commit = await backend.commitArchiveRevision!({
+            scope: archiveScope,
+            sessionId,
+            expectedRevision,
+            destinationId: destination.destinationId,
+            objectKey: candidateKey,
+            objectVersion: put.versionId,
+            relativePath,
+            sha256,
+            sizeBytes: bytes.byteLength,
+            coveredSeq,
+            formatGeneration: stableSnapshot.formatStatus ?? 'current',
+            attachments: syncedAttachments,
+            provenance,
+          });
+
+          if (!commit.committed) {
+            return { status: 'conflict' } satisfies SyncSessionOutcome;
+          }
+
+          return {
+            status: 'committed',
+            revision: commit.revision,
+            objectKey: candidateKey,
+          } satisfies SyncSessionOutcome;
+        },
+        // Pin logical destination across updates when an archive already exists.
+        existing ? { expectedDestinationId: existing.destinationId } : undefined,
+      );
+    });
+  }
+
+  private async inspectNativeEvents(
+    persistence: SessionPersistence,
+    sessionId: string,
+    signal?: AbortSignal,
+  ): Promise<{ coveredSeq: number; attachmentRefs: TypedAttachmentRef[] }> {
+    const handle = await persistence.open(sessionId as any, 'read', { signal });
+    try {
+      const read = await handle.read(0, undefined, { signal });
+      const events = read.events;
+      let coveredSeq = -1;
+      const refs: TypedAttachmentRef[] = [];
+      const seen = new Set<string>();
+      for (const event of events) {
+        if (typeof event.seq === 'number' && event.seq > coveredSeq) {
+          coveredSeq = event.seq;
+        }
+        for (const item of extractAttachmentRefsFromEvent(event)) {
+          const key = `${item.kind}:${item.ref.attachmentId}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            refs.push(item);
+          }
+        }
+      }
+      return { coveredSeq, attachmentRefs: refs };
+    } finally {
+      await handle.close();
+    }
+  }
+
+  private async recordBlocked(
+    scope: StorageScope | undefined,
+    archiveScope: string,
+    sessionId: string,
+    reason: string,
+  ): Promise<void> {
+    try {
+      await this.deps.backendRouter.withBackend(scope, async (backend) => {
+        await backend.recordArchiveBlocked?.(archiveScope, sessionId, reason);
+      });
+    } catch (error) {
+      console.error('[dsh-storage] failed to record blocked archive state:', error);
+    }
+  }
+}
+
+function parseScopedKey(key: string): { scope?: StorageScope; sessionId: string } {
+  if (key.startsWith('fixed:')) {
+    return { sessionId: key.slice('fixed:'.length) };
+  }
+  const [scope, sessionId] = JSON.parse(key.slice('scoped:'.length)) as [string, string];
+  return { scope, sessionId };
+}

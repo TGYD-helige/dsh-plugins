@@ -55,8 +55,70 @@ export interface StorageBackend {
   upsertEvent(message: MessageRow | null, session: SessionRow): Promise<void>;
   /** Move active messages into a queryable history row; null when already empty. */
   archiveSession(sessionId: string): Promise<string | null>;
+  /** Optional: read the committed whole-file archive manifest (only called when archive is enabled). */
+  readArchive?(scope: string, sessionId: string): Promise<SessionArchiveRecord | null>;
+  /** Optional: atomically publish a verified archive revision with scalar revision CAS. */
+  commitArchiveRevision?(input: CommitArchiveInput): Promise<CommitArchiveResult>;
+  /** Optional: record a blocked sync without overwriting committed archive pointers. */
+  recordArchiveBlocked?(scope: string, sessionId: string, reason: string): Promise<void>;
   close?(): Promise<void>;
 }
+
+/** Verified attachment entry stored inside a session archive manifest (never credentials). */
+export interface ArchivedAttachmentEntry {
+  readonly attachmentId: string;
+  readonly kind: 'image' | 'file';
+  readonly objectKey: string;
+  readonly objectVersion?: string;
+  readonly sha256: string;
+  readonly sizeBytes: number;
+  readonly name?: string;
+  readonly mediaType?: string;
+}
+
+/** One row in the optional `dsh_session_archives` table. */
+export interface SessionArchiveRecord {
+  readonly id: string;
+  readonly scope: string;
+  readonly sessionId: string;
+  readonly revision: number;
+  readonly destinationId: string;
+  readonly objectKey: string;
+  readonly objectVersion?: string | null;
+  readonly relativePath: string;
+  readonly sha256: string;
+  readonly sizeBytes: number;
+  readonly coveredSeq: number;
+  readonly formatGeneration?: string | null;
+  readonly attachments: readonly ArchivedAttachmentEntry[];
+  readonly provenance: 'native' | 'sql-seed';
+  readonly status: 'committed' | 'blocked';
+  readonly blockedReason?: string | null;
+  readonly cleanupWatermark?: number | null;
+  readonly createdAt: Date;
+  readonly updatedAt: Date;
+}
+
+/** Input for conditional scalar-revision publication into `dsh_session_archives`. */
+export interface CommitArchiveInput {
+  readonly scope: string;
+  readonly sessionId: string;
+  readonly expectedRevision: number;
+  readonly destinationId: string;
+  readonly objectKey: string;
+  readonly objectVersion?: string;
+  readonly relativePath: string;
+  readonly sha256: string;
+  readonly sizeBytes: number;
+  readonly coveredSeq: number;
+  readonly formatGeneration?: string;
+  readonly attachments: readonly ArchivedAttachmentEntry[];
+  readonly provenance: 'native' | 'sql-seed';
+}
+
+export type CommitArchiveResult =
+  | { readonly committed: true; readonly revision: number }
+  | { readonly committed: false; readonly reason: 'conflict' };
 
 /** Opaque, stable storage scope supplied by the host for multi-tenant isolation. */
 export type StorageScope = string;

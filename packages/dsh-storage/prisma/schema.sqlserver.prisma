@@ -72,3 +72,30 @@ model AiChatHistory {
   @@index([deletedAt], map: "idx_chat_history_deleted")
   @@map("ai_chat_histories")
 }
+
+/// Optional verified whole-file archive manifest (only queried when archive is enabled).
+model DshSessionArchive {
+  id               String   @id @default(cuid()) @db.Char(36)
+  scope            String   @db.VarChar(191)
+  sessionId        String   @map("session_id") @db.VarChar(100)
+  revision         Int      @default(0)
+  destinationId    String   @map("destination_id") @db.VarChar(255)
+  objectKey        String   @map("object_key") @db.VarChar(512)
+  objectVersion    String?  @map("object_version") @db.VarChar(255)
+  relativePath     String   @map("relative_path") @db.VarChar(512)
+  sha256           String   @db.Char(64)
+  sizeBytes        BigInt   @map("size_bytes")
+  coveredSeq       Int      @map("covered_seq")
+  formatGeneration String?  @map("format_generation") @db.VarChar(64)
+  attachments      String?  @db.NVarChar(Max)
+  provenance       String   @default("native") @db.VarChar(32)
+  status           String   @default("committed") @db.VarChar(32)
+  blockedReason    String?  @map("blocked_reason") @db.NVarChar(Max)
+  cleanupWatermark Int?     @map("cleanup_watermark")
+  createdAt        DateTime @default(now()) @map("created_at") @db.DateTime2
+  updatedAt        DateTime @default(now()) @updatedAt @map("updated_at") @db.DateTime2
+
+  @@unique([scope, sessionId], map: "uq_dsh_session_archive_scope_session")
+  @@index([sessionId], map: "idx_dsh_session_archive_session")
+  @@map("dsh_session_archives")
+}

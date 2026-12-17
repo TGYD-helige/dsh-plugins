@@ -20,16 +20,55 @@
 
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-session';
+import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence';
 import Schema from '@deepseek-ai/schemastery';
+import {
+  AttachmentSyncManager,
+  type EnsureLocalAttachmentResult,
+  extractAttachmentRefsFromEvent,
+  type FileAttachmentRefLike,
+  type ImageAttachmentRefLike,
+  type NativeAttachmentStoreLike,
+  type TypedAttachmentRef,
+} from './archive/attachments.js';
+import {
+  type PrepareSessionOptions,
+  type PrepareSessionResult,
+  SessionPreparer,
+} from './archive/prepare.js';
+import { fixedS3DestinationId, S3ArchiveTransport } from './archive/s3-transport.js';
+import {
+  type ArchiveDestination,
+  ArchiveDestinationRouter,
+  type ArchivePluginConfig,
+  type DshArchiveResolverService,
+  type GetObjectParams,
+  type GetObjectResult,
+  type HeadObjectParams,
+  type HeadObjectResult,
+  type ObjectStorageTransport,
+  type PutObjectParams,
+  type PutObjectResult,
+  type S3ArchiveConfig,
+} from './archive/transport.js';
+import {
+  SessionArchiveWorker,
+  type SyncSessionOptions,
+  type SyncSessionOutcome,
+} from './archive/worker.js';
 import { BackendRouter, normalizeScope, scopedSessionKey } from './backend-router.js';
 import { DatabaseBackend, type DatabaseProvider } from './backends/database.js';
 import { compressionSnapshot } from './compaction.js';
 import { mergeToolResult, projectEvent, toolResultCallId, usageSampleOf } from './projector.js';
 import { SessionScopeRegistry } from './scope-registry.js';
 import type {
+  ArchivedAttachmentEntry,
+  CommitArchiveInput,
+  CommitArchiveResult,
   DshStorageResolverService,
   MessageRow,
   ScopedOperationOptions,
+  SessionArchiveRecord,
   SessionRow,
   StorageBackend,
   StorageBackendLease,
@@ -37,19 +76,45 @@ import type {
 } from './types.js';
 
 export type {
+  ArchiveDestination,
+  ArchivedAttachmentEntry,
+  ArchivePluginConfig,
+  CommitArchiveInput,
+  CommitArchiveResult,
+  DshArchiveResolverService,
   DshStorageResolverService,
+  EnsureLocalAttachmentResult,
+  FileAttachmentRefLike,
+  GetObjectParams,
+  GetObjectResult,
+  HeadObjectParams,
+  HeadObjectResult,
+  ImageAttachmentRefLike,
   MessageRow,
+  NativeAttachmentStoreLike,
+  ObjectStorageTransport,
+  PrepareSessionOptions,
+  PrepareSessionResult,
+  PutObjectParams,
+  PutObjectResult,
+  S3ArchiveConfig,
   ScopedOperationOptions,
+  SessionArchiveRecord,
   SessionRow,
   StorageBackend,
   StorageBackendLease,
   StorageScope,
+  SyncSessionOptions,
+  SyncSessionOutcome,
+  TypedAttachmentRef,
 };
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
     dshStorage?: DshStorageService;
     dshStorageResolver?: DshStorageResolverService;
+    dshArchiveResolver?: DshArchiveResolverService;
+    dshArchiveTransport?: ObjectStorageTransport;
   }
 }
 
@@ -68,14 +133,80 @@ export const Config = Schema.object({
     ),
     url: Schema.string().role('secret').default(''),
   }),
+  archive: Schema.object({
+    enabled: Schema.boolean().default(false),
+    provider: Schema.union(['s3', 'custom'] as const).default('s3'),
+    persistenceRoot: Schema.string().default(''),
+    s3: Schema.object({
+      endpoint: Schema.string().default(''),
+      region: Schema.string().default('us-east-1'),
+      bucket: Schema.string().default(''),
+      prefix: Schema.string().default(''),
+      forcePathStyle: Schema.boolean().default(false),
+      accessKeyId: Schema.string().role('secret').default(''),
+      secretAccessKey: Schema.string().role('secret').default(''),
+      sessionToken: Schema.string().role('secret').default(''),
+    }).default({
+      endpoint: '',
+      region: 'us-east-1',
+      bucket: '',
+      prefix: '',
+      forcePathStyle: false,
+      accessKeyId: '',
+      secretAccessKey: '',
+      sessionToken: '',
+    }),
+    triggers: Schema.object({
+      compaction: Schema.boolean().default(true),
+      sessionRollover: Schema.boolean().default(true),
+      turnDebounceMs: Schema.number().default(0),
+    }).default({
+      compaction: true,
+      sessionRollover: true,
+      turnDebounceMs: 0,
+    }),
+    retention: Schema.object({
+      pruneArchivedMessages: Schema.boolean().default(false),
+    }).default({
+      pruneArchivedMessages: false,
+    }),
+  }).default({
+    enabled: false,
+    provider: 's3',
+    persistenceRoot: '',
+    s3: {
+      endpoint: '',
+      region: 'us-east-1',
+      bucket: '',
+      prefix: '',
+      forcePathStyle: false,
+      accessKeyId: '',
+      secretAccessKey: '',
+      sessionToken: '',
+    },
+    triggers: {
+      compaction: true,
+      sessionRollover: true,
+      turnDebounceMs: 0,
+    },
+    retention: {
+      pruneArchivedMessages: false,
+    },
+  }),
 });
 
 export interface StoragePluginConfig {
   enabled: boolean;
   database: { enabled: boolean; provider: DatabaseProvider; url: string };
+  archive?: Partial<Omit<ArchivePluginConfig, 's3' | 'triggers' | 'retention'>> & {
+    persistenceRoot?: string;
+    s3?: Partial<S3ArchiveConfig>;
+    triggers?: Partial<ArchivePluginConfig['triggers']>;
+    retention?: Partial<ArchivePluginConfig['retention']>;
+  };
 }
 
-/** Explicit service API for scope binding and session-clear archival. */
+/** Explicit service API for scope binding, archival, preparation, and session-clear flows. */
 export interface DshStorageService {
   /**
    * Bind an opaque, stable storage scope to an authorized live Session before
@@ -89,6 +220,18 @@ export interface DshStorageService {
    * In dynamic mode, `options.scope` is required (fails closed if omitted).
    */
   archiveSession(sessionId: string, options?: ScopedOperationOptions): Promise<string | null>;
+  /** Prepare a session before its first writer opens (local hit, archive restore, or verified SQL seed). */
+  prepareSession(sessionId: string, options?: PrepareSessionOptions): Promise<PrepareSessionResult>;
+  /** Request an immediate verified whole-file sync for a session. */
+  requestSync(sessionId: string, options?: SyncSessionOptions): Promise<SyncSessionOutcome>;
+  /** Wait for all pending debounced and in-flight archive jobs, reporting any failures. */
+  drainArchive(): Promise<void>;
+  /** Ensure one authorized attachment exists locally and passes native DSH verification. */
+  ensureLocalAttachment(
+    sessionId: string,
+    ref: TypedAttachmentRef,
+    options?: { scope?: StorageScope; signal?: AbortSignal },
+  ): Promise<EnsureLocalAttachmentResult>;
 }
 
 /** Per-session live rollup used to maintain the session row. */
@@ -148,6 +291,12 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
   const hasFixedDatabase = Boolean(config.database.enabled && config.database.url);
   if (!resolver && !hasFixedDatabase) return;
 
+  const archiveEnabled = Boolean(config.archive?.enabled);
+  const pruneRequested = Boolean(config.archive?.retention?.pruneArchivedMessages);
+  if (pruneRequested && !archiveEnabled) {
+    throw new Error('dsh-storage: pruneArchivedMessages requires archive.enabled to be true');
+  }
+
   // Row writes are fire-and-forget during the run, but tracked so the
   // session/flush checkpoint and shutdown can drain them — a one-shot
   // (headless) run would otherwise lose the tail events to process exit.
@@ -173,12 +322,91 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
     track,
   });
 
+  // Initialize object-storage archival components ONLY when archive.enabled is true.
+  // When archival is off, no S3 client or SDK is loaded and dsh_session_archives is untouched.
+  let destinationRouter: ArchiveDestinationRouter | undefined;
+  let attachmentSync: AttachmentSyncManager | undefined;
+  let archiveWorker: SessionArchiveWorker | undefined;
+  let sessionPreparer: SessionPreparer | undefined;
+
+  const archiveTriggers = {
+    compaction: config.archive?.triggers?.compaction ?? true,
+    sessionRollover: config.archive?.triggers?.sessionRollover ?? true,
+    turnDebounceMs: config.archive?.triggers?.turnDebounceMs ?? 0,
+  };
+
+  if (archiveEnabled) {
+    const archiveResolver = ctx.get('dshArchiveResolver') as DshArchiveResolverService | undefined;
+    const injectedTransport = ctx.get('dshArchiveTransport') as ObjectStorageTransport | undefined;
+    const s3Config: S3ArchiveConfig = {
+      endpoint: config.archive?.s3?.endpoint ?? '',
+      region: config.archive?.s3?.region ?? 'us-east-1',
+      bucket: config.archive?.s3?.bucket ?? '',
+      prefix: config.archive?.s3?.prefix ?? '',
+      forcePathStyle: Boolean(config.archive?.s3?.forcePathStyle),
+      accessKeyId: config.archive?.s3?.accessKeyId ?? '',
+      secretAccessKey: config.archive?.s3?.secretAccessKey ?? '',
+      sessionToken: config.archive?.s3?.sessionToken ?? '',
+    };
+
+    let fixedDestination: ArchiveDestination | undefined;
+    if (!archiveResolver) {
+      if (injectedTransport) {
+        fixedDestination = {
+          destinationId: 'custom-transport',
+          prefix: s3Config.prefix,
+          transport: injectedTransport,
+        };
+      } else if ((config.archive?.provider ?? 's3') === 's3' && s3Config.bucket) {
+        fixedDestination = {
+          destinationId: fixedS3DestinationId(s3Config),
+          prefix: s3Config.prefix,
+          transport: new S3ArchiveTransport(s3Config),
+        };
+      }
+    }
+
+    destinationRouter = new ArchiveDestinationRouter({
+      resolver: archiveResolver,
+      fixedDestination,
+    });
+
+    const getPersistence = (): SessionPersistence | undefined =>
+      ctx.get('sessionPersistence') as SessionPersistence | undefined;
+    const configuredRoot = config.archive?.persistenceRoot || undefined;
+    const resolveRoot = (): string | undefined =>
+      configuredRoot ?? ((getPersistence() as any)?.config?.root as string | undefined);
+
+    attachmentSync = new AttachmentSyncManager(
+      () => ctx.get('attachments') as NativeAttachmentStoreLike | undefined,
+      destinationRouter,
+    );
+    archiveWorker = new SessionArchiveWorker({
+      backendRouter: router,
+      destinationRouter,
+      attachmentSync,
+      getPersistence,
+      get persistenceRoot() {
+        return resolveRoot();
+      },
+    });
+    sessionPreparer = new SessionPreparer({
+      backendRouter: router,
+      destinationRouter,
+      getPersistence,
+      get persistenceRoot() {
+        return resolveRoot();
+      },
+    });
+  }
+
   // All per-session state is keyed by (scope, sessionId) so distinct scopes with
   // overlapping session or tool IDs never share rollups, caches, batches, or queues.
   const sessions = new Map<string, SessionAccum>();
   const toolCallMessages = new Map<string, Map<string, string>>();
   const TOOL_CALL_CACHE_LIMIT = 1000;
-  const scopeRegistry = new SessionScopeRegistry(router.isDynamic, resolver);
+  const requiresScope = router.isDynamic || Boolean(destinationRouter?.isDynamic);
+  const scopeRegistry = new SessionScopeRegistry(requiresScope, resolver);
 
   function rememberToolCalls(scopedKey: string, row: MessageRow | null): void {
     if (row?.type !== 'model' || !Array.isArray(row.toolCalls)) return;
@@ -293,8 +521,14 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       while (pending.size > 0) {
         await Promise.allSettled([...pending]);
       }
+      if (archiveWorker) {
+        await archiveWorker
+          .drain()
+          .catch((error) => console.error('[dsh-storage] archive drain error:', error));
+      }
       sessions.clear();
       toolCallMessages.clear();
+      await destinationRouter?.close();
       await router.shutdown();
     };
   });
@@ -315,6 +549,8 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
             new Error('Explicit storage scope is required for archiveSession in dynamic mode'),
           );
         }
+      } else if (destinationRouter?.isDynamic) {
+        scope = normalizeScope(options?.scope);
       }
       const scopedKey = scopedSessionKey(scope, sessionId);
       toolBatches.delete(scopedKey);
@@ -349,7 +585,76 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       void settled.finally(() => {
         if (chains.get(scopedKey) === settled) chains.delete(scopedKey);
       });
+      if (archiveWorker && archiveTriggers.sessionRollover) {
+        track(
+          archived
+            .then((historyId) => {
+              if (historyId) {
+                return archiveWorker!
+                  .requestSync(sessionId, { scope })
+                  .then(() => {})
+                  .catch((error) => console.error('[dsh-storage] archive sync error:', error));
+              }
+            })
+            .catch(() => {}),
+        );
+      }
       return archived;
+    },
+    prepareSession(
+      sessionId: string,
+      options?: PrepareSessionOptions,
+    ): Promise<PrepareSessionResult> {
+      if (!sessionPreparer) {
+        return Promise.reject(new Error('dsh-storage archive is not enabled'));
+      }
+      return sessionPreparer.prepareSession(sessionId, options);
+    },
+    requestSync(sessionId: string, options?: SyncSessionOptions): Promise<SyncSessionOutcome> {
+      if (!archiveWorker) {
+        return Promise.reject(new Error('dsh-storage archive is not enabled'));
+      }
+      return archiveWorker.requestSync(sessionId, options);
+    },
+    drainArchive(): Promise<void> {
+      if (!archiveWorker) return Promise.resolve();
+      return archiveWorker.drain();
+    },
+    async ensureLocalAttachment(
+      sessionId: string,
+      ref: TypedAttachmentRef,
+      options?: { scope?: StorageScope; signal?: AbortSignal },
+    ): Promise<EnsureLocalAttachmentResult> {
+      if (!attachmentSync) {
+        throw new Error('dsh-storage archive is not enabled');
+      }
+      const scope = requiresScope ? normalizeScope(options?.scope) : options?.scope;
+      if (requiresScope && !scope) {
+        throw new Error('Explicit storage scope is required for ensureLocalAttachment');
+      }
+      const archiveScope = scope ?? '';
+      const archive = await router.withBackend(scope, async (backend) => {
+        if (!backend.readArchive) {
+          throw new Error('Storage backend does not support archive manifest reads');
+        }
+        return backend.readArchive(archiveScope, sessionId);
+      });
+      const manifestEntry =
+        archive && archive.revision > 0 && archive.objectKey
+          ? archive.attachments.find(
+              (item) => item.attachmentId === ref.ref.attachmentId && item.kind === ref.kind,
+            )
+          : undefined;
+      const authorizedLive = attachmentSync.isAuthorizedInSession(scope, sessionId, ref);
+      if (!manifestEntry && !authorizedLive) {
+        throw new Error(
+          `Attachment '${ref.ref.attachmentId}' is not authorized in session '${sessionId}'`,
+        );
+      }
+      return attachmentSync.ensureLocal(scope, ref, manifestEntry, {
+        expectedDestinationId: manifestEntry ? archive?.destinationId : undefined,
+        signal: options?.signal,
+      });
     },
   } satisfies DshStorageService);
 
@@ -527,9 +832,16 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       return;
     const sessionId: string = session?.id ?? 'unknown';
     const scope = scopeRegistry.resolveForEvent(session);
-    if (router.isDynamic && !scope) {
+    if (requiresScope && !scope) {
       console.error('[dsh-storage] unresolved storage scope for session:', sessionId);
       return;
+    }
+    // Queue event-driven attachment uploads on first authorized session reference.
+    if (attachmentSync) {
+      const eventRefs = extractAttachmentRefsFromEvent(event);
+      if (eventRefs.length > 0) {
+        attachmentSync.admitEventReferences(scope, sessionId, eventRefs);
+      }
     }
     let snapshot: MessageRow | null;
     try {
@@ -561,7 +873,19 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       });
     } else {
       toolBatches.delete(scopedKey);
-      enqueue(scopedKey, () => mirrorEvent(scope, scopedKey, session, event, snapshot));
+      enqueue(scopedKey, async () => {
+        await mirrorEvent(scope, scopedKey, session, event, snapshot);
+        if (!archiveWorker) return;
+        if (snapshot && archiveTriggers.compaction) {
+          void archiveWorker
+            .requestSync(sessionId, { scope })
+            .catch((error) => console.error('[dsh-storage] archive sync error:', error));
+        } else if (event.type === 'turn/end' && archiveTriggers.turnDebounceMs > 0) {
+          void archiveWorker
+            .scheduleDebouncedSync(sessionId, archiveTriggers.turnDebounceMs, { scope })
+            .catch((error) => console.error('[dsh-storage] archive sync error:', error));
+        }
+      });
     }
   });
 
@@ -570,7 +894,7 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
     // Revoke live authorization synchronously on disposal so stale bindings never
     // outlive disposal while earlier queued writes are still draining.
     const scope = scopeRegistry.revokeOnDispose(session);
-    if (router.isDynamic && !scope) return;
+    if (requiresScope && !scope) return;
     const scopedKey = scopedSessionKey(scope, sessionId);
     toolBatches.delete(scopedKey);
     // The delete must run inside the session's chain — a synchronous delete
@@ -580,6 +904,7 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
     enqueue(scopedKey, async () => {
       sessions.delete(scopedKey);
       toolCallMessages.delete(scopedKey);
+      attachmentSync?.clearSession(scope, sessionId);
       scopeRegistry.clearQueuedScope(session, scope);
     });
     // Delete the chain entry only once it has settled AND is still the same
@@ -597,7 +922,7 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
   ctx.on('session/flush', async (session: any) => {
     const sessionId: string = session?.id ?? 'unknown';
     const scope = scopeRegistry.lookupQueuedScope(session);
-    if (router.isDynamic && !scope) return;
+    if (requiresScope && !scope) return;
     const scopedKey = scopedSessionKey(scope, sessionId);
     toolBatches.delete(scopedKey);
     const chain = chains.get(scopedKey);
