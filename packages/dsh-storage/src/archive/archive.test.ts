@@ -2540,5 +2540,165 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
     mgr.admitEventReferences('scope-bulk', 'sess-bulk', bulkRefs);
     await expect(mgr.drainUploads()).rejects.toThrow();
     expect((mgr as any).failedUploads.size).toBe(4097);
+
+    // 5. P1: Shared attachment pin from session X on dest-a must NOT override uncached session Y's
+    //    committed destination dest-b (and Y's own subsequent files must go to dest-b, 0 Y PUTs to dest-a).
+    const sharedBytes = new Uint8Array(Buffer.from('shared-file-f-bytes'));
+    const sharedId = sha256(sharedBytes);
+    const sharedRef = {
+      attachmentId: sharedId,
+      name: 'shared-f.txt',
+      bytes: sharedBytes.byteLength,
+    };
+    const yOnlyBytes = new Uint8Array(Buffer.from('y-only-file-g-bytes'));
+    const yOnlyId = sha256(yOnlyBytes);
+    const yOnlyRef = {
+      attachmentId: yOnlyId,
+      name: 'y-only-g.txt',
+      bytes: yOnlyBytes.byteLength,
+    };
+    await writeFile(attStore.fileHostPath(sharedRef)!, sharedBytes);
+    await writeFile(attStore.fileHostPath(yOnlyRef)!, yOnlyBytes);
+
+    // Pre-populate SQL manifest for session Y committed on dest-b (uncached in memory).
+    const sessYId = SessionId('sess-y-committed-b');
+    backendA.archives.set(`scope-a\0${sessYId}`, {
+      id: 'arch-y-1',
+      scope: 'scope-a',
+      sessionId: sessYId,
+      status: 'committed',
+      revision: 1,
+      destinationId: 'dest-b',
+      objectKey: 'dest-b/sessions/scope-a/sess-y-committed-b/rev-1/sess.jsonl',
+      objectVersion: 'v1',
+      relativePath: 'sess.jsonl',
+      sha256: 'a'.repeat(64),
+      sizeBytes: 10,
+      coveredSeq: 0,
+      formatGeneration: 'current',
+      attachments: [],
+      provenance: 'native',
+      blockedReason: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+
+    // Session X fails uploading shared file F to dest-a -> F is pinned to dest-a.
+    const sessX = { id: 'sess-x-failed-a' };
+    service.bindSession(sessX, 'scope-a');
+    activeDest = 'dest-a';
+    failPutA = true;
+    ctx.emit(
+      'session/event',
+      sessX as any,
+      {
+        type: 'user/message',
+        seq: 0,
+        time: 400,
+        data: {
+          id: 'x1',
+          role: 'user',
+          content: [{ type: 'file', attachment: sharedRef }],
+          source: { kind: 'user' },
+        },
+      } as any,
+    );
+    await expect(service.drainArchive()).rejects.toThrow(/transient outage on dest-a/i);
+
+    // Now uncached session Y references shared file F while resolver is still on dest-a ->
+    // Y must read its SQL committed destination (dest-b), reject conflict, and write 0 bytes to dest-a.
+    failPutA = false;
+    transportA.putObject.mockClear();
+    transportB.putObject.mockClear();
+    const sessY = { id: sessYId };
+    service.bindSession(sessY, 'scope-a');
+    ctx.emit(
+      'session/event',
+      sessY as any,
+      {
+        type: 'user/message',
+        seq: 1,
+        time: 401,
+        data: {
+          id: 'y1',
+          role: 'user',
+          content: [{ type: 'file', attachment: sharedRef }],
+          source: { kind: 'user' },
+        },
+      } as any,
+    );
+    // Drain only settles Y's admission (X's retry on dest-a will succeed for sharedRef; Y must never cache dest-a).
+    await expect(service.drainArchive()).rejects.toThrow(/destination mismatch/i);
+
+    // Now Y emits a second Y-only file G while resolver is on dest-a -> MUST fail (Y is pinned to dest-b, 0 PUTs to dest-a).
+    transportA.putObject.mockClear();
+    ctx.emit(
+      'session/event',
+      sessY as any,
+      {
+        type: 'user/message',
+        seq: 2,
+        time: 402,
+        data: {
+          id: 'y2',
+          role: 'user',
+          content: [{ type: 'file', attachment: yOnlyRef }],
+          source: { kind: 'user' },
+        },
+      } as any,
+    );
+    await expect(service.drainArchive()).rejects.toThrow(/destination mismatch/i);
+    expect([...transportA.objects.keys()].some((k) => k.includes(yOnlyId))).toBe(false);
+
+    // Switch resolver to dest-b -> Y's file G uploads cleanly to dest-b!
+    activeDest = 'dest-b';
+    await service.drainArchive();
+    expect([...transportB.objects.keys()].some((k) => k.includes(yOnlyId))).toBe(true);
+    expect([...transportA.objects.keys()].some((k) => k.includes(yOnlyId))).toBe(false);
+
+    // 6. P2: Concurrent syncReferences joining an active transfer validates its own declared byte length.
+    const oneByte = new Uint8Array([0x41]);
+    const oneByteId = sha256(oneByte);
+    const validRef = { attachmentId: oneByteId, name: 'one.txt', bytes: 1 };
+    const badRef = { attachmentId: oneByteId, name: 'one.txt', bytes: 99 };
+    await writeFile(attStore.fileHostPath(validRef)!, oneByte);
+
+    let releaseConcPut!: () => void;
+    const holdConcPut = new Promise<void>((resolve) => {
+      releaseConcPut = resolve;
+    });
+    let markConcPutEntered!: () => void;
+    const concPutEntered = new Promise<void>((resolve) => {
+      markConcPutEntered = resolve;
+    });
+    const concTransport = createMemoryTransport();
+    const origConcPut = concTransport.putObject.getMockImplementation()!;
+    concTransport.putObject.mockImplementationOnce(async (params) => {
+      markConcPutEntered();
+      await holdConcPut;
+      return origConcPut(params);
+    });
+    const concMgr = new AttachmentSyncManager(
+      () => attStore,
+      new ArchiveDestinationRouter({
+        fixedDestination: { destinationId: 'dest-conc', transport: concTransport },
+      }),
+    );
+    const concDest = { destinationId: 'dest-conc', transport: concTransport };
+    const pValid = concMgr.syncReferences(
+      'scope-conc',
+      [{ kind: 'file', ref: validRef }],
+      concDest,
+    );
+    await concPutEntered;
+    const pBad = concMgr.syncReferences('scope-conc', [{ kind: 'file', ref: badRef }], concDest);
+    releaseConcPut();
+    const [resValid, resBad] = await Promise.allSettled([pValid, pBad]);
+    expect(resValid.status).toBe('fulfilled');
+    expect(resBad.status).toBe('rejected');
+    if (resBad.status === 'rejected') {
+      expect(String(resBad.reason)).toMatch(/byte length mismatch/i);
+    }
+    expect(concTransport.putObject).toHaveBeenCalledTimes(1);
   });
 });

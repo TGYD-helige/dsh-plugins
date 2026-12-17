@@ -306,12 +306,18 @@ export class AttachmentSyncManager {
     error: unknown,
     resolvedDestinationId?: string,
   ): void {
-    if (resolvedDestinationId && !this.pinnedDestinations.has(key)) {
+    const existingPin = this.pinnedDestinations.get(key);
+    if (resolvedDestinationId && !existingPin) {
       this.pinnedDestinations.set(key, resolvedDestinationId);
     }
+    const existingFailure = this.failedUploads.get(key);
+    const ownerSessionId =
+      existingFailure && existingPin && existingPin !== resolvedDestinationId
+        ? existingFailure.sessionId
+        : sessionId;
     this.failedUploads.set(key, {
       scope,
-      sessionId,
+      sessionId: ownerSessionId,
       item,
       error,
       unreported: true,
@@ -322,7 +328,6 @@ export class AttachmentSyncManager {
     scope: StorageScope | undefined,
     sessionId: string,
     items: readonly TypedAttachmentRef[],
-    expectedDestinationId?: string,
   ): void {
     if (items.length === 0) return;
     const keys = items.map((item) => this.errorKey(scope, item.kind, item.ref.attachmentId));
@@ -331,21 +336,40 @@ export class AttachmentSyncManager {
     }
 
     const sessionDestKey = scopedSessionKey(scope, sessionId);
-    let resolvedExpectedDest =
-      expectedDestinationId ?? this.sessionDestinations.get(sessionDestKey);
 
     const job = (async () => {
+      let resolvedSessionDest = this.sessionDestinations.get(sessionDestKey);
+      let pinnedAttachmentDest: string | undefined;
       try {
-        // Inherit the session's committed destination from SQL if not yet cached in memory
-        // (e.g. after a restart or before the first sync on a previously committed session).
-        if (!resolvedExpectedDest && this.readCommittedDestination) {
+        // Authoritative session destination comes ONLY from the session cache or SQL manifest,
+        // never from an attachment pin (which may belong to another session sharing the file).
+        if (!resolvedSessionDest && this.readCommittedDestination) {
           const committedDest = await this.readCommittedDestination(scope, sessionId);
           if (committedDest) {
             this.sessionDestinations.set(sessionDestKey, committedDest);
-            resolvedExpectedDest = committedDest;
+            resolvedSessionDest = committedDest;
           }
         }
-        resolvedExpectedDest ??= this.sessionDestinations.get(sessionDestKey);
+        resolvedSessionDest ??= this.sessionDestinations.get(sessionDestKey);
+
+        // Attachment pins act strictly as conflict constraints (never as session ownership).
+        if (resolvedSessionDest) {
+          this.assertPinnedDestinations(scope, items, resolvedSessionDest);
+        } else {
+          for (const key of keys) {
+            const pin =
+              this.activeTransfers.get(key)?.destinationId ?? this.pinnedDestinations.get(key);
+            if (!pin) continue;
+            if (pinnedAttachmentDest && pinnedAttachmentDest !== pin) {
+              throw new Error(
+                `Conflicting attachment destination pins for session '${sessionId}': '${pinnedAttachmentDest}' vs '${pin}'`,
+              );
+            }
+            pinnedAttachmentDest = pin;
+          }
+        }
+
+        const expectedDest = resolvedSessionDest ?? pinnedAttachmentDest;
         await this.destinations.withDestination(
           scope,
           async (destination) => {
@@ -379,14 +403,16 @@ export class AttachmentSyncManager {
               }
             }
           },
-          resolvedExpectedDest ? { expectedDestinationId: resolvedExpectedDest } : undefined,
+          expectedDest ? { expectedDestinationId: expectedDest } : undefined,
         );
       } catch (error) {
         console.error('[dsh-storage] attachment upload error:', error);
-        const pinnedSessionDest =
-          this.sessionDestinations.get(sessionDestKey) ?? resolvedExpectedDest;
+        const failureDest =
+          this.sessionDestinations.get(sessionDestKey) ??
+          resolvedSessionDest ??
+          pinnedAttachmentDest;
         for (let i = 0; i < items.length; i++) {
-          this.rememberUploadFailure(keys[i], scope, sessionId, items[i], error, pinnedSessionDest);
+          this.rememberUploadFailure(keys[i], scope, sessionId, items[i], error, failureDest);
         }
       } finally {
         for (const key of keys) {
@@ -434,8 +460,7 @@ export class AttachmentSyncManager {
     if (refs.length === 0) return;
     this.authorizeSessionReferences(scope, sessionId, refs);
 
-    const sessionDest = this.sessionDestinations.get(scopedSessionKey(scope, sessionId));
-    const byPinnedDestination = new Map<string | undefined, TypedAttachmentRef[]>();
+    const toUpload: TypedAttachmentRef[] = [];
     const seenBatch = new Set<string>();
     for (const item of refs) {
       const uploadKey = this.errorKey(scope, item.kind, item.ref.attachmentId);
@@ -443,17 +468,9 @@ export class AttachmentSyncManager {
         continue;
       }
       seenBatch.add(uploadKey);
-      const pinnedDest =
-        sessionDest ??
-        this.activeTransfers.get(uploadKey)?.destinationId ??
-        this.pinnedDestinations.get(uploadKey);
-      const group = byPinnedDestination.get(pinnedDest) ?? [];
-      group.push(item);
-      byPinnedDestination.set(pinnedDest, group);
+      toUpload.push(item);
     }
-    for (const [pinnedDest, items] of byPinnedDestination.entries()) {
-      this.enqueueUploadBatch(scope, sessionId, items, pinnedDest);
-    }
+    this.enqueueUploadBatch(scope, sessionId, toUpload);
   }
 
   /** Check whether an attachment reference was admitted for `(scope, sessionId)` in live events. */
@@ -495,38 +512,27 @@ export class AttachmentSyncManager {
         // Snapshot previously failed admissions once per explicit drain so transient outages
         // retry after recovery without spinning in a loop on persistent failures.
         if (retryFailed && this.failedUploads.size > 0) {
-          const byGroup = new Map<
+          const bySession = new Map<
             string,
             {
               scope: StorageScope | undefined;
               sessionId: string;
-              expectedDestinationId?: string;
               items: TypedAttachmentRef[];
             }
           >();
           for (const [key, entry] of [...this.failedUploads.entries()]) {
             if (this.inFlightUploads.has(key)) continue;
-            const pinnedDest =
-              this.sessionDestinations.get(scopedSessionKey(entry.scope, entry.sessionId)) ??
-              this.activeTransfers.get(key)?.destinationId ??
-              this.pinnedDestinations.get(key);
-            const groupKey = JSON.stringify([entry.scope ?? '', entry.sessionId, pinnedDest ?? '']);
-            const group = byGroup.get(groupKey) ?? {
+            const groupKey = scopedSessionKey(entry.scope, entry.sessionId);
+            const group = bySession.get(groupKey) ?? {
               scope: entry.scope,
               sessionId: entry.sessionId,
-              expectedDestinationId: pinnedDest,
               items: [],
             };
             group.items.push(entry.item);
-            byGroup.set(groupKey, group);
+            bySession.set(groupKey, group);
           }
-          for (const group of byGroup.values()) {
-            this.enqueueUploadBatch(
-              group.scope,
-              group.sessionId,
-              group.items,
-              group.expectedDestinationId,
-            );
+          for (const group of bySession.values()) {
+            this.enqueueUploadBatch(group.scope, group.sessionId, group.items);
           }
         }
 
@@ -631,7 +637,18 @@ export class AttachmentSyncManager {
       const active = this.activeTransfers.get(errKey);
       if (active) {
         if (active.destinationId === destination.destinationId) {
-          entries.push(await raceAbort(active.promise, signal));
+          const sharedEntry = await raceAbort(active.promise, signal);
+          // Independently validate the shared transfer result against THIS caller's reference
+          // so an inconsistent size/digest declaration is rejected without extra PUTs.
+          if (sharedEntry.sizeBytes !== item.ref.bytes) {
+            throw new Error(
+              `Attachment byte length mismatch for '${id}': expected ${item.ref.bytes}, got ${sharedEntry.sizeBytes}`,
+            );
+          }
+          if (SHA256_HEX.test(id) && sharedEntry.sha256.toLowerCase() !== id.toLowerCase()) {
+            throw new Error(`Attachment SHA-256 mismatch for '${id}'`);
+          }
+          entries.push(sharedEntry);
           continue;
         }
         if (!isCommittedInManifest) {
