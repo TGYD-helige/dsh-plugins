@@ -25,6 +25,7 @@ import type {
   SessionArchiveRecord,
   SessionRow,
   StorageBackend,
+  VerifiedCompactionCheckpoint,
 } from '../types.js';
 
 export type DatabaseProvider = 'mysql' | 'postgresql' | 'sqlite' | 'sqlserver';
@@ -61,6 +62,12 @@ function metadataOf(value: unknown): Record<string, unknown> {
 
 function isArchivedHistory(metadata: unknown): boolean {
   return metadataOf(metadata)[ARCHIVED_HISTORY_KEY] === true;
+}
+
+function toolCallsOf(value: unknown): any[] {
+  if (value == null) return [];
+  const parsed = typeof value === 'string' ? JSON.parse(value) : value;
+  return Array.isArray(parsed) ? parsed : [];
 }
 
 function minDate(a: Date | null | undefined, b: Date | null | undefined): Date | null {
@@ -396,18 +403,13 @@ export class DatabaseBackend implements StorageBackend {
         sessionId,
         deletedAt: null,
         messages: { none: {} },
+        ...(excludeId ? { id: { not: excludeId } } : {}),
       };
-      if (excludeId && cursorId) {
-        where.AND = [{ id: { not: excludeId } }, { id: { lt: cursorId } }];
-      } else if (excludeId) {
-        where.id = { not: excludeId };
-      } else if (cursorId) {
-        where.id = { lt: cursorId };
-      }
       const rows =
         (await client.aiChatHistory.findMany({
           where,
           orderBy: [{ lastMessageAt: 'desc' }, { id: 'desc' }],
+          ...(cursorId ? { cursor: { id: cursorId }, skip: 1 } : {}),
           take: pageSize,
         })) ?? [];
       if (rows.length === 0) break;
@@ -816,34 +818,84 @@ export class DatabaseBackend implements StorageBackend {
     }
   }
 
-  async pruneArchivedMessages(
+  private async verifyPrunePreconditions(
+    client: any,
     input: PruneArchivedMessagesInput,
-  ): Promise<PruneArchivedMessagesResult> {
-    const client = this.client();
+  ): Promise<
+    | { ok: false; result: PruneArchivedMessagesResult }
+    | {
+        ok: true;
+        scope: string;
+        sessionId: string;
+        expectedRevision: number;
+        archiveRow: { objectKey: string; cleanupWatermark: number | null };
+        committedCoveredSeq: number;
+        batchSize: number;
+        pruneActiveBeforeCheckpoint: VerifiedCompactionCheckpoint | null;
+        hasVerifiedCheckpoint: boolean;
+        verifiedById: Map<string, number>;
+        verifiedToolCalls: Set<string>;
+        verifiedCheckpoints: Map<string, number>;
+      }
+  > {
     const archiveRow = await client.dshSessionArchive.findUnique({
       where: { scope_sessionId: { scope: input.scope, sessionId: input.sessionId } },
     });
     if (archiveRow?.status !== 'committed' || !archiveRow.objectKey) {
-      return { prunedCount: 0, cleanupWatermark: null, skippedReason: 'not-committed' };
-    }
-    if (archiveRow.revision !== input.expectedRevision) {
       return {
-        prunedCount: 0,
-        cleanupWatermark: archiveRow.cleanupWatermark ?? null,
-        skippedReason: 'revision-mismatch',
+        ok: false,
+        result: { prunedCount: 0, cleanupWatermark: null, skippedReason: 'not-committed' },
+      };
+    }
+    const existingWatermark = (archiveRow.cleanupWatermark as number | null) ?? null;
+    const committedCoveredSeq = archiveRow.coveredSeq as number;
+    if (
+      archiveRow.revision !== input.expectedRevision ||
+      !Number.isSafeInteger(committedCoveredSeq) ||
+      input.coveredSeq !== committedCoveredSeq
+    ) {
+      return {
+        ok: false,
+        result: {
+          prunedCount: 0,
+          cleanupWatermark: existingWatermark,
+          skippedReason: 'revision-mismatch',
+        },
+      };
+    }
+    if (!Array.isArray(input.verifiedMessageEvents)) {
+      return {
+        ok: false,
+        result: {
+          prunedCount: 0,
+          cleanupWatermark: existingWatermark,
+          skippedReason: 'verification-required',
+        },
       };
     }
 
-    const batchSize = Math.max(1, input.batchSize ?? 100);
-    const pruneActiveBeforeSeq =
-      typeof input.pruneActiveBeforeSeq === 'number' &&
-      Number.isSafeInteger(input.pruneActiveBeforeSeq)
-        ? Math.min(input.pruneActiveBeforeSeq, input.coveredSeq + 1)
-        : null;
+    const cp = input.pruneActiveBeforeCheckpoint ?? null;
+    if (cp !== null) {
+      if (
+        typeof cp.compactionId !== 'string' ||
+        cp.compactionId.length === 0 ||
+        !Number.isSafeInteger(cp.seq) ||
+        cp.seq > committedCoveredSeq
+      ) {
+        return {
+          ok: false,
+          result: {
+            prunedCount: 0,
+            cleanupWatermark: existingWatermark,
+            skippedReason: 'revision-mismatch',
+          },
+        };
+      }
+    }
 
-    // Confirm compaction checkpoint durability in SQL before pruning any active rows.
+    // Confirm exact (compactionId, seq) checkpoint durability in SQL before pruning active rows.
     let hasVerifiedCheckpoint = false;
-    if (pruneActiveBeforeSeq !== null) {
+    if (cp !== null) {
       const checkpoints =
         (await client.aiMessage.findMany({
           where: {
@@ -854,220 +906,427 @@ export class DatabaseBackend implements StorageBackend {
           },
           select: { id: true, metadata: true },
         })) ?? [];
-      hasVerifiedCheckpoint = checkpoints.some((cp: any) => {
-        const seq = metadataOf(cp.metadata).seq;
-        return typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= pruneActiveBeforeSeq;
+      hasVerifiedCheckpoint = checkpoints.some((row: any) => {
+        const meta = metadataOf(row.metadata);
+        const cpId = typeof meta.id === 'string' && meta.id ? meta.id : row.id;
+        return cpId === cp.compactionId && meta.seq === cp.seq;
       });
     }
 
-    const verifiedById = input.verifiedMessageEvents
-      ? new Map(input.verifiedMessageEvents.map((ev) => [ev.id, ev.seq]))
-      : null;
+    return {
+      ok: true,
+      scope: input.scope,
+      sessionId: input.sessionId,
+      expectedRevision: input.expectedRevision,
+      archiveRow: {
+        objectKey: archiveRow.objectKey as string,
+        cleanupWatermark: existingWatermark,
+      },
+      committedCoveredSeq,
+      batchSize: Math.max(1, input.batchSize ?? 100),
+      pruneActiveBeforeCheckpoint: cp,
+      hasVerifiedCheckpoint,
+      verifiedById: new Map(input.verifiedMessageEvents.map((ev) => [ev.id, ev.seq])),
+      verifiedToolCalls: new Set(input.verifiedToolResultCallIds ?? []),
+      verifiedCheckpoints: new Map(
+        (input.verifiedCompactionCheckpoints ?? []).map((item) => [item.compactionId, item.seq]),
+      ),
+    };
+  }
 
-    // Scan candidates in bounded pages first so a divergent tail (e.g., an unuploaded SQL
-    // message mirrored before worker loss) fails closed BEFORE deleting any row.
-    const candidateBatches: Array<Array<{ id: string; historyId: string | null }>> = [];
+  private classifyPruneRow(
+    row: any,
+    ctx: {
+      committedCoveredSeq: number;
+      hasVerifiedCheckpoint: boolean;
+      pruneActiveBeforeCheckpoint: VerifiedCompactionCheckpoint | null;
+      verifiedById: Map<string, number>;
+      verifiedToolCalls: Set<string>;
+      verifiedCheckpoints: Map<string, number>;
+    },
+  ):
+    | { kind: 'skip' }
+    | { kind: 'divergent' }
+    | {
+        kind: 'candidate';
+        candidate: { id: string; historyId: string | null; updatedAt: Date | null };
+      } {
+    const meta = metadataOf(row.metadata);
+    const seq = meta.seq;
+    if (typeof seq !== 'number' || !Number.isSafeInteger(seq)) return { kind: 'skip' };
+    if (seq > ctx.committedCoveredSeq) return { kind: 'skip' };
+
+    const eligible =
+      row.historyId !== null ||
+      (ctx.hasVerifiedCheckpoint &&
+        ctx.pruneActiveBeforeCheckpoint !== null &&
+        row.type !== 'utility_compressor' &&
+        seq < ctx.pruneActiveBeforeCheckpoint.seq);
+    if (!eligible) return { kind: 'skip' };
+
+    if (row.type === 'utility_compressor') {
+      const cpId = typeof meta.id === 'string' && meta.id ? meta.id : row.id;
+      if (ctx.verifiedCheckpoints.get(cpId) !== seq) {
+        return { kind: 'divergent' };
+      }
+    } else {
+      const logicalId = typeof meta.id === 'string' && meta.id ? meta.id : row.id;
+      if (ctx.verifiedById.get(logicalId) !== seq) {
+        return { kind: 'divergent' };
+      }
+      if (row.type === 'model') {
+        for (const call of toolCallsOf(row.toolCalls)) {
+          if (
+            call &&
+            typeof call === 'object' &&
+            (call.result !== undefined || call.error !== undefined)
+          ) {
+            if (typeof call.id !== 'string' || !ctx.verifiedToolCalls.has(call.id)) {
+              return { kind: 'divergent' };
+            }
+          }
+        }
+      }
+    }
+
+    return {
+      kind: 'candidate',
+      candidate: {
+        id: row.id as string,
+        historyId: (row.historyId as string | null) ?? null,
+        updatedAt: row.updatedAt instanceof Date ? row.updatedAt : null,
+      },
+    };
+  }
+
+  private async validatePruneCandidates(
+    client: any,
+    ctx: {
+      sessionId: string;
+      batchSize: number;
+      committedCoveredSeq: number;
+      hasVerifiedCheckpoint: boolean;
+      pruneActiveBeforeCheckpoint: VerifiedCompactionCheckpoint | null;
+      verifiedById: Map<string, number>;
+      verifiedToolCalls: Set<string>;
+      verifiedCheckpoints: Map<string, number>;
+    },
+  ): Promise<{ ok: boolean; hasCandidates: boolean }> {
     let cursorId: string | undefined;
+    let hasCandidates = false;
     while (true) {
       const page =
         (await client.aiMessage.findMany({
           where: {
-            sessionId: input.sessionId,
+            sessionId: ctx.sessionId,
             deletedAt: null,
             ...(cursorId ? { id: { gt: cursorId } } : {}),
           },
-          select: { id: true, historyId: true, type: true, metadata: true },
+          select: {
+            id: true,
+            historyId: true,
+            type: true,
+            metadata: true,
+            toolCalls: true,
+            updatedAt: true,
+          },
           orderBy: { id: 'asc' },
-          take: batchSize,
+          take: ctx.batchSize,
         })) ?? [];
       if (page.length === 0) break;
       cursorId = page.at(-1).id as string;
 
-      const batch: Array<{ id: string; historyId: string | null }> = [];
       for (const row of page) {
-        const meta = metadataOf(row.metadata);
-        const seq = meta.seq;
-        if (typeof seq !== 'number' || !Number.isSafeInteger(seq)) continue;
-        if (seq > input.coveredSeq) continue;
+        const verdict = this.classifyPruneRow(row, ctx);
+        if (verdict.kind === 'divergent') return { ok: false, hasCandidates: false };
+        if (verdict.kind === 'candidate') hasCandidates = true;
+      }
+      if (page.length < ctx.batchSize) break;
+    }
+    return { ok: true, hasCandidates };
+  }
 
-        const eligible =
-          row.historyId !== null ||
-          (hasVerifiedCheckpoint &&
-            pruneActiveBeforeSeq !== null &&
-            row.type !== 'utility_compressor' &&
-            seq < pruneActiveBeforeSeq);
-        if (!eligible) continue;
+  private async executePruneBatch(
+    client: any,
+    ctx: {
+      scope: string;
+      sessionId: string;
+      expectedRevision: number;
+      committedCoveredSeq: number;
+      archiveRow: { objectKey: string };
+    },
+    toDelete: ReadonlyArray<{ id: string; historyId: string | null; updatedAt: Date | null }>,
+    markedHistories: Set<string>,
+    inProgressHistories: Set<string>,
+  ): Promise<
+    | { aborted: true; watermark: number | null }
+    | { aborted: false; count: number; skippedInProgress: boolean; concurrentMutation: boolean }
+  > {
+    const deleteGroup = async (
+      tx: any,
+      historyId: string | null,
+      rows: ReadonlyArray<{ id: string; updatedAt: Date | null }>,
+    ): Promise<{ count: number; expected: number }> => {
+      const hasUpdatedAt = rows.some((r) => r.updatedAt !== null);
+      const where = hasUpdatedAt
+        ? {
+            historyId,
+            deletedAt: null,
+            OR: rows.map((r) => ({ id: r.id, ...(r.updatedAt ? { updatedAt: r.updatedAt } : {}) })),
+          }
+        : {
+            id: { in: rows.map((r) => r.id) },
+            historyId,
+            deletedAt: null,
+          };
+      const res = await tx.aiMessage.deleteMany({ where });
+      const count = (res?.count as number) ?? rows.length;
+      return { count, expected: rows.length };
+    };
 
-        if (verifiedById && row.type !== 'utility_compressor') {
-          const logicalId = typeof meta.id === 'string' && meta.id ? meta.id : row.id;
-          if (verifiedById.get(logicalId) !== seq) {
-            return {
-              prunedCount: 0,
-              cleanupWatermark: archiveRow.cleanupWatermark ?? null,
-              skippedReason: 'divergent-rows',
-            };
+    return client.$transaction(async (tx: any) => {
+      // Acquire an exclusive row-level write lock on the committed archive manifest so a
+      // concurrent revision commit cannot interleave with this deletion batch under READ COMMITTED.
+      const locked = await tx.dshSessionArchive.updateMany({
+        where: {
+          scope: ctx.scope,
+          sessionId: ctx.sessionId,
+          revision: ctx.expectedRevision,
+          status: 'committed',
+          objectKey: ctx.archiveRow.objectKey,
+          coveredSeq: ctx.committedCoveredSeq,
+        },
+        data: { updatedAt: new Date() },
+      });
+      if (locked.count !== 1) {
+        const currentArchive = await tx.dshSessionArchive.findUnique({
+          where: { scope_sessionId: { scope: ctx.scope, sessionId: ctx.sessionId } },
+          select: { cleanupWatermark: true },
+        });
+        return {
+          aborted: true as const,
+          watermark: (currentArchive?.cleanupWatermark as number | null) ?? null,
+        };
+      }
+
+      let skippedInProgress = false;
+      let sessionArchiveInProgress = false;
+      const activeRows = toDelete.filter((r) => r.historyId === null);
+      if (activeRows.length > 0) {
+        const [activeRollup] = await this.findActiveRollups(tx, ctx.sessionId, {
+          onlyFirst: true,
+        });
+        if (activeRollup && metadataOf(activeRollup.metadata)[ARCHIVE_IN_PROGRESS] === true) {
+          sessionArchiveInProgress = true;
+        } else {
+          const latestLinked = await tx.aiMessage.findFirst({
+            where: { sessionId: ctx.sessionId, historyId: { not: null }, deletedAt: null },
+            orderBy: [{ updatedAt: 'desc' }, { id: 'desc' }],
+            select: { historyId: true },
+          });
+          if (latestLinked?.historyId) {
+            const linkedHist = await tx.aiChatHistory.findFirst({
+              where: { id: latestLinked.historyId },
+              select: { metadata: true },
+            });
+            if (linkedHist && metadataOf(linkedHist.metadata)[ARCHIVE_IN_PROGRESS] === true) {
+              sessionArchiveInProgress = true;
+            }
           }
         }
-        batch.push({ id: row.id, historyId: row.historyId });
       }
-      if (batch.length > 0) candidateBatches.push(batch);
-      if (page.length < batchSize) break;
+
+      // Mark any legacy archived histories BEFORE deleting their linked messages so
+      // deleting the last linked message never turns an archived rollup active.
+      // Never mark or delete rows belonging to an `ARCHIVE_IN_PROGRESS` history.
+      const historyIds = [
+        ...new Set(
+          toDelete
+            .map((r) => r.historyId)
+            .filter(
+              (id): id is string =>
+                typeof id === 'string' &&
+                id.length > 0 &&
+                !markedHistories.has(id) &&
+                !inProgressHistories.has(id),
+            ),
+        ),
+      ];
+      for (const hid of historyIds) {
+        const hist = await tx.aiChatHistory.findFirst({
+          where: { id: hid },
+          select: { id: true, metadata: true },
+        });
+        if (hist && metadataOf(hist.metadata)[ARCHIVE_IN_PROGRESS] === true) {
+          inProgressHistories.add(hid);
+          continue;
+        }
+        if (hist && !isArchivedHistory(hist.metadata)) {
+          await tx.aiChatHistory.update({
+            where: { id: hist.id },
+            data: {
+              metadata: this.jsonField({
+                ...metadataOf(hist.metadata),
+                [ARCHIVED_HISTORY_KEY]: true,
+              }),
+            },
+          });
+        }
+        markedHistories.add(hid);
+      }
+
+      let deletedTotal = 0;
+      let expectedTotal = 0;
+      if (activeRows.length > 0) {
+        if (sessionArchiveInProgress) {
+          skippedInProgress = true;
+        } else {
+          const res = await deleteGroup(tx, null, activeRows);
+          deletedTotal += res.count;
+          expectedTotal += res.expected;
+        }
+      }
+
+      const byHistory = new Map<string, Array<{ id: string; updatedAt: Date | null }>>();
+      for (const r of toDelete) {
+        if (r.historyId === null) continue;
+        if (inProgressHistories.has(r.historyId)) {
+          skippedInProgress = true;
+          continue;
+        }
+        const list = byHistory.get(r.historyId) ?? [];
+        list.push({ id: r.id, updatedAt: r.updatedAt });
+        byHistory.set(r.historyId, list);
+      }
+      for (const [hid, rows] of byHistory) {
+        const res = await deleteGroup(tx, hid, rows);
+        deletedTotal += res.count;
+        expectedTotal += res.expected;
+      }
+
+      return {
+        aborted: false as const,
+        count: deletedTotal,
+        skippedInProgress,
+        concurrentMutation: deletedTotal < expectedTotal,
+      };
+    });
+  }
+
+  async pruneArchivedMessages(
+    input: PruneArchivedMessagesInput,
+  ): Promise<PruneArchivedMessagesResult> {
+    const client = this.client();
+    const check = await this.verifyPrunePreconditions(client, input);
+    if (!check.ok) return check.result;
+
+    // Pass 1 (O(1) memory): verify zero divergence across all prunable candidates BEFORE deleting.
+    const validation = await this.validatePruneCandidates(client, check);
+    if (!validation.ok) {
+      return {
+        prunedCount: 0,
+        cleanupWatermark: check.archiveRow.cleanupWatermark,
+        skippedReason: 'divergent-rows',
+      };
     }
 
+    // Pass 2 (bounded memory): stream candidates page-by-page and delete in locked batches.
     let prunedCount = 0;
     const markedHistories = new Set<string>();
     const inProgressHistories = new Set<string>();
     let skippedInProgress = false;
+    let concurrentMutation = false;
 
-    for (const toDelete of candidateBatches) {
-      const batchResult = await client.$transaction(async (tx: any) => {
-        const currentArchive = await tx.dshSessionArchive.findUnique({
-          where: { scope_sessionId: { scope: input.scope, sessionId: input.sessionId } },
-          select: { revision: true, status: true, objectKey: true, cleanupWatermark: true },
-        });
-        if (
-          currentArchive?.status !== 'committed' ||
-          !currentArchive.objectKey ||
-          currentArchive.revision !== input.expectedRevision
-        ) {
-          return {
-            aborted: true as const,
-            watermark: (currentArchive?.cleanupWatermark as number | null) ?? null,
-          };
-        }
+    if (validation.hasCandidates) {
+      let cursorId: string | undefined;
+      while (true) {
+        const page =
+          (await client.aiMessage.findMany({
+            where: {
+              sessionId: check.sessionId,
+              deletedAt: null,
+              ...(cursorId ? { id: { gt: cursorId } } : {}),
+            },
+            select: {
+              id: true,
+              historyId: true,
+              type: true,
+              metadata: true,
+              toolCalls: true,
+              updatedAt: true,
+            },
+            orderBy: { id: 'asc' },
+            take: check.batchSize,
+          })) ?? [];
+        if (page.length === 0) break;
+        cursorId = page.at(-1).id as string;
 
-        // Check whether an `archiveSession` is currently in progress for this session before
-        // deleting active rows, so we never mutate the active set it is counting or moving.
-        let sessionArchiveInProgress = false;
-        const activeIds = toDelete.filter((r) => r.historyId === null).map((r) => r.id);
-        if (activeIds.length > 0) {
-          const [activeRollup] = await this.findActiveRollups(tx, input.sessionId, {
-            onlyFirst: true,
-          });
-          if (activeRollup && metadataOf(activeRollup.metadata)[ARCHIVE_IN_PROGRESS] === true) {
-            sessionArchiveInProgress = true;
-          } else {
-            const latestLinked = await tx.aiMessage.findFirst({
-              where: { sessionId: input.sessionId, historyId: { not: null }, deletedAt: null },
-              orderBy: [{ updatedAt: 'desc' }, { id: 'desc' }],
-              select: { historyId: true },
-            });
-            if (latestLinked?.historyId) {
-              const linkedHist = await tx.aiChatHistory.findFirst({
-                where: { id: latestLinked.historyId },
-                select: { metadata: true },
-              });
-              if (linkedHist && metadataOf(linkedHist.metadata)[ARCHIVE_IN_PROGRESS] === true) {
-                sessionArchiveInProgress = true;
-              }
-            }
+        const batch: Array<{ id: string; historyId: string | null; updatedAt: Date | null }> = [];
+        for (const row of page) {
+          const verdict = this.classifyPruneRow(row, check);
+          if (verdict.kind === 'divergent') {
+            return {
+              prunedCount,
+              cleanupWatermark: check.archiveRow.cleanupWatermark,
+              skippedReason: 'divergent-rows',
+            };
           }
+          if (verdict.kind === 'candidate') batch.push(verdict.candidate);
         }
 
-        // Mark any legacy archived histories BEFORE deleting their linked messages so
-        // deleting the last linked message never turns an archived rollup active.
-        // Never mark or delete rows belonging to an `ARCHIVE_IN_PROGRESS` history.
-        const historyIds = [
-          ...new Set(
-            toDelete
-              .map((r) => r.historyId)
-              .filter(
-                (id): id is string =>
-                  typeof id === 'string' &&
-                  id.length > 0 &&
-                  !markedHistories.has(id) &&
-                  !inProgressHistories.has(id),
-              ),
-          ),
-        ];
-        for (const hid of historyIds) {
-          const hist = await tx.aiChatHistory.findFirst({
-            where: { id: hid },
-            select: { id: true, metadata: true },
-          });
-          if (hist && metadataOf(hist.metadata)[ARCHIVE_IN_PROGRESS] === true) {
-            inProgressHistories.add(hid);
-            continue;
+        if (batch.length > 0) {
+          const batchResult = await this.executePruneBatch(
+            client,
+            check,
+            batch,
+            markedHistories,
+            inProgressHistories,
+          );
+          if (batchResult.aborted) {
+            return {
+              prunedCount,
+              cleanupWatermark: batchResult.watermark,
+              skippedReason: 'revision-mismatch',
+            };
           }
-          if (hist && !isArchivedHistory(hist.metadata)) {
-            await tx.aiChatHistory.update({
-              where: { id: hist.id },
-              data: {
-                metadata: this.jsonField({
-                  ...metadataOf(hist.metadata),
-                  [ARCHIVED_HISTORY_KEY]: true,
-                }),
-              },
-            });
-          }
-          markedHistories.add(hid);
+          prunedCount += batchResult.count;
+          if (batchResult.skippedInProgress) skippedInProgress = true;
+          if (batchResult.concurrentMutation) concurrentMutation = true;
         }
-
-        let deletedTotal = 0;
-        if (activeIds.length > 0) {
-          if (sessionArchiveInProgress) {
-            skippedInProgress = true;
-          } else {
-            // Conditional on `historyId: null` so a row concurrently moved into a history
-            // by `archiveSession` is never deleted out from under it.
-            const res = await tx.aiMessage.deleteMany({
-              where: { id: { in: activeIds }, historyId: null, deletedAt: null },
-            });
-            deletedTotal += (res?.count as number) ?? activeIds.length;
-          }
-        }
-
-        const byHistory = new Map<string, string[]>();
-        for (const r of toDelete) {
-          if (r.historyId === null) continue;
-          if (inProgressHistories.has(r.historyId)) {
-            skippedInProgress = true;
-            continue;
-          }
-          const list = byHistory.get(r.historyId) ?? [];
-          list.push(r.id);
-          byHistory.set(r.historyId, list);
-        }
-        for (const [hid, ids] of byHistory) {
-          const res = await tx.aiMessage.deleteMany({
-            where: { id: { in: ids }, historyId: hid, deletedAt: null },
-          });
-          deletedTotal += (res?.count as number) ?? ids.length;
-        }
-
-        return { aborted: false as const, count: deletedTotal };
-      });
-
-      if (batchResult.aborted) {
-        return {
-          prunedCount,
-          cleanupWatermark: batchResult.watermark,
-          skippedReason: 'revision-mismatch',
-        };
+        if (page.length < check.batchSize) break;
       }
-      prunedCount += batchResult.count;
     }
 
-    if ((pruneActiveBeforeSeq !== null && !hasVerifiedCheckpoint) || skippedInProgress) {
+    if (
+      (check.pruneActiveBeforeCheckpoint !== null && !check.hasVerifiedCheckpoint) ||
+      skippedInProgress ||
+      concurrentMutation
+    ) {
       return {
         prunedCount,
-        cleanupWatermark: archiveRow.cleanupWatermark ?? null,
-        skippedReason: skippedInProgress ? 'archive-in-progress' : 'checkpoint-missing',
+        cleanupWatermark: check.archiveRow.cleanupWatermark,
+        skippedReason: skippedInProgress
+          ? 'archive-in-progress'
+          : concurrentMutation
+            ? 'divergent-rows'
+            : 'checkpoint-missing',
       };
     }
 
     const updated = await client.dshSessionArchive.updateMany({
       where: {
-        scope: input.scope,
-        sessionId: input.sessionId,
-        revision: input.expectedRevision,
+        scope: check.scope,
+        sessionId: check.sessionId,
+        revision: check.expectedRevision,
         status: 'committed',
+        objectKey: check.archiveRow.objectKey,
+        coveredSeq: check.committedCoveredSeq,
       },
-      data: { cleanupWatermark: input.coveredSeq },
+      data: { cleanupWatermark: check.committedCoveredSeq },
     });
     if (updated.count !== 1) {
       const latest = await client.dshSessionArchive.findUnique({
-        where: { scope_sessionId: { scope: input.scope, sessionId: input.sessionId } },
+        where: { scope_sessionId: { scope: check.scope, sessionId: check.sessionId } },
         select: { cleanupWatermark: true },
       });
       return {
@@ -1077,7 +1336,7 @@ export class DatabaseBackend implements StorageBackend {
       };
     }
 
-    return { prunedCount, cleanupWatermark: input.coveredSeq };
+    return { prunedCount, cleanupWatermark: check.committedCoveredSeq };
   }
 
   async close(): Promise<void> {

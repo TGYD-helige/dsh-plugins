@@ -76,6 +76,7 @@ import type {
   StorageBackend,
   StorageBackendLease,
   StorageScope,
+  VerifiedCompactionCheckpoint,
 } from './types.js';
 
 export type {
@@ -112,6 +113,7 @@ export type {
   SyncSessionOptions,
   SyncSessionOutcome,
   TypedAttachmentRef,
+  VerifiedCompactionCheckpoint,
 };
 
 declare module '@deepseek-ai/cordis' {

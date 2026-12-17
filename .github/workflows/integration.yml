@@ -393,6 +393,30 @@ jobs:
         if: matrix.provider != 'http'
         run: |
           set -euo pipefail
+          setup_s3_ci() {
+            local endpoint="$1"
+            {
+              echo "DSH_S3_ENDPOINT=$endpoint"
+              echo 'DSH_S3_BUCKET=dsh-archive'
+              echo 'DSH_S3_ACCESS_KEY_ID=dsh-ci-key'
+              echo 'DSH_S3_SECRET_ACCESS_KEY=dsh-ci-secret'
+            } >> "$GITHUB_ENV"
+            local ready=0
+            for _ in $(seq 1 60); do
+              if curl -s -o /dev/null -w '%{http_code}' "$endpoint/" | grep -qE '^(200|403|404)$'; then
+                ready=1
+                break
+              fi
+              sleep 1
+            done
+            if [ "$ready" -ne 1 ]; then
+              docker logs ci-s3 || true
+              exit 1
+            fi
+            mkdir -p "$RUNNER_TEMP/s3-sdk"
+            npm install --no-audit --no-fund --prefix "$RUNNER_TEMP/s3-sdk" @aws-sdk/client-s3@^3
+            ln -sfn "$RUNNER_TEMP/s3-sdk/node_modules/@aws-sdk" packages/dsh-storage/node_modules/@aws-sdk
+          }
           case "${{ matrix.provider }}" in
             sqlite)
               echo "DSH_DB_URL=file:$RUNNER_TEMP/dsh-storage-projection.db" >> "$GITHUB_ENV"
@@ -402,27 +426,7 @@ jobs:
                   -e RUSTFS_SECRET_KEY=dsh-ci-secret \
                   -e RUSTFS_ADDRESS=:9000 \
                   rustfs/rustfs:latest /data
-                {
-                  echo 'DSH_S3_ENDPOINT=http://127.0.0.1:9000'
-                  echo 'DSH_S3_BUCKET=dsh-archive'
-                  echo 'DSH_S3_ACCESS_KEY_ID=dsh-ci-key'
-                  echo 'DSH_S3_SECRET_ACCESS_KEY=dsh-ci-secret'
-                } >> "$GITHUB_ENV"
-                ready=0
-                for _ in $(seq 1 60); do
-                  if curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:9000/ | grep -qE '^(200|403|404)$'; then
-                    ready=1
-                    break
-                  fi
-                  sleep 1
-                done
-                if [ "$ready" -ne 1 ]; then
-                  docker logs ci-s3 || true
-                  exit 1
-                fi
-                mkdir -p "$RUNNER_TEMP/s3-sdk"
-                npm install --no-audit --no-fund --prefix "$RUNNER_TEMP/s3-sdk" @aws-sdk/client-s3@^3
-                ln -sfn "$RUNNER_TEMP/s3-sdk/node_modules/@aws-sdk" packages/dsh-storage/node_modules/@aws-sdk
+                setup_s3_ci http://127.0.0.1:9000
               fi
               ;;
             mysql)
@@ -440,27 +444,7 @@ jobs:
                   -e AWS_SECRET_ACCESS_KEY=dsh-ci-secret \
                   -e S3_BUCKET=dsh-archive \
                   chrislusf/seaweedfs:latest mini -dir=/data
-                {
-                  echo 'DSH_S3_ENDPOINT=http://127.0.0.1:8333'
-                  echo 'DSH_S3_BUCKET=dsh-archive'
-                  echo 'DSH_S3_ACCESS_KEY_ID=dsh-ci-key'
-                  echo 'DSH_S3_SECRET_ACCESS_KEY=dsh-ci-secret'
-                } >> "$GITHUB_ENV"
-                ready=0
-                for _ in $(seq 1 60); do
-                  if curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8333/ | grep -qE '^(200|403|404)$'; then
-                    ready=1
-                    break
-                  fi
-                  sleep 1
-                done
-                if [ "$ready" -ne 1 ]; then
-                  docker logs ci-s3 || true
-                  exit 1
-                fi
-                mkdir -p "$RUNNER_TEMP/s3-sdk"
-                npm install --no-audit --no-fund --prefix "$RUNNER_TEMP/s3-sdk" @aws-sdk/client-s3@^3
-                ln -sfn "$RUNNER_TEMP/s3-sdk/node_modules/@aws-sdk" packages/dsh-storage/node_modules/@aws-sdk
+                setup_s3_ci http://127.0.0.1:8333
               fi
               ;;
             sqlserver)

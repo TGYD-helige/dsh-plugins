@@ -1231,15 +1231,16 @@ describe('DatabaseBackend', () => {
     });
   });
 
-  it('prunes only verified covered rows guarded by revision CAS and SQL checkpoint durability', async () => {
+  it('prunes only verified covered rows guarded by revision CAS, write-lock serialization, and SQL checkpoint durability', async () => {
     await backend.init();
     const prisma = prismaMock.instances[0];
 
-    // 1. Revision mismatch -> refuses pruning (only CAS winner can prune).
+    // 1. Revision mismatch or coveredSeq mismatch -> refuses pruning (only CAS winner can prune).
     prisma.dshSessionArchive.findUnique.mockResolvedValueOnce({
       revision: 2,
       status: 'committed',
       objectKey: 'k2',
+      coveredSeq: 10,
       cleanupWatermark: 1,
     });
     await expect(
@@ -1248,7 +1249,8 @@ describe('DatabaseBackend', () => {
         sessionId: 's1',
         expectedRevision: 1,
         coveredSeq: 10,
-        pruneActiveBeforeSeq: 6,
+        pruneActiveBeforeCheckpoint: { compactionId: 'cp1', seq: 6 },
+        verifiedMessageEvents: [],
       }),
     ).resolves.toEqual({
       prunedCount: 0,
@@ -1257,15 +1259,64 @@ describe('DatabaseBackend', () => {
     });
     expect(prisma.aiMessage.deleteMany).not.toHaveBeenCalled();
 
-    // 2. Missing SQL utility_compressor checkpoint -> refuses pruning active rows and does not advance watermark.
+    // 1b. Caller passing coveredSeq > archiveRow.coveredSeq -> rejected by backend boundary.
+    prisma.dshSessionArchive.findUnique.mockResolvedValueOnce({
+      revision: 2,
+      status: 'committed',
+      objectKey: 'k2',
+      coveredSeq: 10,
+      cleanupWatermark: 1,
+    });
+    await expect(
+      backend.pruneArchivedMessages({
+        scope: 'scope-a',
+        sessionId: 's1',
+        expectedRevision: 2,
+        coveredSeq: 20,
+        verifiedMessageEvents: [],
+      }),
+    ).resolves.toEqual({
+      prunedCount: 0,
+      cleanupWatermark: 1,
+      skippedReason: 'revision-mismatch',
+    });
+
+    // 1c. Missing verifiedMessageEvents -> fails closed with verification-required.
+    prisma.dshSessionArchive.findUnique.mockResolvedValueOnce({
+      revision: 2,
+      status: 'committed',
+      objectKey: 'k2',
+      coveredSeq: 10,
+      cleanupWatermark: 1,
+    });
+    await expect(
+      backend.pruneArchivedMessages({
+        scope: 'scope-a',
+        sessionId: 's1',
+        expectedRevision: 2,
+        coveredSeq: 10,
+        verifiedMessageEvents: undefined as any,
+      }),
+    ).resolves.toEqual({
+      prunedCount: 0,
+      cleanupWatermark: 1,
+      skippedReason: 'verification-required',
+    });
+
+    // 2. Missing exact (compactionId, seq) SQL utility_compressor checkpoint -> refuses pruning active rows.
     prisma.dshSessionArchive.findUnique.mockResolvedValue({
       revision: 2,
       status: 'committed',
       objectKey: 'k2',
+      coveredSeq: 10,
       cleanupWatermark: null,
     });
     prisma.aiMessage.findMany
-      .mockResolvedValueOnce([]) // checkpoint lookup
+      .mockResolvedValueOnce([
+        // Newer checkpoint (seq 12) and mismatched id (cp-other at seq 6) must NOT satisfy (cp1, 6).
+        { id: 'cp-newer', metadata: { id: 'cp-newer', seq: 12 } },
+        { id: 'cp-other', metadata: { id: 'cp-other', seq: 6 } },
+      ])
       .mockResolvedValueOnce([{ id: 'm1', historyId: null, type: 'user', metadata: { seq: 1 } }]);
     await expect(
       backend.pruneArchivedMessages({
@@ -1273,7 +1324,8 @@ describe('DatabaseBackend', () => {
         sessionId: 's1',
         expectedRevision: 2,
         coveredSeq: 10,
-        pruneActiveBeforeSeq: 6,
+        pruneActiveBeforeCheckpoint: { compactionId: 'cp1', seq: 6 },
+        verifiedMessageEvents: [{ id: 'm1', seq: 1 }],
       }),
     ).resolves.toEqual({
       prunedCount: 0,
@@ -1282,47 +1334,74 @@ describe('DatabaseBackend', () => {
     });
     expect(prisma.aiMessage.deleteMany).not.toHaveBeenCalled();
 
-    // 3. Verified checkpoint present -> prunes covered archived rows (stamping legacy history) + active rows < compaction seq,
-    //    while preserving utility_compressor, newer writes, and unverified rows without seq.
+    // 3. Verified exact checkpoint present -> two-pass validate + locked batch delete,
+    //    stamping legacy history and preserving utility_compressor, newer writes, and unverified rows.
+    const tModel = new Date(1700000005000);
+    const scanPage = [
+      { id: 'm-archived', historyId: 'hist-legacy', type: 'user', metadata: { seq: 1 } },
+      {
+        id: 'm-old-active',
+        historyId: null,
+        type: 'model',
+        metadata: { seq: 2 },
+        toolCalls: [{ id: 'call-1', name: 'read', result: { ok: true } }],
+        updatedAt: tModel,
+      },
+      { id: 'm-unverified', historyId: null, type: 'user', metadata: {} },
+      { id: 'cp1', historyId: null, type: 'utility_compressor', metadata: { id: 'cp1', seq: 6 } },
+      {
+        id: 'cp-old',
+        historyId: 'hist-legacy',
+        type: 'utility_compressor',
+        metadata: { id: 'cp-old', seq: 0 },
+      },
+      { id: 'm-effective', historyId: null, type: 'user', metadata: { seq: 7 } },
+      { id: 'm-newer', historyId: null, type: 'user', metadata: { seq: 12 } },
+    ];
     prisma.aiMessage.findMany
-      .mockResolvedValueOnce([{ id: 'cp1', metadata: { seq: 6 } }]) // checkpoint lookup
-      .mockResolvedValueOnce([
-        { id: 'm-archived', historyId: 'hist-legacy', type: 'user', metadata: { seq: 1 } },
-        { id: 'm-old-active', historyId: null, type: 'user', metadata: { seq: 2 } },
-        { id: 'm-unverified', historyId: null, type: 'user', metadata: {} },
-        { id: 'cp1', historyId: null, type: 'utility_compressor', metadata: { seq: 6 } },
-        { id: 'm-effective', historyId: null, type: 'user', metadata: { seq: 7 } },
-        { id: 'm-newer', historyId: null, type: 'user', metadata: { seq: 12 } },
-      ]);
+      .mockResolvedValueOnce([{ id: 'cp1', metadata: { id: 'cp1', seq: 6 } }]) // checkpoint lookup
+      .mockResolvedValueOnce(scanPage) // pass 1 validation
+      .mockResolvedValueOnce(scanPage); // pass 2 streaming delete
     prisma.aiChatHistory.findFirst.mockResolvedValueOnce({ id: 'hist-legacy', metadata: {} });
     prisma.aiMessage.deleteMany
       .mockResolvedValueOnce({ count: 1 })
-      .mockResolvedValueOnce({ count: 1 });
-    prisma.dshSessionArchive.updateMany.mockResolvedValueOnce({ count: 1 });
+      .mockResolvedValueOnce({ count: 2 });
+    prisma.dshSessionArchive.updateMany
+      .mockResolvedValueOnce({ count: 1 }) // batch row write lock
+      .mockResolvedValueOnce({ count: 1 }); // final cleanupWatermark update
 
     const pruned = await backend.pruneArchivedMessages({
       scope: 'scope-a',
       sessionId: 's1',
       expectedRevision: 2,
       coveredSeq: 10,
-      pruneActiveBeforeSeq: 6,
+      pruneActiveBeforeCheckpoint: { compactionId: 'cp1', seq: 6 },
       verifiedMessageEvents: [
         { id: 'm-archived', seq: 1 },
         { id: 'm-old-active', seq: 2 },
         { id: 'm-effective', seq: 7 },
         { id: 'm-newer', seq: 12 },
       ],
+      verifiedToolResultCallIds: ['call-1'],
+      verifiedCompactionCheckpoints: [
+        { compactionId: 'cp-old', seq: 0 },
+        { compactionId: 'cp1', seq: 6 },
+      ],
     });
-    expect(pruned).toEqual({ prunedCount: 2, cleanupWatermark: 10 });
+    expect(pruned).toEqual({ prunedCount: 3, cleanupWatermark: 10 });
     expect(prisma.aiChatHistory.update).toHaveBeenCalledWith({
       where: { id: 'hist-legacy' },
       data: { metadata: { 'dsh-storage:archived-history': true } },
     });
     expect(prisma.aiMessage.deleteMany).toHaveBeenCalledWith({
-      where: { id: { in: ['m-old-active'] }, historyId: null, deletedAt: null },
+      where: {
+        historyId: null,
+        deletedAt: null,
+        OR: [{ id: 'm-old-active', updatedAt: tModel }],
+      },
     });
     expect(prisma.aiMessage.deleteMany).toHaveBeenCalledWith({
-      where: { id: { in: ['m-archived'] }, historyId: 'hist-legacy', deletedAt: null },
+      where: { id: { in: ['m-archived', 'cp-old'] }, historyId: 'hist-legacy', deletedAt: null },
     });
 
     // 4. In-progress archiveSession history -> skipped without stamping archived-history or advancing watermark.
@@ -1333,11 +1412,16 @@ describe('DatabaseBackend', () => {
       revision: 2,
       status: 'committed',
       objectKey: 'k2',
+      coveredSeq: 10,
       cleanupWatermark: null,
     });
-    prisma.aiMessage.findMany.mockResolvedValueOnce([
+    const inProgressPage = [
       { id: 'm-in-progress', historyId: 'hist-in-progress', type: 'user', metadata: { seq: 1 } },
-    ]);
+    ];
+    prisma.aiMessage.findMany
+      .mockResolvedValueOnce(inProgressPage) // pass 1
+      .mockResolvedValueOnce(inProgressPage); // pass 2
+    prisma.dshSessionArchive.updateMany.mockResolvedValueOnce({ count: 1 }); // batch lock
     prisma.aiChatHistory.findFirst.mockResolvedValueOnce({
       id: 'hist-in-progress',
       metadata: { 'dsh-storage:archive-in-progress': true },
@@ -1347,6 +1431,7 @@ describe('DatabaseBackend', () => {
       sessionId: 's1',
       expectedRevision: 2,
       coveredSeq: 10,
+      verifiedMessageEvents: [{ id: 'm-in-progress', seq: 1 }],
     });
     expect(skippedInProgress).toEqual({
       prunedCount: 0,
@@ -1355,12 +1440,20 @@ describe('DatabaseBackend', () => {
     });
     expect(prisma.aiChatHistory.update).not.toHaveBeenCalled();
     expect(prisma.aiMessage.deleteMany).not.toHaveBeenCalled();
-    expect(prisma.dshSessionArchive.updateMany).not.toHaveBeenCalled();
+    // Only the batch write lock ran; watermark update did NOT run.
+    expect(prisma.dshSessionArchive.updateMany).toHaveBeenCalledTimes(1);
 
-    // 5. Divergent tail after worker loss: SQL has unuploaded message A at seq 11 while archive
-    //    contains only B at seq 11 -> fail closed with 0 deletions and unchanged watermark.
+    // 5. Divergent tail after worker loss -> fail closed with 0 deletions and unchanged watermark.
+    prisma.dshSessionArchive.updateMany.mockClear();
+    prisma.dshSessionArchive.findUnique.mockResolvedValue({
+      revision: 2,
+      status: 'committed',
+      objectKey: 'k2',
+      coveredSeq: 15,
+      cleanupWatermark: null,
+    });
     prisma.aiMessage.findMany
-      .mockResolvedValueOnce([{ id: 'cp-15', metadata: { seq: 15 } }])
+      .mockResolvedValueOnce([{ id: 'cp-15', metadata: { id: 'cp-15', seq: 15 } }])
       .mockResolvedValueOnce([
         { id: 'pk-a', historyId: null, type: 'user', metadata: { id: 'msg-A', seq: 11 } },
         { id: 'pk-b', historyId: null, type: 'user', metadata: { id: 'msg-B', seq: 11 } },
@@ -1370,7 +1463,7 @@ describe('DatabaseBackend', () => {
       sessionId: 's1',
       expectedRevision: 2,
       coveredSeq: 15,
-      pruneActiveBeforeSeq: 15,
+      pruneActiveBeforeCheckpoint: { compactionId: 'cp-15', seq: 15 },
       verifiedMessageEvents: [{ id: 'msg-B', seq: 11 }],
     });
     expect(divergent).toEqual({
@@ -1380,6 +1473,127 @@ describe('DatabaseBackend', () => {
     });
     expect(prisma.aiMessage.deleteMany).not.toHaveBeenCalled();
     expect(prisma.dshSessionArchive.updateMany).not.toHaveBeenCalled();
+
+    // 6. Unverified tool result merged into model row -> fail closed with divergent-rows.
+    prisma.aiMessage.findMany
+      .mockResolvedValueOnce([{ id: 'cp-15', metadata: { id: 'cp-15', seq: 15 } }])
+      .mockResolvedValueOnce([
+        {
+          id: 'pk-model',
+          historyId: null,
+          type: 'model',
+          metadata: { id: 'msg-M', seq: 10 },
+          toolCalls: [{ id: 'unarchived-call', name: 'exec', result: { out: 'secret' } }],
+        },
+      ]);
+    const unverifiedTool = await backend.pruneArchivedMessages({
+      scope: 'scope-a',
+      sessionId: 's1',
+      expectedRevision: 2,
+      coveredSeq: 15,
+      pruneActiveBeforeCheckpoint: { compactionId: 'cp-15', seq: 15 },
+      verifiedMessageEvents: [{ id: 'msg-M', seq: 10 }],
+      verifiedToolResultCallIds: [],
+    });
+    expect(unverifiedTool).toEqual({
+      prunedCount: 0,
+      cleanupWatermark: null,
+      skippedReason: 'divergent-rows',
+    });
+    expect(prisma.aiMessage.deleteMany).not.toHaveBeenCalled();
+
+    // 7. Unverified linked utility_compressor row -> fail closed with divergent-rows.
+    prisma.aiMessage.findMany.mockResolvedValueOnce([
+      {
+        id: 'pk-cp-unverified',
+        historyId: 'hist-1',
+        type: 'utility_compressor',
+        metadata: { id: 'cp-ghost', seq: 5 },
+      },
+    ]);
+    const unverifiedCp = await backend.pruneArchivedMessages({
+      scope: 'scope-a',
+      sessionId: 's1',
+      expectedRevision: 2,
+      coveredSeq: 15,
+      verifiedMessageEvents: [],
+      verifiedCompactionCheckpoints: [],
+    });
+    expect(unverifiedCp).toEqual({
+      prunedCount: 0,
+      cleanupWatermark: null,
+      skippedReason: 'divergent-rows',
+    });
+    expect(prisma.aiMessage.deleteMany).not.toHaveBeenCalled();
+
+    // 8. Exclusive manifest write-lock returns count: 0 inside batch transaction -> aborts before deleteMany.
+    const lockPage = [
+      { id: 'm-lock', historyId: 'hist-1', type: 'user', metadata: { id: 'm-lock', seq: 3 } },
+    ];
+    prisma.aiMessage.findMany
+      .mockResolvedValueOnce(lockPage) // pass 1
+      .mockResolvedValueOnce(lockPage); // pass 2
+    prisma.dshSessionArchive.updateMany.mockResolvedValueOnce({ count: 0 });
+    prisma.dshSessionArchive.findUnique
+      .mockResolvedValueOnce({
+        revision: 2,
+        status: 'committed',
+        objectKey: 'k2',
+        coveredSeq: 15,
+        cleanupWatermark: null,
+      })
+      .mockResolvedValueOnce({ cleanupWatermark: 15 });
+    const lockAborted = await backend.pruneArchivedMessages({
+      scope: 'scope-a',
+      sessionId: 's1',
+      expectedRevision: 2,
+      coveredSeq: 15,
+      verifiedMessageEvents: [{ id: 'm-lock', seq: 3 }],
+    });
+    expect(lockAborted).toEqual({
+      prunedCount: 0,
+      cleanupWatermark: 15,
+      skippedReason: 'revision-mismatch',
+    });
+    expect(prisma.aiMessage.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it('paginates past >50 archived histories using cursor pagination even when IDs and timestamps sort oppositely', async () => {
+    await backend.init();
+    const prisma = prismaMock.instances[0];
+
+    // 50 archived histories have newer lastMessageAt and lexicographically SMALLER ids ('a-00'..'a-49'),
+    // while the older active rollup has a lexicographically LARGER id ('z-active').
+    const page1 = Array.from({ length: 50 }, (_, i) => ({
+      id: `a-${String(i).padStart(2, '0')}`,
+      sessionId: 's-many',
+      messageCount: 1,
+      totalTokens: 1n,
+      firstMessageAt: new Date(1700000000000 + i * 1000),
+      lastMessageAt: new Date(1700000100000 - i * 1000),
+      metadata: { 'dsh-storage:archived-history': true },
+    }));
+    const activeRow = {
+      id: 'z-active',
+      sessionId: 's-many',
+      title: 'Still active',
+      messageCount: 4,
+      totalTokens: 42n,
+      firstMessageAt: new Date(1600000000000),
+      lastMessageAt: new Date(1600000001000),
+      metadata: {},
+    };
+    prisma.aiChatHistory.findMany.mockResolvedValueOnce(page1).mockResolvedValueOnce([activeRow]);
+
+    const found = await backend.readSession('s-many');
+    expect(found).toMatchObject({ sessionId: 's-many', title: 'Still active', messageCount: 4 });
+    expect(prisma.aiChatHistory.findMany).toHaveBeenNthCalledWith(2, {
+      where: { sessionId: 's-many', deletedAt: null, messages: { none: {} } },
+      orderBy: [{ lastMessageAt: 'desc' }, { id: 'desc' }],
+      cursor: { id: 'a-49' },
+      skip: 1,
+      take: 50,
+    });
   });
 
   it('caches the active rollup ID for O(1) subsequent writes and preserves post-baseline message count deltas on interrupted archives after pruning', async () => {

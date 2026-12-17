@@ -19,11 +19,13 @@ import { readFile } from 'node:fs/promises';
 import { basename, isAbsolute, relative, resolve } from 'node:path';
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence';
 import { type BackendRouter, normalizeScope, scopedSessionKey } from '../backend-router.js';
+import { toolResultCallId } from '../projector.js';
 import type {
   ArchivedAttachmentEntry,
   PruneArchivedMessagesInput,
   PruneArchivedMessagesResult,
   StorageScope,
+  VerifiedCompactionCheckpoint,
 } from '../types.js';
 import {
   type AttachmentSyncManager,
@@ -610,8 +612,10 @@ export class SessionArchiveWorker {
     // so bytes, coveredSeq, and referenced attachments never suffer a TOCTOU mismatch.
     let bytes: Uint8Array | undefined;
     let coveredSeq = -1;
-    let latestCompactionSeq: number | null = null;
+    let latestCompactionCheckpoint: VerifiedCompactionCheckpoint | null = null;
     let verifiedMessageEvents: Array<{ readonly id: string; readonly seq: number }> = [];
+    let verifiedToolResultCallIds: string[] = [];
+    let verifiedCompactionCheckpoints: VerifiedCompactionCheckpoint[] = [];
     let attachmentRefs: TypedAttachmentRef[] = [];
     let stableSnapshot = snapshot;
     for (let attempt = 0; attempt < this.maxStabilityRetries; attempt++) {
@@ -633,8 +637,10 @@ export class SessionArchiveWorker {
       ) {
         bytes = candidateBytes;
         coveredSeq = inspected.coveredSeq;
-        latestCompactionSeq = inspected.latestCompactionSeq;
+        latestCompactionCheckpoint = inspected.latestCompactionCheckpoint;
         verifiedMessageEvents = inspected.verifiedMessageEvents;
+        verifiedToolResultCallIds = inspected.verifiedToolResultCallIds;
+        verifiedCompactionCheckpoints = inspected.verifiedCompactionCheckpoints;
         attachmentRefs = inspected.attachmentRefs;
         stableSnapshot = after;
         break;
@@ -827,8 +833,10 @@ export class SessionArchiveWorker {
             sessionId,
             expectedRevision: existing.revision,
             coveredSeq: existing.coveredSeq,
-            pruneActiveBeforeSeq: latestCompactionSeq,
+            pruneActiveBeforeCheckpoint: latestCompactionCheckpoint,
             verifiedMessageEvents,
+            verifiedToolResultCallIds,
+            verifiedCompactionCheckpoints,
           });
           handlePruneResult(pruneRes);
         }
@@ -863,8 +871,10 @@ export class SessionArchiveWorker {
           sessionId,
           expectedRevision: commit.revision,
           coveredSeq,
-          pruneActiveBeforeSeq: latestCompactionSeq,
+          pruneActiveBeforeCheckpoint: latestCompactionCheckpoint,
           verifiedMessageEvents,
+          verifiedToolResultCallIds,
+          verifiedCompactionCheckpoints,
         });
         handlePruneResult(pruneRes);
       }
@@ -939,8 +949,10 @@ export class SessionArchiveWorker {
     signal?: AbortSignal,
   ): Promise<{
     coveredSeq: number;
-    latestCompactionSeq: number | null;
+    latestCompactionCheckpoint: VerifiedCompactionCheckpoint | null;
     verifiedMessageEvents: Array<{ readonly id: string; readonly seq: number }>;
+    verifiedToolResultCallIds: string[];
+    verifiedCompactionCheckpoints: VerifiedCompactionCheckpoint[];
     attachmentRefs: TypedAttachmentRef[];
   }> {
     const handle = await persistence.open(sessionId as any, 'read', { signal });
@@ -948,8 +960,10 @@ export class SessionArchiveWorker {
       const read = await handle.read(0, undefined, { signal });
       const events = read.events;
       let coveredSeq = -1;
-      let latestCompactionSeq: number | null = null;
+      let latestCompactionCheckpoint: VerifiedCompactionCheckpoint | null = null;
       const verifiedMessageEvents: Array<{ readonly id: string; readonly seq: number }> = [];
+      const verifiedToolCallSet = new Set<string>();
+      const verifiedCompactionCheckpoints: VerifiedCompactionCheckpoint[] = [];
       for (const rawEvent of events) {
         const event = rawEvent as any;
         if (typeof event.seq === 'number') {
@@ -964,16 +978,29 @@ export class SessionArchiveWorker {
           } else if (
             event.type === 'compaction/end' &&
             event.data?.error === undefined &&
-            (latestCompactionSeq === null || event.seq > latestCompactionSeq)
+            typeof event.data?.compactionId === 'string' &&
+            event.data.compactionId.length > 0
           ) {
-            latestCompactionSeq = event.seq;
+            const checkpoint: VerifiedCompactionCheckpoint = {
+              compactionId: event.data.compactionId,
+              seq: event.seq,
+            };
+            verifiedCompactionCheckpoints.push(checkpoint);
+            if (latestCompactionCheckpoint === null || event.seq > latestCompactionCheckpoint.seq) {
+              latestCompactionCheckpoint = checkpoint;
+            }
+          } else if (event.type === 'tool/result') {
+            const callId = toolResultCallId(event);
+            if (callId) verifiedToolCallSet.add(callId);
           }
         }
       }
       return {
         coveredSeq,
-        latestCompactionSeq,
+        latestCompactionCheckpoint,
         verifiedMessageEvents,
+        verifiedToolResultCallIds: [...verifiedToolCallSet],
+        verifiedCompactionCheckpoints,
         attachmentRefs: collectAttachmentRefs(events),
       };
     } finally {

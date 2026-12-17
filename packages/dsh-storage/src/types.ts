@@ -125,27 +125,44 @@ export type CommitArchiveResult =
   | { readonly committed: true; readonly revision: number }
   | { readonly committed: false; readonly reason: 'conflict' };
 
+/** Verified compaction checkpoint identity from the committed native session log. */
+export interface VerifiedCompactionCheckpoint {
+  readonly compactionId: string;
+  readonly seq: number;
+}
+
 /** Input for bounded, CAS-guarded SQL pruning of verified archived message rows. */
 export interface PruneArchivedMessagesInput {
   readonly scope: string;
   readonly sessionId: string;
   /** Must match the current committed revision in `dsh_session_archives` (CAS winner only). */
   readonly expectedRevision: number;
-  /** Verified covered event sequence boundary from the committed archive. */
+  /** Must match `dsh_session_archives.coveredSeq` (the backend enforces the committed boundary). */
   readonly coveredSeq: number;
   /**
-   * When set, active (`historyId == null`) non-checkpoint rows strictly below this compaction
-   * sequence may be pruned — only after confirming the corresponding `utility_compressor`
+   * When set, active (`historyId == null`) non-checkpoint rows strictly below this compaction's
+   * `seq` may be pruned — only after confirming this exact `(compactionId, seq)` `utility_compressor`
    * checkpoint row is persisted in SQL.
    */
-  readonly pruneActiveBeforeSeq?: number | null;
+  readonly pruneActiveBeforeCheckpoint?: VerifiedCompactionCheckpoint | null;
   /**
    * Projected message identities (`{ id, seq }`) verified to exist in the committed native
-   * archive object. When supplied, any prunable SQL candidate missing from this set (or with a
-   * mismatched seq) indicates a divergent tail and causes pruning to fail closed without deletion.
+   * archive object. Required for destructive pruning; any prunable SQL candidate missing from
+   * this set (or with a mismatched seq) fails closed without deletion.
    */
-  readonly verifiedMessageEvents?: ReadonlyArray<{ readonly id: string; readonly seq: number }>;
-  /** Maximum rows deleted per short transaction batch (default 100). */
+  readonly verifiedMessageEvents: ReadonlyArray<{ readonly id: string; readonly seq: number }>;
+  /**
+   * Tool call IDs whose `tool/result` events are verified to exist in the committed native
+   * archive object. Any candidate `model` row containing a persisted tool result not in this set
+   * fails closed without deletion.
+   */
+  readonly verifiedToolResultCallIds?: ReadonlyArray<string>;
+  /**
+   * Verified `compaction/end` checkpoints present in the committed native archive object.
+   * Linked (`historyId != null`) `utility_compressor` rows must match this set to be pruned.
+   */
+  readonly verifiedCompactionCheckpoints?: ReadonlyArray<VerifiedCompactionCheckpoint>;
+  /** Maximum rows scanned/deleted per bounded batch (default 100). */
   readonly batchSize?: number;
 }
 
@@ -157,7 +174,8 @@ export interface PruneArchivedMessagesResult {
     | 'not-committed'
     | 'checkpoint-missing'
     | 'archive-in-progress'
-    | 'divergent-rows';
+    | 'divergent-rows'
+    | 'verification-required';
 }
 
 /** Opaque, stable storage scope supplied by the host for multi-tenant isolation. */

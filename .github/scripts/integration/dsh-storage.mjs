@@ -884,12 +884,21 @@ async function backendOnlyLeg(dbProvider) {
     assert(!lose1.committed && lose1.reason === 'conflict', 'stale CAS should conflict');
 
     // Stale revision cannot prune.
+    const verifiedPruneEvents = [
+      { id: 'ap-old-1', seq: 1 },
+      { id: 'ap-pre-cmp', seq: 2 },
+      { id: 'ap-post-cmp', seq: 5 },
+      { id: 'ap-newer', seq: 8 },
+    ];
+    const verifiedPruneCheckpoints = [{ compactionId: 'ap-checkpoint', seq: 4 }];
     const stalePrune = await backend.pruneArchivedMessages({
       scope: 'ci-scope',
       sessionId: sid,
       expectedRevision: 99,
       coveredSeq: 6,
-      pruneActiveBeforeSeq: 4,
+      pruneActiveBeforeCheckpoint: { compactionId: 'ap-checkpoint', seq: 4 },
+      verifiedMessageEvents: verifiedPruneEvents,
+      verifiedCompactionCheckpoints: verifiedPruneCheckpoints,
     });
     assert(
       stalePrune.prunedCount === 0 && stalePrune.skippedReason === 'revision-mismatch',
@@ -902,7 +911,9 @@ async function backendOnlyLeg(dbProvider) {
       sessionId: sid,
       expectedRevision: 1,
       coveredSeq: 6,
-      pruneActiveBeforeSeq: 4,
+      pruneActiveBeforeCheckpoint: { compactionId: 'ap-checkpoint', seq: 4 },
+      verifiedMessageEvents: verifiedPruneEvents,
+      verifiedCompactionCheckpoints: verifiedPruneCheckpoints,
     });
     assert(
       pruned.prunedCount === 2 && pruned.cleanupWatermark === 6,
@@ -947,6 +958,105 @@ async function backendOnlyLeg(dbProvider) {
         secondHistory.lastMessageAt?.getTime() === t3.getTime(),
       `lifetime counts/timestamps lost on archiveSession after prune: count=${secondHistory.messageCount} first=${secondHistory.firstMessageAt} last=${secondHistory.lastMessageAt}`,
     );
+
+    // Interleaved two-connection race test: connection 2 commits revision 2 while connection 1's
+    // pruning batch is about to lock and delete revision 1 -> connection 1 must abort with 0 deletions.
+    const raceSid = 'archive-prune-race-e2e';
+    await backend.upsertMessage({
+      id: 'race-m1',
+      sessionId: raceSid,
+      historyId: null,
+      type: 'user',
+      content: 'race row 1',
+      metadata: { event: 'user/message', seq: 1 },
+      createdAt: t0,
+    });
+    await backend.upsertMessage({
+      id: 'race-m2',
+      sessionId: raceSid,
+      historyId: null,
+      type: 'user',
+      content: 'race row 2',
+      metadata: { event: 'user/message', seq: 2 },
+      createdAt: t1,
+    });
+    await backend.archiveSession(raceSid);
+    const raceCommit1 = await backend.commitArchiveRevision({
+      scope: 'ci-scope',
+      sessionId: raceSid,
+      expectedRevision: 0,
+      destinationId: 'ci-dest',
+      objectKey: 'sessions/ci-scope/archive-prune-race-e2e/rev-1/session.v4.jsonl',
+      relativePath: 'session.v4.jsonl',
+      sha256: 'c'.repeat(64),
+      sizeBytes: 64,
+      coveredSeq: 2,
+      attachments: [],
+      provenance: 'native',
+    });
+    assert(raceCommit1.committed && raceCommit1.revision === 1, 'race rev 1 commit failed');
+
+    const backend2 = new DatabaseBackend({ provider: dbProvider, url });
+    await backend2.init();
+    const backendClient = backend.client();
+    const origTransaction = backendClient.$transaction.bind(backendClient);
+    let injectedCommit = false;
+    const commitRev2OnConn2 = async () => {
+      if (injectedCommit) return;
+      injectedCommit = true;
+      const raceCommit2 = await backend2.commitArchiveRevision({
+        scope: 'ci-scope',
+        sessionId: raceSid,
+        expectedRevision: 1,
+        destinationId: 'ci-dest',
+        objectKey: 'sessions/ci-scope/archive-prune-race-e2e/rev-2/session.v4.jsonl',
+        relativePath: 'session.v4.jsonl',
+        sha256: 'd'.repeat(64),
+        sizeBytes: 96,
+        coveredSeq: 2,
+        attachments: [],
+        provenance: 'native',
+      });
+      assert(raceCommit2.committed && raceCommit2.revision === 2, 'race rev 2 commit failed');
+    };
+    backendClient.$transaction = async (fn, ...rest) => {
+      if (dbProvider === 'sqlite') {
+        await commitRev2OnConn2();
+        return origTransaction(fn, ...rest);
+      }
+      return origTransaction(
+        async (tx) => {
+          await commitRev2OnConn2();
+          return fn(tx);
+        },
+        ...rest,
+      );
+    };
+    try {
+      const raceResult = await backend.pruneArchivedMessages({
+        scope: 'ci-scope',
+        sessionId: raceSid,
+        expectedRevision: 1,
+        coveredSeq: 2,
+        verifiedMessageEvents: [
+          { id: 'race-m1', seq: 1 },
+          { id: 'race-m2', seq: 2 },
+        ],
+        batchSize: 1,
+      });
+      assert(
+        raceResult.prunedCount === 0 && raceResult.skippedReason === 'revision-mismatch',
+        `expected stale batch abort on two-connection race, got ${JSON.stringify(raceResult)}`,
+      );
+      const raceSurvivors = await prisma.aiMessage.findMany({ where: { sessionId: raceSid } });
+      assert(
+        raceSurvivors.length === 2,
+        `stale revision deleted rows during concurrent commit: ${raceSurvivors.length} left`,
+      );
+    } finally {
+      backendClient.$transaction = origTransaction;
+      await backend2.close();
+    }
   }
 
   // 6. Real S3-compatible (RustFS / SeaweedFS) round-trip when DSH_S3_ENDPOINT is set.
@@ -1287,7 +1397,238 @@ async function backendOnlyLeg(dbProvider) {
       'Process 3 missing or duplicated sw-u3 turn',
     );
     await p3.ctx.fiber.dispose();
-    console.log(`${dbProvider} + S3 multi-process archive/prune/cold-restore E2E passed`);
+    console.log(`${dbProvider} + S3 in-process 3-Context cold-restore & continuation E2E passed`);
+
+    // Real abrupt process crash (SIGKILL) recovery test:
+    // Child process 1 commits revision 1 to S3 + SQL and terminates via SIGKILL before pruning;
+    // child process 2 boots fresh and finishes cleanup without re-uploading or losing data.
+    const sigkillSessionsRoot = join(s3WorkDir, 'sigkill-sessions');
+    mkdirSync(sigkillSessionsRoot, { recursive: true });
+    const sigkillSessId = 'sess-s3-sigkill-e2e';
+    const childEnv = {
+      ...process.env,
+      DSH_SIGKILL_DB_PROVIDER: dbProvider,
+      DSH_SIGKILL_DB_URL: url,
+      DSH_SIGKILL_SESSIONS_ROOT: sigkillSessionsRoot,
+      DSH_SIGKILL_SESSION_ID: sigkillSessId,
+      DSH_SIGKILL_PKG_DIR: fileURLToPath(pkgUrl('.')),
+      DSH_SIGKILL_S3_BUCKET: s3Bucket,
+      DSH_SIGKILL_S3_ACCESS_KEY_ID: s3AccessKeyId,
+      DSH_SIGKILL_S3_SECRET_ACCESS_KEY: s3SecretAccessKey,
+    };
+
+    const crashChildScript = `
+      import { createRequire } from 'node:module';
+      import { join } from 'node:path';
+      import { pathToFileURL } from 'node:url';
+      const pkgDir = process.env.DSH_SIGKILL_PKG_DIR;
+      const pkgRequire = createRequire(join(pkgDir, 'package.json'));
+      const importFromPkg = (spec) => import(pathToFileURL(pkgRequire.resolve(spec)).href);
+      const { Context } = await importFromPkg('@deepseek-ai/cordis');
+      const { SESSION_FORMAT_VERSION } = await importFromPkg('@deepseek-ai/dsh-session');
+      const { SessionId } = await importFromPkg('@deepseek-ai/dsh-session/types');
+      const PersistedSessionDataService = (await importFromPkg('@deepseek-ai/dsh-session-data-persisted')).default;
+      const jsonl = await importFromPkg('@deepseek-ai/dsh-session-persistence-jsonl');
+      const { Session } = await importFromPkg('@deepseek-ai/dsh-session-store');
+      const { apply, DatabaseBackend } = await import(pathToFileURL(join(pkgDir, 'lib/index.js')).href);
+
+      const sessionsRoot = process.env.DSH_SIGKILL_SESSIONS_ROOT;
+      const sessId = SessionId(process.env.DSH_SIGKILL_SESSION_ID);
+      const db = new DatabaseBackend({
+        provider: process.env.DSH_SIGKILL_DB_PROVIDER,
+        url: process.env.DSH_SIGKILL_DB_URL,
+      });
+      await db.init();
+      db.pruneArchivedMessages = async () => {
+        process.kill(process.pid, 'SIGKILL');
+        return new Promise(() => {});
+      };
+
+      const ctx = new Context();
+      new PersistedSessionDataService(ctx);
+      await jsonl.apply(ctx, { root: sessionsRoot, compression: 'none' });
+      ctx.provide('dshStorageResolver', {
+        leaseBackend: async () => ({ backend: db, targetId: 'sigkill-db', release: () => {} }),
+      });
+      apply(ctx, {
+        enabled: true,
+        database: { enabled: false, provider: process.env.DSH_SIGKILL_DB_PROVIDER, url: '' },
+        archive: {
+          enabled: true,
+          provider: 's3',
+          persistenceRoot: sessionsRoot,
+          s3: {
+            endpoint: process.env.DSH_S3_ENDPOINT,
+            region: 'us-east-1',
+            bucket: process.env.DSH_SIGKILL_S3_BUCKET,
+            prefix: 'ci-sigkill/',
+            forcePathStyle: true,
+            accessKeyId: process.env.DSH_SIGKILL_S3_ACCESS_KEY_ID,
+            secretAccessKey: process.env.DSH_SIGKILL_S3_SECRET_ACCESS_KEY,
+          },
+          retention: { pruneArchivedMessages: true },
+        },
+      });
+      const service = ctx.get('dshStorage');
+      const persistence = ctx.get('sessionPersistence');
+      const session = Session.fromData(
+        await ctx.sessionData.create({
+          version: SESSION_FORMAT_VERSION,
+          id: sessId,
+          cwd: sessionsRoot,
+          createdAt: 1700003000000,
+          isSeeded: false,
+          delegationDepth: 0,
+        }),
+        { mode: 'create' },
+      );
+      service.bindSession(session, 'sigkill-scope');
+      const emit = async (type, data, opts) => {
+        const ev = session.append(type, data, opts);
+        await ctx.events.parallel('session/event', session, ev);
+      };
+      await emit('turn/start', { turn: 1 });
+      await emit('user/message', {
+        id: 'sk-u1',
+        role: 'user',
+        content: [{ type: 'text', text: 'before sigkill' }],
+        source: { kind: 'user' },
+      }, { surfaceOp: 'append' });
+      await emit('compaction/start', { compactionId: 'sk-cmp-1', turn: 1 });
+      await emit('compaction/summary', {
+        compactionId: 'sk-cmp-1',
+        turn: 1,
+        shadowedRange: { start: 1, end: 1 },
+        shadowedSeqs: [1],
+        summary: 'sigkill summary',
+      });
+      await emit('compaction/end', { compactionId: 'sk-cmp-1', turn: 1 });
+      await emit('turn/end', { turn: 1 });
+      await emit('user/message', {
+        id: 'sk-u2',
+        role: 'user',
+        content: [{ type: 'text', text: 'after compaction' }],
+        source: { kind: 'user' },
+      }, { surfaceOp: 'append' });
+      await persistence.flush(sessId);
+      await ctx.events.parallel('session/flush', session);
+      await service.requestSync(sessId, { scope: 'sigkill-scope', localScopeVerified: true });
+    `;
+
+    const crashRun = spawnSync(process.execPath, ['--input-type=module', '-e', crashChildScript], {
+      env: childEnv,
+      encoding: 'utf8',
+    });
+    assert(
+      crashRun.signal === 'SIGKILL',
+      `expected child to die via SIGKILL, got status=${crashRun.status} signal=${crashRun.signal} stderr=${crashRun.stderr}`,
+    );
+
+    const manifestAfterKill = await backend.readArchive('sigkill-scope', sigkillSessId);
+    assert(
+      manifestAfterKill?.status === 'committed' &&
+        manifestAfterKill.revision === 1 &&
+        manifestAfterKill.cleanupWatermark === null,
+      `expected committed rev 1 with null watermark after SIGKILL, got ${JSON.stringify(manifestAfterKill)}`,
+    );
+    const rowsAfterKill = (
+      await prisma.aiMessage.findMany({
+        where: { sessionId: sigkillSessId },
+        select: { metadata: true },
+      })
+    ).map((r) => (typeof r.metadata === 'string' ? JSON.parse(r.metadata) : r.metadata)?.id);
+    assert(
+      rowsAfterKill.includes('sk-u1') && rowsAfterKill.includes('sk-u2'),
+      `expected pre-prune SQL rows intact after SIGKILL, got ${JSON.stringify(rowsAfterKill)}`,
+    );
+
+    const recoverChildScript = `
+      import { createRequire } from 'node:module';
+      import { join } from 'node:path';
+      import { pathToFileURL } from 'node:url';
+      const pkgDir = process.env.DSH_SIGKILL_PKG_DIR;
+      const pkgRequire = createRequire(join(pkgDir, 'package.json'));
+      const importFromPkg = (spec) => import(pathToFileURL(pkgRequire.resolve(spec)).href);
+      const { Context } = await importFromPkg('@deepseek-ai/cordis');
+      const { SessionId } = await importFromPkg('@deepseek-ai/dsh-session/types');
+      const jsonl = await importFromPkg('@deepseek-ai/dsh-session-persistence-jsonl');
+      const { apply, DatabaseBackend } = await import(pathToFileURL(join(pkgDir, 'lib/index.js')).href);
+
+      const sessionsRoot = process.env.DSH_SIGKILL_SESSIONS_ROOT;
+      const sessId = SessionId(process.env.DSH_SIGKILL_SESSION_ID);
+      const db = new DatabaseBackend({
+        provider: process.env.DSH_SIGKILL_DB_PROVIDER,
+        url: process.env.DSH_SIGKILL_DB_URL,
+      });
+      await db.init();
+      const ctx = new Context();
+      await jsonl.apply(ctx, { root: sessionsRoot, compression: 'none' });
+      ctx.provide('dshStorageResolver', {
+        leaseBackend: async () => ({ backend: db, targetId: 'sigkill-db', release: () => {} }),
+      });
+      apply(ctx, {
+        enabled: true,
+        database: { enabled: false, provider: process.env.DSH_SIGKILL_DB_PROVIDER, url: '' },
+        archive: {
+          enabled: true,
+          provider: 's3',
+          persistenceRoot: sessionsRoot,
+          s3: {
+            endpoint: process.env.DSH_S3_ENDPOINT,
+            region: 'us-east-1',
+            bucket: process.env.DSH_SIGKILL_S3_BUCKET,
+            prefix: 'ci-sigkill/',
+            forcePathStyle: true,
+            accessKeyId: process.env.DSH_SIGKILL_S3_ACCESS_KEY_ID,
+            secretAccessKey: process.env.DSH_SIGKILL_S3_SECRET_ACCESS_KEY,
+          },
+          retention: { pruneArchivedMessages: true },
+        },
+      });
+      const service = ctx.get('dshStorage');
+      const outcome = await service.requestSync(sessId, {
+        scope: 'sigkill-scope',
+        localScopeVerified: true,
+      });
+      if (outcome.status !== 'unchanged' || outcome.revision !== 1) {
+        throw new Error('expected unchanged rev 1 recovery, got ' + JSON.stringify(outcome));
+      }
+      await ctx.fiber.dispose();
+      await db.close();
+    `;
+
+    const recoverRun = spawnSync(
+      process.execPath,
+      ['--input-type=module', '-e', recoverChildScript],
+      { env: childEnv, encoding: 'utf8' },
+    );
+    assert(
+      recoverRun.status === 0,
+      `recovery child failed (status=${recoverRun.status}): ${recoverRun.stderr}`,
+    );
+
+    const manifestAfterRecover = await backend.readArchive('sigkill-scope', sigkillSessId);
+    assert(
+      manifestAfterRecover?.revision === 1 &&
+        manifestAfterRecover.cleanupWatermark === manifestAfterRecover.coveredSeq,
+      `expected rev 1 watermark=${manifestAfterRecover?.coveredSeq} after SIGKILL recovery, got ${JSON.stringify(manifestAfterRecover)}`,
+    );
+    const rowsAfterRecover = (
+      await prisma.aiMessage.findMany({
+        where: { sessionId: sigkillSessId },
+        select: { type: true, metadata: true },
+      })
+    ).map((r) => ({
+      type: r.type,
+      id: (typeof r.metadata === 'string' ? JSON.parse(r.metadata) : r.metadata)?.id,
+    }));
+    assert(
+      !rowsAfterRecover.some((r) => r.id === 'sk-u1') &&
+        rowsAfterRecover.some((r) => r.type === 'utility_compressor') &&
+        rowsAfterRecover.some((r) => r.id === 'sk-u2'),
+      `unexpected SQL rows after SIGKILL recovery: ${JSON.stringify(rowsAfterRecover)}`,
+    );
+    console.log(`${dbProvider} + S3 real SIGKILL crash-recovery E2E passed`);
   }
 
   await prisma.$disconnect();

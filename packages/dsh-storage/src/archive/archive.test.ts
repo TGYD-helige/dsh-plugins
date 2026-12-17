@@ -2923,11 +2923,13 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
       sessionId: sessId,
       expectedRevision: 1,
       coveredSeq: 6,
-      pruneActiveBeforeSeq: 4,
+      pruneActiveBeforeCheckpoint: { compactionId: 'cmp-1', seq: 4 },
       verifiedMessageEvents: [
         { id: 'u1', seq: 1 },
         { id: 'u2', seq: 6 },
       ],
+      verifiedToolResultCallIds: [],
+      verifiedCompactionCheckpoints: [{ compactionId: 'cmp-1', seq: 4 }],
     });
     expect(backend.archives.get(`scope-p\0${sessId}`)?.cleanupWatermark).toBe(6);
 
