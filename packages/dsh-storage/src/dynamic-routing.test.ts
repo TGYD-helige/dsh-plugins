@@ -797,8 +797,11 @@ describe('dsh-storage dynamic database resolution', () => {
     expect(backendA.messages.has('s-revoked\0m2')).toBe(false);
     expect(backendB.messages.size).toBe(0);
 
-    // Re-binding explicitly to the same scope restores permission.
+    // Re-binding explicitly to the same scope restores permission, and repeated cleanup
+    // from a stale disposer must not revoke the fresh binding.
     service.bindSession(session, 'scope-a');
+    unbind();
+    expect(service.getSessionScope(session)).toBe('scope-a');
     ctx.emit('session/event', session as any, userEvent('reauthorized', 'm3') as any);
     await ctx.parallel('session/flush', session as any);
     expect(backendA.messages.has('s-revoked\0m3')).toBe(true);
