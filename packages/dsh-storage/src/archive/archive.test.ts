@@ -2223,6 +2223,133 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
     );
     await service.drainArchive();
 
+    // 1d. Existing native log with historical attachment (no live session/event): attachment PUT
+    //     failure on dest-a must pin dest-a so retry on dest-b performs 0 PUTs to dest-b.
+    const histAttBytes = new Uint8Array(Buffer.from('historical-att-pin-bytes'));
+    const histAttId = sha256(histAttBytes);
+    const histAttRef = {
+      attachmentId: histAttId,
+      name: 'hist.txt',
+      bytes: histAttBytes.byteLength,
+    };
+    await writeFile(attStore.fileHostPath(histAttRef)!, histAttBytes);
+    const histSessId = SessionId('pin-hist-att-sess');
+    const histBuilt = await buildNativeSession(histSessId, tempRoot, (session) => {
+      session.append(
+        'user/message',
+        {
+          id: 'h1' as any,
+          role: 'user',
+          content: [{ type: 'file', attachment: histAttRef }],
+          source: { kind: 'user' },
+        } as any,
+        { surfaceOp: 'append' },
+      );
+    });
+    const hh = await persistence.create(histBuilt.header);
+    await hh.append(histBuilt.events);
+    await hh.flush();
+    await hh.close();
+    service.bindSession({ id: histSessId }, 'scope-a');
+
+    failPutA = true;
+    await expect(service.requestSync(histSessId, { scope: 'scope-a' })).rejects.toThrow(
+      /transient outage on dest-a/i,
+    );
+    activeDest = 'dest-b';
+    transportB.putObject.mockClear();
+    await expect(service.requestSync(histSessId, { scope: 'scope-a' })).rejects.toThrow(
+      /destination mismatch/i,
+    );
+    expect(transportB.putObject).not.toHaveBeenCalled();
+    activeDest = 'dest-a';
+    failPutA = false;
+    expect((await service.requestSync(histSessId, { scope: 'scope-a' })).status).toBe('committed');
+
+    // 1e. Attachment retry held in deferred leaseDestination must keep its pin visible so a
+    //     concurrent requestSync cannot bypass the pin and write to dest-b.
+    const deferredBytes = new Uint8Array(Buffer.from('deferred-retry-pin-bytes'));
+    const deferredId = sha256(deferredBytes);
+    const deferredRef = {
+      attachmentId: deferredId,
+      name: 'def.txt',
+      bytes: deferredBytes.byteLength,
+    };
+    await writeFile(attStore.fileHostPath(deferredRef)!, deferredBytes);
+    const deferredSessId = SessionId('pin-deferred-retry-sess');
+    const deferredBuilt = await buildNativeSession(deferredSessId, tempRoot, (session) => {
+      session.append(
+        'user/message',
+        {
+          id: 'df1' as any,
+          role: 'user',
+          content: [{ type: 'file', attachment: deferredRef }],
+          source: { kind: 'user' },
+        } as any,
+        { surfaceOp: 'append' },
+      );
+    });
+    const dfh = await persistence.create(deferredBuilt.header);
+    await dfh.append(deferredBuilt.events);
+    await dfh.flush();
+    await dfh.close();
+
+    const deferredSess = { id: deferredSessId };
+    service.bindSession(deferredSess, 'scope-a');
+    failPutA = true;
+    ctx.emit(
+      'session/event',
+      deferredSess as any,
+      {
+        type: 'user/message',
+        seq: 0,
+        time: 106,
+        data: {
+          id: 'df1',
+          role: 'user',
+          content: [{ type: 'file', attachment: deferredRef }],
+          source: { kind: 'user' },
+        },
+      } as any,
+    );
+    await expect(service.drainArchive()).rejects.toThrow(/transient outage on dest-a/i);
+
+    activeDest = 'dest-b';
+    transportB.putObject.mockClear();
+    let releaseDeferredLease!: () => void;
+    const holdDeferredLease = new Promise<void>((resolve) => {
+      releaseDeferredLease = resolve;
+    });
+    let markLeaseEntered!: () => void;
+    const leaseEntered = new Promise<void>((resolve) => {
+      markLeaseEntered = resolve;
+    });
+    const resolverService = ctx.get('dshArchiveResolver') as DshArchiveResolverService;
+    const origLease = (resolverService.leaseDestination as any).getMockImplementation();
+    (resolverService.leaseDestination as any).mockImplementationOnce(async (scope: any) => {
+      markLeaseEntered();
+      await holdDeferredLease;
+      return origLease(scope);
+    });
+
+    const heldDrain = service.drainArchive();
+    await leaseEntered;
+    await expect(service.requestSync(deferredSessId, { scope: 'scope-a' })).rejects.toThrow(
+      /destination mismatch/i,
+    );
+    expect(transportB.putObject).not.toHaveBeenCalled();
+
+    releaseDeferredLease();
+    await expect(heldDrain).rejects.toThrow(/destination mismatch/i);
+    expect(transportB.putObject).not.toHaveBeenCalled();
+
+    activeDest = 'dest-a';
+    failPutA = false;
+    await service.drainArchive();
+    expect((await service.requestSync(deferredSessId, { scope: 'scope-a' })).status).toBe(
+      'committed',
+    );
+
     // 2. P1: Empty drain followed by microtasks + new sync held on flush -> second drain MUST wait.
     let releaseFlush!: () => void;
     const holdFlush = new Promise<void>((resolve) => {

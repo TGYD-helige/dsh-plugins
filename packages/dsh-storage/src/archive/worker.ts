@@ -631,6 +631,19 @@ export class SessionArchiveWorker {
     const uploadPhase = await this.deps.destinationRouter.withDestination(
       scope,
       async (destination) => {
+        // 1. Validate any existing attachment destination pins BEFORE binding the session
+        //    destination or sending any bytes.
+        this.deps.attachmentSync.assertPinnedDestinations(
+          scope,
+          attachmentRefs,
+          destination.destinationId,
+        );
+        // 2. Pin this logical destination BEFORE the first attachment or session transfer
+        //    so first-revision retries stay pinned even if an attachment PUT fails.
+        if (!existing || existing.revision === 0) {
+          this.pinnedDestinations.set(scopedKey, destination.destinationId);
+        }
+
         // Reuse verified manifest attachment entries from the same destination before
         // requiring local bytes (supports continuation after ephemeral local cache wipe).
         const syncedAttachments = await this.deps.attachmentSync.syncReferences(
@@ -673,11 +686,6 @@ export class SessionArchiveWorker {
           relativePath,
         );
 
-        // Pin this logical destination before sending session bytes so first-revision
-        // retries stay pinned to the same destination even after `putObject` failures.
-        if (!existing || existing.revision === 0) {
-          this.pinnedDestinations.set(scopedKey, destination.destinationId);
-        }
         const put = await destination.transport.putObject({
           key: candidateKey,
           body: bytes,

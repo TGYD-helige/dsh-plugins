@@ -307,7 +307,6 @@ export class AttachmentSyncManager {
     const keys = items.map((item) => this.errorKey(scope, item.kind, item.ref.attachmentId));
     for (const key of keys) {
       this.inFlightUploads.add(key);
-      this.failedUploads.delete(key);
     }
 
     const job = this.destinations
@@ -488,6 +487,29 @@ export class AttachmentSyncManager {
   }
 
   /**
+   * Verify that none of `refs` has an unresolved failure pinned to a different logical
+   * destination before any transfer (attachment or session log) begins.
+   */
+  assertPinnedDestinations(
+    scope: StorageScope | undefined,
+    refs: readonly TypedAttachmentRef[],
+    destinationId: string,
+  ): void {
+    for (const item of refs) {
+      const id = item.ref.attachmentId;
+      const pendingFailure = this.failedUploads.get(this.errorKey(scope, item.kind, id));
+      if (
+        pendingFailure?.expectedDestinationId &&
+        pendingFailure.expectedDestinationId !== destinationId
+      ) {
+        throw new Error(
+          `Archive destination mismatch for attachment '${id}': expected '${pendingFailure.expectedDestinationId}', got '${destinationId}'`,
+        );
+      }
+    }
+  }
+
+  /**
    * Sync and verify every referenced attachment under the authorized `scope` and `destination`.
    * Reuses verified entries from `existingManifestAttachments` (for the same destination) before
    * requiring local bytes, so historical attachments absent after an ephemeral restart do not
@@ -504,6 +526,8 @@ export class AttachmentSyncManager {
     },
   ): Promise<ArchivedAttachmentEntry[]> {
     if (refs.length === 0) return [];
+    this.assertPinnedDestinations(scope, refs, destination.destinationId);
+
     const signal = options?.signal;
     const manifestByKey = new Map<string, ArchivedAttachmentEntry>();
     for (const entry of options?.existingManifestAttachments ?? []) {
@@ -522,15 +546,6 @@ export class AttachmentSyncManager {
 
       const cacheKey = this.dedupKey(scope, destination.destinationId, item.kind, id);
       const errKey = this.errorKey(scope, item.kind, id);
-      const pendingFailure = this.failedUploads.get(errKey);
-      if (
-        pendingFailure?.expectedDestinationId &&
-        pendingFailure.expectedDestinationId !== destination.destinationId
-      ) {
-        throw new Error(
-          `Archive destination mismatch for attachment '${id}': expected '${pendingFailure.expectedDestinationId}', got '${destination.destinationId}'`,
-        );
-      }
       const reusable = this.uploaded.get(cacheKey) ?? manifestByKey.get(seenKey);
       const reusableMatchesRef =
         Boolean(reusable) &&
