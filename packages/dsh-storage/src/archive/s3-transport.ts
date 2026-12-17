@@ -50,9 +50,11 @@ async function bodyToUint8Array(body: any): Promise<Uint8Array> {
 }
 
 function isNotFoundError(error: any): boolean {
-  const status = error?.$metadata?.httpStatusCode;
   const name = error?.name ?? error?.Code ?? error?.code;
-  return status === 404 || name === 'NoSuchKey' || name === 'NotFound';
+  // Never mask a missing/misconfigured bucket as an absent object key.
+  if (name === 'NoSuchBucket') return false;
+  if (name === 'NoSuchKey' || name === 'NotFound') return true;
+  return error?.$metadata?.httpStatusCode === 404;
 }
 
 function base64ToHex(value: unknown): string | undefined {

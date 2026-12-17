@@ -24,7 +24,7 @@ import type {
   SessionPersistence,
   SessionPersistenceSnapshot,
 } from '@deepseek-ai/dsh-session-persistence';
-import { type BackendRouter, scopedSessionKey } from '../backend-router.js';
+import { type BackendRouter, normalizeScope, scopedSessionKey } from '../backend-router.js';
 import type { SessionArchiveRecord, StorageScope } from '../types.js';
 import { atomicWriteFile, extractAttachmentRefsFromEvent, sha256Hex } from './attachments.js';
 import type { ArchiveDestinationRouter } from './transport.js';
@@ -80,6 +80,7 @@ interface SharedPrepareOutcome {
   readonly verifiedParent?: string;
   readonly maxSeq: number;
   readonly absentEverywhere?: boolean;
+  readonly unarchivedMissingLocal?: boolean;
 }
 
 function revisionsEqual(
@@ -138,6 +139,21 @@ function verifyTranscriptMatchesSeed(
   return null;
 }
 
+async function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  signal.throwIfAborted();
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(signal.reason ?? new Error('Aborted'));
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([promise, aborted]);
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+  }
+}
+
 export class SessionPreparer {
   /** Coalesce concurrent preparations per `(scope, sessionId)` while validating caller expectations individually. */
   private readonly inFlight = new Map<string, Promise<SharedPrepareOutcome>>();
@@ -159,7 +175,12 @@ export class SessionPreparer {
     sessionId: string,
     options?: PrepareSessionOptions,
   ): Promise<PrepareSessionResult> {
-    const scope = options?.scope;
+    const needsScope = this.deps.backendRouter.isDynamic || this.deps.destinationRouter.isDynamic;
+    const scope = needsScope ? normalizeScope(options?.scope) : options?.scope;
+    if (needsScope && !scope) {
+      throw new Error('Explicit storage scope is required for prepareSession in dynamic mode');
+    }
+
     // Synchronous cross-scope ownership check BEFORE any await.
     if (scope !== undefined) {
       const existingOwner = this.deps.localOwners?.get(sessionId);
@@ -178,11 +199,14 @@ export class SessionPreparer {
 
     const key = scopedSessionKey(scope, sessionId);
     let shared = this.inFlight.get(key);
+    const joinedExisting = Boolean(shared);
     if (!shared) {
       if (scope !== undefined) {
         this.activeScopeBySessionId.set(sessionId, scope);
       }
-      const work = this.runPrepare(sessionId, options).finally(() => {
+      // Do not bind the shared work to Caller 1's AbortSignal; each caller races its own signal.
+      const sharedOptions: PrepareSessionOptions = { ...options, scope, signal: undefined };
+      const work = this.runPrepare(sessionId, sharedOptions).finally(() => {
         if (this.inFlight.get(key) === work) this.inFlight.delete(key);
         if (scope !== undefined && this.activeScopeBySessionId.get(sessionId) === scope) {
           this.activeScopeBySessionId.delete(sessionId);
@@ -192,7 +216,13 @@ export class SessionPreparer {
       shared = work;
     }
 
-    const outcome = await shared;
+    const outcome = await raceAbort(shared, options?.signal);
+
+    // If this caller joined an earlier preparation that lacked a SQL seed loader and found no local
+    // or archived session, run this caller's own SQL seed loader now that the shared slot settled.
+    if (joinedExisting && outcome.unarchivedMissingLocal && options?.loadUnarchivedSqlSeed) {
+      return this.prepareSession(sessionId, options);
+    }
 
     // Validate caller-specific new-session attestation independently for every caller.
     let result = outcome.result;
@@ -514,9 +544,6 @@ export class SessionPreparer {
     if (options?.loadUnarchivedSqlSeed) {
       const candidate = await options.loadUnarchivedSqlSeed();
       if (!candidate) {
-        if (options.isKnownNewSession && !sessionRow) {
-          return { result: { state: 'new-session' }, verifiedParent: sqlParent, maxSeq: -1 };
-        }
         return {
           result: {
             state: 'gap',
@@ -525,6 +552,7 @@ export class SessionPreparer {
           },
           verifiedParent: sqlParent,
           maxSeq: -1,
+          absentEverywhere: !sessionRow,
         };
       }
 
@@ -636,6 +664,7 @@ export class SessionPreparer {
         verifiedParent: sqlParent,
         maxSeq: -1,
         absentEverywhere: true,
+        unarchivedMissingLocal: true,
       };
     }
 
@@ -647,6 +676,7 @@ export class SessionPreparer {
       },
       verifiedParent: sqlParent,
       maxSeq: -1,
+      unarchivedMissingLocal: true,
     };
   }
 }

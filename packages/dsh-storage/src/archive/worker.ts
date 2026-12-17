@@ -20,7 +20,7 @@ import type {
   SessionPersistence,
   SessionPersistenceSnapshot,
 } from '@deepseek-ai/dsh-session-persistence';
-import { type BackendRouter, scopedSessionKey } from '../backend-router.js';
+import { type BackendRouter, normalizeScope, scopedSessionKey } from '../backend-router.js';
 import type { ArchivedAttachmentEntry, StorageScope } from '../types.js';
 import {
   type AttachmentSyncManager,
@@ -45,12 +45,15 @@ export interface SyncSessionOptions {
   readonly scope?: StorageScope;
   readonly provenance?: 'native' | 'sql-seed';
   readonly signal?: AbortSignal;
+  /** Internal: mark fire-and-forget event/rollover triggers so failures surface on `drain()`. */
+  readonly reportOnDrain?: boolean;
 }
 
 interface SyncSlot {
   inFlight?: Promise<SyncSessionOutcome>;
   rerun: boolean;
   pendingProvenance: 'native' | 'sql-seed';
+  reportOnDrain: boolean;
   debounceTimer?: ReturnType<typeof setTimeout>;
   debounceResolvers: Array<{
     resolve: (outcome: SyncSessionOutcome) => void;
@@ -106,8 +109,25 @@ function attachmentsManifestEqual(
   return true;
 }
 
+async function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  signal.throwIfAborted();
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(signal.reason ?? new Error('Aborted'));
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([promise, aborted]);
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+  }
+}
+
 export class SessionArchiveWorker {
   private readonly slots = new Map<string, SyncSlot>();
+  /** Latest unresolved sync failure or non-committed outcome per `(scope, sessionId)` for `drain()`. */
+  private readonly unreportedErrors = new Map<string, unknown>();
   private readonly maxStabilityRetries = 3;
 
   constructor(
@@ -126,6 +146,16 @@ export class SessionArchiveWorker {
     return scope ?? '';
   }
 
+  private requireValidScopeIfDynamic(scope: StorageScope | undefined): StorageScope | undefined {
+    const needsScope = this.deps.backendRouter.isDynamic || this.deps.destinationRouter.isDynamic;
+    if (!needsScope) return scope;
+    const valid = normalizeScope(scope);
+    if (!valid) {
+      throw new Error('Explicit storage scope is required for archive sync in dynamic mode');
+    }
+    return valid;
+  }
+
   /**
    * Schedule a debounced sync after turn completion with a bounded wait.
    * Multiple calls within `debounceMs` coalesce into one pass.
@@ -138,9 +168,16 @@ export class SessionArchiveWorker {
     if (debounceMs <= 0) {
       return this.requestSync(sessionId, options);
     }
-    const key = scopedSessionKey(options?.scope, sessionId);
+    let scope: StorageScope | undefined;
+    try {
+      scope = this.requireValidScopeIfDynamic(options?.scope);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    const key = scopedSessionKey(scope, sessionId);
     const slot = this.getOrCreateSlot(key);
     if (options?.provenance === 'sql-seed') slot.pendingProvenance = 'sql-seed';
+    if (options?.reportOnDrain) slot.reportOnDrain = true;
 
     return new Promise<SyncSessionOutcome>((resolvePromise, rejectPromise) => {
       slot.debounceResolvers.push({ resolve: resolvePromise, reject: rejectPromise });
@@ -150,11 +187,14 @@ export class SessionArchiveWorker {
         const waiters = slot.debounceResolvers.splice(0);
         const provenance = slot.pendingProvenance;
         slot.pendingProvenance = 'native';
-        void this.requestSync(sessionId, { ...options, provenance }).then(
+        void this.requestSync(sessionId, { ...options, scope, provenance }).then(
           (outcome) => {
             for (const waiter of waiters) waiter.resolve(outcome);
           },
           (error) => {
+            if (!slot.inFlight && !slot.debounceTimer && slot.debounceResolvers.length === 0) {
+              if (this.slots.get(key) === slot) this.slots.delete(key);
+            }
             for (const waiter of waiters) waiter.reject(error);
           },
         );
@@ -168,7 +208,18 @@ export class SessionArchiveWorker {
    * (scheduling a follow-up pass if writes arrived mid-upload).
    */
   async requestSync(sessionId: string, options?: SyncSessionOptions): Promise<SyncSessionOutcome> {
-    const scope = options?.scope;
+    const scope = this.requireValidScopeIfDynamic(options?.scope);
+
+    // Reject cross-scope access BEFORE mutating any slot, timer, or debounced waiters.
+    if (scope !== undefined && this.deps.localOwners) {
+      const owner = this.deps.localOwners.get(sessionId);
+      if (owner !== undefined && owner !== scope) {
+        throw new Error(
+          `Local session '${sessionId}' belongs to a different storage scope; refusing cross-scope sync`,
+        );
+      }
+    }
+
     const key = scopedSessionKey(scope, sessionId);
     const slot = this.getOrCreateSlot(key);
 
@@ -178,26 +229,15 @@ export class SessionArchiveWorker {
     }
     const pendingWaiters = slot.debounceResolvers.splice(0);
     if (options?.provenance === 'sql-seed') slot.pendingProvenance = 'sql-seed';
-
-    // Reject cross-scope access synchronously before any async work when a local session file
-    // is already claimed by another scope.
-    if (scope !== undefined && this.deps.localOwners) {
-      const owner = this.deps.localOwners.get(sessionId);
-      if (owner !== undefined && owner !== scope) {
-        return Promise.reject(
-          new Error(
-            `Local session '${sessionId}' belongs to a different storage scope; refusing cross-scope sync`,
-          ),
-        );
-      }
-    }
+    if (options?.reportOnDrain) slot.reportOnDrain = true;
 
     let run: Promise<SyncSessionOutcome>;
     if (slot.inFlight) {
       slot.rerun = true;
       run = slot.inFlight;
     } else {
-      run = this.startPass(key, slot, sessionId, scope, options?.signal);
+      // Do not bind the shared pass to Caller 1's AbortSignal; each caller races its own signal.
+      run = this.startPass(key, slot, sessionId, scope);
     }
 
     if (pendingWaiters.length > 0) {
@@ -211,21 +251,38 @@ export class SessionArchiveWorker {
       );
     }
 
-    return run;
+    return raceAbort(run, options?.signal);
   }
 
   /** Flush every debounced and in-flight sync job (plus event-driven attachment uploads) and report any failures. */
   async drain(): Promise<void> {
-    const syncTasks: Array<{ key: string; promise: Promise<SyncSessionOutcome> }> = [];
+    const syncTasks: Array<{
+      key: string;
+      promise: Promise<SyncSessionOutcome>;
+      waiters: SyncSlot['debounceResolvers'];
+      slot: SyncSlot;
+    }> = [];
     for (const [key, slot] of [...this.slots.entries()]) {
       if (slot.debounceTimer) {
         clearTimeout(slot.debounceTimer);
         slot.debounceTimer = undefined;
-        // Parse back (scope, sessionId) from key for immediate execution.
+        const waiters = slot.debounceResolvers.splice(0);
         const { scope, sessionId } = parseScopedKey(key);
-        syncTasks.push({ key, promise: this.requestSync(sessionId, { scope }) });
+        const promise = this.requestSync(sessionId, { scope, reportOnDrain: true });
+        if (waiters.length > 0) {
+          void promise.then(
+            (outcome) => {
+              for (const waiter of waiters) waiter.resolve(outcome);
+            },
+            (error) => {
+              for (const waiter of waiters) waiter.reject(error);
+            },
+          );
+        }
+        syncTasks.push({ key, promise, waiters, slot });
       } else if (slot.inFlight) {
-        syncTasks.push({ key, promise: slot.inFlight });
+        slot.reportOnDrain = true;
+        syncTasks.push({ key, promise: slot.inFlight, waiters: [], slot });
       }
     }
 
@@ -238,22 +295,26 @@ export class SessionArchiveWorker {
     ]);
 
     const failures: unknown[] = [];
+    const seenFailureKeys = new Set<string>();
     for (let i = 0; i < syncResults.length; i++) {
+      const task = syncTasks[i];
       const result = syncResults[i];
-      if (result.status === 'rejected') {
-        failures.push(result.reason);
-      } else if (
-        result.value.status === 'blocked' ||
-        result.value.status === 'conflict' ||
-        result.value.status === 'missing-source'
+      if (
+        !task.slot.inFlight &&
+        !task.slot.debounceTimer &&
+        task.slot.debounceResolvers.length === 0
       ) {
-        const detail =
-          result.value.status === 'blocked'
-            ? `blocked (${result.value.reason})`
-            : result.value.status;
-        failures.push(new Error(`Archive sync did not commit for ${syncTasks[i].key}: ${detail}`));
+        if (this.slots.get(task.key) === task.slot) this.slots.delete(task.key);
+      }
+      if (result.status === 'rejected' && !this.unreportedErrors.has(task.key)) {
+        failures.push(result.reason);
+        seenFailureKeys.add(task.key);
       }
     }
+    for (const [key, err] of this.unreportedErrors.entries()) {
+      if (!seenFailureKeys.has(key)) failures.push(err);
+    }
+    this.unreportedErrors.clear();
     if (uploadResult.status === 'rejected') {
       failures.push(uploadResult.reason);
     }
@@ -267,7 +328,12 @@ export class SessionArchiveWorker {
   private getOrCreateSlot(key: string): SyncSlot {
     let slot = this.slots.get(key);
     if (!slot) {
-      slot = { rerun: false, pendingProvenance: 'native', debounceResolvers: [] };
+      slot = {
+        rerun: false,
+        pendingProvenance: 'native',
+        reportOnDrain: false,
+        debounceResolvers: [],
+      };
       this.slots.set(key, slot);
     }
     return slot;
@@ -278,16 +344,36 @@ export class SessionArchiveWorker {
     slot: SyncSlot,
     sessionId: string,
     scope: StorageScope | undefined,
-    signal?: AbortSignal,
   ): Promise<SyncSessionOutcome> {
     const pass = (async (): Promise<SyncSessionOutcome> => {
-      let lastOutcome: SyncSessionOutcome;
       for (;;) {
         slot.rerun = false;
         const provenance = slot.pendingProvenance;
         slot.pendingProvenance = 'native';
-        lastOutcome = await this.executeOnce(sessionId, scope, provenance, signal);
-        if (!slot.rerun) return lastOutcome;
+        try {
+          const outcome = await this.executeOnce(sessionId, scope, provenance);
+          if (outcome.status === 'committed' || outcome.status === 'unchanged') {
+            this.unreportedErrors.delete(key);
+          } else {
+            if (provenance === 'sql-seed') slot.pendingProvenance = 'sql-seed';
+            if (slot.reportOnDrain) {
+              const detail =
+                outcome.status === 'blocked' ? `blocked (${outcome.reason})` : outcome.status;
+              this.unreportedErrors.set(
+                key,
+                new Error(`Archive sync did not commit for ${key}: ${detail}`),
+              );
+            }
+          }
+          if (!slot.rerun) return outcome;
+        } catch (error) {
+          if (provenance === 'sql-seed') slot.pendingProvenance = 'sql-seed';
+          if (slot.reportOnDrain) {
+            this.unreportedErrors.set(key, error);
+          }
+          // If a coalesced caller requested a rerun while this pass failed, execute the follow-up pass.
+          if (!slot.rerun) throw error;
+        }
       }
     })();
 
@@ -518,8 +604,10 @@ export class SessionArchiveWorker {
             objectKey: candidateKey,
           } satisfies SyncSessionOutcome;
         },
-        // Pin logical destination across updates when an archive already exists.
-        existing ? { expectedDestinationId: existing.destinationId } : undefined,
+        // Pin logical destination across updates only when a committed revision already exists.
+        existing && existing.revision > 0 && existing.destinationId
+          ? { expectedDestinationId: existing.destinationId }
+          : undefined,
       );
     });
   }

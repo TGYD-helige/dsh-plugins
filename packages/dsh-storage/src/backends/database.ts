@@ -603,6 +603,14 @@ export class DatabaseBackend implements StorageBackend {
     };
 
     if (input.expectedRevision === 0) {
+      // Promote an existing revision=0 blocked placeholder row if one was recorded earlier.
+      const promoted = await client.dshSessionArchive.updateMany({
+        where: { scope: input.scope, sessionId: input.sessionId, revision: 0 },
+        data,
+      });
+      if (promoted.count === 1) {
+        return { committed: true, revision: nextRevision };
+      }
       try {
         await client.dshSessionArchive.create({
           data: {
@@ -636,10 +644,40 @@ export class DatabaseBackend implements StorageBackend {
   async recordArchiveBlocked(scope: string, sessionId: string, reason: string): Promise<void> {
     const client = this.client();
     // Preserve any existing committed status & object pointers; only record the blocked reason.
-    await client.dshSessionArchive.updateMany({
+    const updated = await client.dshSessionArchive.updateMany({
       where: { scope, sessionId },
       data: { blockedReason: reason },
     });
+    if (updated.count > 0) return;
+
+    // First-sync block before any committed revision exists: persist a revision=0 blocked record.
+    try {
+      await client.dshSessionArchive.create({
+        data: {
+          scope,
+          sessionId,
+          revision: 0,
+          destinationId: '',
+          objectKey: '',
+          relativePath: '',
+          sha256: '0'.repeat(64),
+          sizeBytes: 0n,
+          coveredSeq: -1,
+          provenance: 'native',
+          status: 'blocked',
+          blockedReason: reason,
+        },
+      });
+    } catch (error: any) {
+      if (error?.code === 'P2002') {
+        await client.dshSessionArchive.updateMany({
+          where: { scope, sessionId },
+          data: { blockedReason: reason },
+        });
+        return;
+      }
+      throw error;
+    }
   }
 
   async close(): Promise<void> {

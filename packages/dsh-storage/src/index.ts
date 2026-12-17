@@ -296,6 +296,9 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
   if (pruneRequested && !archiveEnabled) {
     throw new Error('dsh-storage: pruneArchivedMessages requires archive.enabled to be true');
   }
+  if (pruneRequested) {
+    throw new Error('dsh-storage: pruneArchivedMessages is not enabled in this release');
+  }
 
   // Row writes are fire-and-forget during the run, but tracked so the
   // session/flush checkpoint and shutdown can drain them — a one-shot
@@ -550,15 +553,13 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
     },
     archiveSession(sessionId: string, options?: ScopedOperationOptions): Promise<string | null> {
       let scope: StorageScope | undefined;
-      if (router.isDynamic) {
+      if (requiresScope) {
         scope = normalizeScope(options?.scope);
         if (!scope) {
           return Promise.reject(
             new Error('Explicit storage scope is required for archiveSession in dynamic mode'),
           );
         }
-      } else if (destinationRouter?.isDynamic) {
-        scope = normalizeScope(options?.scope);
       }
       const scopedKey = scopedSessionKey(scope, sessionId);
       toolBatches.delete(scopedKey);
@@ -599,7 +600,7 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
             .then((historyId) => {
               if (historyId) {
                 return archiveWorker!
-                  .requestSync(sessionId, { scope })
+                  .requestSync(sessionId, { scope, reportOnDrain: true })
                   .then(() => {})
                   .catch((error) => console.error('[dsh-storage] archive sync error:', error));
               }
@@ -628,7 +629,7 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       if (!archiveWorker) return Promise.resolve();
       return (async () => {
         // Wait for any already-queued rollover/mirror tasks before draining archive jobs.
-        if (pending.size > 0) {
+        while (pending.size > 0) {
           await Promise.allSettled([...pending]);
         }
         await archiveWorker.drain();
@@ -892,11 +893,14 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       if (archiveWorker) {
         if (snapshot && archiveTriggers.compaction) {
           void archiveWorker
-            .requestSync(sessionId, { scope })
+            .requestSync(sessionId, { scope, reportOnDrain: true })
             .catch((error) => console.error('[dsh-storage] archive sync error:', error));
         } else if (event.type === 'turn/end' && archiveTriggers.turnDebounceMs > 0) {
           void archiveWorker
-            .scheduleDebouncedSync(sessionId, archiveTriggers.turnDebounceMs, { scope })
+            .scheduleDebouncedSync(sessionId, archiveTriggers.turnDebounceMs, {
+              scope,
+              reportOnDrain: true,
+            })
             .catch((error) => console.error('[dsh-storage] archive sync error:', error));
         }
       }
@@ -910,6 +914,7 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
     // outlive disposal while earlier queued writes are still draining.
     const scope = scopeRegistry.revokeOnDispose(session);
     if (requiresScope && !scope) return;
+    attachmentSync?.clearSession(scope, sessionId);
     const scopedKey = scopedSessionKey(scope, sessionId);
     toolBatches.delete(scopedKey);
     // The delete must run inside the session's chain — a synchronous delete
@@ -919,7 +924,6 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
     enqueue(scopedKey, async () => {
       sessions.delete(scopedKey);
       toolCallMessages.delete(scopedKey);
-      attachmentSync?.clearSession(scope, sessionId);
       scopeRegistry.clearQueuedScope(session, scope);
     });
     // Delete the chain entry only once it has settled AND is still the same
