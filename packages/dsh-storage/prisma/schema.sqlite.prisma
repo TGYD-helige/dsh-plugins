@@ -66,3 +66,30 @@ model AiChatHistory {
   @@index([deletedAt], map: "idx_chat_history_deleted")
   @@map("ai_chat_histories")
 }
+
+/// Optional verified whole-file archive manifest (only queried when archive is enabled).
+model DshSessionArchive {
+  id               String   @id @default(cuid())
+  scope            String
+  sessionId        String   @map("session_id")
+  revision         Int      @default(0)
+  destinationId    String   @map("destination_id")
+  objectKey        String   @map("object_key")
+  objectVersion    String?  @map("object_version")
+  relativePath     String   @map("relative_path")
+  sha256           String
+  sizeBytes        BigInt   @map("size_bytes")
+  coveredSeq       Int      @map("covered_seq")
+  formatGeneration String?  @map("format_generation")
+  attachments      Json?
+  provenance       String   @default("native")
+  status           String   @default("committed")
+  blockedReason    String?  @map("blocked_reason")
+  cleanupWatermark Int?     @map("cleanup_watermark")
+  createdAt        DateTime @default(now()) @map("created_at")
+  updatedAt        DateTime @default(now()) @updatedAt @map("updated_at")
+
+  @@unique([scope, sessionId], map: "uq_dsh_session_archive_scope_session")
+  @@index([sessionId], map: "idx_dsh_session_archive_session")
+  @@map("dsh_session_archives")
+}

@@ -17,6 +17,10 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import {
+  extractAttachmentRefsFromContent,
+  type TypedAttachmentRef,
+} from './archive/attachments.js';
 import type { MessageRow } from './types.js';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -83,17 +87,24 @@ export function projectEvent(session: any, event: any, sessionId: string): Messa
     case 'user/message': {
       // data IS the UserMessage.
       const message = data;
+      const attachments = extractAttachmentRefsFromContent(message?.content);
       return {
         ...base,
         id: message.id ?? randomUUID(),
         type: 'user',
         content: textOf(message),
-        metadata: { event: event.type, seq: event.seq, message },
+        metadata: {
+          event: event.type,
+          seq: event.seq,
+          message,
+          ...(attachments.length > 0 ? { attachments } : {}),
+        },
       };
     }
 
     case 'assistant/message': {
       const message = data.message;
+      const attachments = extractAttachmentRefsFromContent(message?.content);
       return {
         ...base,
         id: message?.id ?? randomUUID(),
@@ -108,6 +119,7 @@ export function projectEvent(session: any, event: any, sessionId: string): Messa
           seq: event.seq,
           ...(message?.source ? { source: message.source } : {}),
           ...(data.interrupted ? { interrupted: true } : {}),
+          ...(attachments.length > 0 ? { attachments } : {}),
         },
       };
     }
@@ -158,8 +170,26 @@ export function mergeToolResult(event: any, rows: MessageRow[]): MessageRow | nu
         row.toolCalls.some((call: any) => call?.id === callId),
     );
   if (!model) return null;
+  const resultAttachments = extractAttachmentRefsFromContent(legacy ? legacy.content : content);
+  let mergedMetadata = model.metadata;
+  if (resultAttachments.length > 0) {
+    const existing = Array.isArray(model.metadata?.attachments)
+      ? (model.metadata.attachments as TypedAttachmentRef[])
+      : [];
+    const seen = new Set(existing.map((a) => `${a.kind}:${a.ref.attachmentId}`));
+    const combined = [...existing];
+    for (const item of resultAttachments) {
+      const k = `${item.kind}:${item.ref.attachmentId}`;
+      if (!seen.has(k)) {
+        seen.add(k);
+        combined.push(item);
+      }
+    }
+    mergedMetadata = { ...(model.metadata ?? {}), attachments: combined };
+  }
   return {
     ...model,
+    ...(mergedMetadata ? { metadata: mergedMetadata } : {}),
     toolCalls: (model.toolCalls as any[]).map((call) =>
       call?.id === callId
         ? {

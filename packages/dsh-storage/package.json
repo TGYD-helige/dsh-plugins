@@ -54,7 +54,8 @@
     "@prisma/adapter-pg": "^7.9.1",
     "@prisma/client": "^7.9.1",
     "@deepseek-ai/dsh-session-persistence": "*",
-    "@deepseek-ai/dsh-session-persistence-jsonl": "*"
+    "@deepseek-ai/dsh-session-persistence-jsonl": "*",
+    "@aws-sdk/client-s3": "^3.0.0"
   },
   "peerDependenciesMeta": {
     "@prisma/adapter-libsql": {
@@ -76,6 +77,9 @@
       "optional": true
     },
     "@deepseek-ai/dsh-session-persistence-jsonl": {
+      "optional": true
+    },
+    "@aws-sdk/client-s3": {
       "optional": true
     }
   },

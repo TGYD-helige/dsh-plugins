@@ -1,3 +1,7 @@
+import {
+  extractAttachmentRefsFromContent,
+  type TypedAttachmentRef,
+} from './archive/attachments.js';
 import { agentIdOf } from './projector.js';
 import type { MessageRow } from './types.js';
 
@@ -9,8 +13,20 @@ function recordedData(block: any): { text: string } {
 export function compressionSnapshot(session: any, event: any): MessageRow | null {
   if (event?.type !== 'compaction/end' || event.data?.error !== undefined) return null;
   const calls = new Map<string, string>();
+  const attachmentRefs: TypedAttachmentRef[] = [];
+  const seenAttachments = new Set<string>();
+  const collectAttachments = (blocks: unknown) => {
+    for (const item of extractAttachmentRefsFromContent(blocks)) {
+      const key = `${item.kind}:${item.ref.attachmentId}`;
+      if (!seenAttachments.has(key)) {
+        seenAttachments.add(key);
+        attachmentRefs.push(item);
+      }
+    }
+  };
   const messages = session.deriveMessages().flatMap((message: any) => {
     if (message.role === 'system') return [];
+    collectAttachments(message.content);
     if (message.role === 'tool') {
       const id = message.toolCallId ?? message.source?.callId;
       const name = calls.get(id);
@@ -100,6 +116,7 @@ export function compressionSnapshot(session: any, event: any): MessageRow | null
       sessionCreatedAt: session.header?.createdAt,
       sessionId: session.id,
       newHistoryLength: content.length,
+      ...(attachmentRefs.length > 0 ? { attachments: attachmentRefs } : {}),
     },
   };
 }

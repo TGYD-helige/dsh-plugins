@@ -15,7 +15,15 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
 import { createHash } from 'node:crypto';
-import type { MessageRow, SessionRow, StorageBackend } from '../types.js';
+import type {
+  ArchivedAttachmentEntry,
+  CommitArchiveInput,
+  CommitArchiveResult,
+  MessageRow,
+  SessionArchiveRecord,
+  SessionRow,
+  StorageBackend,
+} from '../types.js';
 
 export type DatabaseProvider = 'mysql' | 'postgresql' | 'sqlite' | 'sqlserver';
 
@@ -540,6 +548,136 @@ export class DatabaseBackend implements StorageBackend {
       }
     });
     return historyId;
+  }
+
+  async readArchive(scope: string, sessionId: string): Promise<SessionArchiveRecord | null> {
+    const row = await this.client().dshSessionArchive.findUnique({
+      where: { scope_sessionId: { scope, sessionId } },
+    });
+    if (!row) return null;
+    const rawAttachments =
+      typeof row.attachments === 'string' ? JSON.parse(row.attachments) : row.attachments;
+    const attachments: ArchivedAttachmentEntry[] = Array.isArray(rawAttachments)
+      ? rawAttachments
+      : [];
+    return {
+      id: row.id,
+      scope: row.scope,
+      sessionId: row.sessionId,
+      revision: row.revision,
+      destinationId: row.destinationId,
+      objectKey: row.objectKey,
+      objectVersion: row.objectVersion ?? null,
+      relativePath: row.relativePath,
+      sha256: row.sha256,
+      sizeBytes: Number(row.sizeBytes),
+      coveredSeq: row.coveredSeq,
+      formatGeneration: row.formatGeneration ?? null,
+      attachments,
+      provenance: row.provenance === 'sql-seed' ? 'sql-seed' : 'native',
+      status: row.status === 'blocked' ? 'blocked' : 'committed',
+      blockedReason: row.blockedReason ?? null,
+      cleanupWatermark: row.cleanupWatermark ?? null,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+    };
+  }
+
+  async commitArchiveRevision(input: CommitArchiveInput): Promise<CommitArchiveResult> {
+    const client = this.client();
+    const nextRevision = input.expectedRevision + 1;
+    const data = {
+      revision: nextRevision,
+      destinationId: input.destinationId,
+      objectKey: input.objectKey,
+      objectVersion: input.objectVersion ?? null,
+      relativePath: input.relativePath,
+      sha256: input.sha256,
+      sizeBytes: BigInt(input.sizeBytes),
+      coveredSeq: input.coveredSeq,
+      formatGeneration: input.formatGeneration ?? null,
+      attachments: this.jsonField(input.attachments),
+      provenance: input.provenance,
+      status: 'committed',
+      blockedReason: null,
+    };
+
+    if (input.expectedRevision === 0) {
+      // Promote an existing revision=0 blocked placeholder row if one was recorded earlier.
+      const promoted = await client.dshSessionArchive.updateMany({
+        where: { scope: input.scope, sessionId: input.sessionId, revision: 0 },
+        data,
+      });
+      if (promoted.count === 1) {
+        return { committed: true, revision: nextRevision };
+      }
+      try {
+        await client.dshSessionArchive.create({
+          data: {
+            scope: input.scope,
+            sessionId: input.sessionId,
+            ...data,
+          },
+        });
+        return { committed: true, revision: nextRevision };
+      } catch (error: any) {
+        if (error?.code === 'P2002') {
+          return { committed: false, reason: 'conflict' };
+        }
+        throw error;
+      }
+    }
+
+    const updated = await client.dshSessionArchive.updateMany({
+      where: {
+        scope: input.scope,
+        sessionId: input.sessionId,
+        revision: input.expectedRevision,
+      },
+      data,
+    });
+    return updated.count === 1
+      ? { committed: true, revision: nextRevision }
+      : { committed: false, reason: 'conflict' };
+  }
+
+  async recordArchiveBlocked(scope: string, sessionId: string, reason: string): Promise<void> {
+    const client = this.client();
+    // Preserve any existing committed status & object pointers; only record the blocked reason.
+    const updated = await client.dshSessionArchive.updateMany({
+      where: { scope, sessionId },
+      data: { blockedReason: reason },
+    });
+    if (updated.count > 0) return;
+
+    // First-sync block before any committed revision exists: persist a revision=0 blocked record.
+    try {
+      await client.dshSessionArchive.create({
+        data: {
+          scope,
+          sessionId,
+          revision: 0,
+          destinationId: '',
+          objectKey: '',
+          relativePath: '',
+          sha256: '0'.repeat(64),
+          sizeBytes: 0n,
+          coveredSeq: -1,
+          provenance: 'native',
+          status: 'blocked',
+          blockedReason: reason,
+        },
+      });
+    } catch (error: any) {
+      if (error?.code === 'P2002') {
+        await client.dshSessionArchive.updateMany({
+          where: { scope, sessionId },
+          data: { blockedReason: reason },
+        });
+        return;
+      }
+      throw error;
+    }
   }
 
   async close(): Promise<void> {
