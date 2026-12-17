@@ -198,20 +198,22 @@ export class SessionArchiveWorker {
     }
     const key = scopedSessionKey(scope, sessionId);
     const slot = this.getOrCreateSlot(key, scope, sessionId);
+    if (
+      options?.expectedTargetId &&
+      slot.expectedTargetId &&
+      slot.expectedTargetId !== options.expectedTargetId
+    ) {
+      return Promise.reject(
+        new Error(
+          `Database target mismatch for session '${sessionId}': expected '${slot.expectedTargetId}', got '${options.expectedTargetId}'`,
+        ),
+      );
+    }
     if (options?.provenance === 'sql-seed') slot.pendingProvenance = 'sql-seed';
     if (options?.localScopeVerified) slot.localScopeVerified = true;
     if (options?.reportOnDrain) slot.reportOnDrain = true;
     if (options?.forcePrune) slot.forcePrune = true;
-    if (options?.expectedTargetId) {
-      if (slot.expectedTargetId && slot.expectedTargetId !== options.expectedTargetId) {
-        return Promise.reject(
-          new Error(
-            `Database target mismatch for session '${sessionId}': expected '${slot.expectedTargetId}', got '${options.expectedTargetId}'`,
-          ),
-        );
-      }
-      slot.expectedTargetId = options.expectedTargetId;
-    }
+    if (options?.expectedTargetId) slot.expectedTargetId = options.expectedTargetId;
 
     const promise = new Promise<SyncSessionOutcome>((resolvePromise, rejectPromise) => {
       slot.debounceResolvers.push({ resolve: resolvePromise, reject: rejectPromise });
@@ -270,6 +272,7 @@ export class SessionArchiveWorker {
           localScopeVerified: Boolean(options.localScopeVerified),
           provenance: options.provenance ?? 'native',
           forcePrune: Boolean(options.forcePrune),
+          expectedTargetId: options.expectedTargetId,
           error,
           unreported: true,
         });
@@ -279,6 +282,16 @@ export class SessionArchiveWorker {
 
     const key = scopedSessionKey(scope, sessionId);
     const slot = this.getOrCreateSlot(key, scope, sessionId);
+    if (
+      options?.expectedTargetId &&
+      slot.expectedTargetId &&
+      slot.expectedTargetId !== options.expectedTargetId
+    ) {
+      releaseClaim();
+      throw new Error(
+        `Database target mismatch for session '${sessionId}': expected '${slot.expectedTargetId}', got '${options.expectedTargetId}'`,
+      );
+    }
 
     if (slot.debounceTimer) {
       clearTimeout(slot.debounceTimer);
@@ -289,15 +302,7 @@ export class SessionArchiveWorker {
     if (options?.localScopeVerified) slot.localScopeVerified = true;
     if (options?.reportOnDrain) slot.reportOnDrain = true;
     if (options?.forcePrune) slot.forcePrune = true;
-    if (options?.expectedTargetId) {
-      if (slot.expectedTargetId && slot.expectedTargetId !== options.expectedTargetId) {
-        releaseClaim();
-        throw new Error(
-          `Database target mismatch for session '${sessionId}': expected '${slot.expectedTargetId}', got '${options.expectedTargetId}'`,
-        );
-      }
-      slot.expectedTargetId = options.expectedTargetId;
-    }
+    if (options?.expectedTargetId) slot.expectedTargetId = options.expectedTargetId;
 
     let run: Promise<SyncSessionOutcome>;
     if (slot.inFlight) {
@@ -340,6 +345,19 @@ export class SessionArchiveWorker {
           const existingSlot = this.slots.get(key);
           if (existingSlot?.inFlight || existingSlot?.debounceTimer) {
             if (entry.pruneOnly) {
+              if (
+                entry.expectedTargetId &&
+                existingSlot.expectedTargetId &&
+                existingSlot.expectedTargetId !== entry.expectedTargetId
+              ) {
+                this.failedSyncs.delete(key);
+                failures.push(
+                  new Error(
+                    `Database target mismatch for session '${entry.sessionId}': expected '${entry.expectedTargetId}', got '${existingSlot.expectedTargetId}'`,
+                  ),
+                );
+                continue;
+              }
               this.failedSyncs.delete(key);
               existingSlot.forcePrune = true;
               if (entry.expectedTargetId && !existingSlot.expectedTargetId) {

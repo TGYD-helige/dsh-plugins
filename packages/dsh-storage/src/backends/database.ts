@@ -1139,10 +1139,27 @@ export class DatabaseBackend implements StorageBackend {
         const lockedModelUpdatedAt = new Map<string, Date>();
         if (modelRows.length > 0) {
           const modelIds = modelRows.map((r) => r.id);
-          await tx.aiMessage.updateMany({
-            where: { id: { in: modelIds }, deletedAt: null },
+          const hasModelUpdatedAt = modelRows.some((r) => r.updatedAt !== null);
+          const lockWhere = hasModelUpdatedAt
+            ? {
+                deletedAt: null,
+                OR: modelRows.map((r) => ({
+                  id: r.id,
+                  historyId: r.historyId,
+                  ...(r.updatedAt ? { updatedAt: r.updatedAt } : {}),
+                })),
+              }
+            : {
+                deletedAt: null,
+                OR: modelRows.map((r) => ({ id: r.id, historyId: r.historyId })),
+              };
+          const lockedModels = await tx.aiMessage.updateMany({
+            where: lockWhere,
             data: { updatedAt: new Date() },
           });
+          if (lockedModels?.count !== undefined && lockedModels.count !== modelRows.length) {
+            throw new PruneRollbackError();
+          }
           const freshModels =
             (await tx.aiMessage.findMany({
               where: { id: { in: modelIds }, deletedAt: null },
@@ -1161,7 +1178,7 @@ export class DatabaseBackend implements StorageBackend {
             if (
               !fresh ||
               fresh.historyId !== candidate.historyId ||
-              this.classifyPruneRow(fresh, ctx).kind === 'divergent'
+              this.classifyPruneRow(fresh, ctx).kind !== 'candidate'
             ) {
               throw new PruneRollbackError();
             }
