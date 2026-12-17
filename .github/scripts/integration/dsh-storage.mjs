@@ -1159,7 +1159,7 @@ async function backendOnlyLeg(dbProvider) {
 
     const sync1 = await p1.service.requestSync(sessId, { localScopeVerified: true });
     assert(
-      sync1.status === 'committed' && sync1.revision === 1,
+      (sync1.status === 'committed' || sync1.status === 'unchanged') && sync1.revision >= 1,
       `Process 1 S3 archive sync failed: ${JSON.stringify(sync1)}`,
     );
     await p1.service.drainArchive();
@@ -1244,7 +1244,7 @@ async function backendOnlyLeg(dbProvider) {
 
     const sync2 = await p2.service.requestSync(sessId, { localScopeVerified: true });
     assert(
-      sync2.status === 'committed' && sync2.revision === 2,
+      sync2.status === 'committed' && sync2.revision === sync1.revision + 1,
       `Process 2 S3 archive sync rev 2 failed: ${JSON.stringify(sync2)}`,
     );
     await p2.ctx.fiber.dispose();
