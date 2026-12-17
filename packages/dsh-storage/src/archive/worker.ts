@@ -333,6 +333,21 @@ export class SessionArchiveWorker {
     return raceAbort(run, options?.signal);
   }
 
+  /** Record a non-replayable failure so `drain()` surfaces it without cross-lease replay. */
+  recordDrainFailure(sessionId: string, scope: StorageScope | undefined, error: Error): void {
+    const key = scopedSessionKey(scope, sessionId);
+    this.failedSyncs.set(key, {
+      scope,
+      sessionId,
+      localScopeVerified: false,
+      provenance: 'native',
+      forcePrune: false,
+      mode: 'report-only',
+      error,
+      unreported: true,
+    });
+  }
+
   /** Flush every debounced, in-flight, and previously failed `reportOnDrain` sync job (plus event-driven attachment uploads). */
   drain(): Promise<void> {
     if (this.activeDrain) return this.activeDrain;

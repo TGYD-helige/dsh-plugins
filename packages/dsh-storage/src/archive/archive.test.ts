@@ -3117,6 +3117,38 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
       ).rejects.toThrow(/unpinned A prune crashed/);
       await expect(service.drainArchive()).rejects.toThrow(/unpinned A prune crashed/);
       expect(backendB.pruneArchivedMessages).not.toHaveBeenCalled();
+
+      // Rollover with pruning enabled on a dynamic resolver that omits targetId (fresh session,
+      // no prior sync): MUST fail closed and surface missing targetId via drainArchive() instead of
+      // silently succeeding with zero archive commits.
+      const unpinnedSessId = SessionId('sess-rollover-no-target-id');
+      const unpinnedBuilt = await buildNativeSession(unpinnedSessId, tempRoot, (session) => {
+        session.append(
+          'user/message',
+          {
+            id: 'unp-1' as any,
+            role: 'user',
+            content: [{ type: 'text', text: 'rollover without targetId' }],
+            source: { kind: 'user' },
+          } as any,
+          { surfaceOp: 'append' },
+        );
+      });
+      const unpinnedHandle = await persistence.create(unpinnedBuilt.header);
+      await unpinnedHandle.append(unpinnedBuilt.events);
+      await unpinnedHandle.flush();
+      await unpinnedHandle.close();
+
+      (ctx.get('dshStorageResolver') as any).leaseBackend = async () => ({
+        backend: backendB,
+        release: () => {},
+      });
+      const commitsBefore = backendB.commitArchiveRevision.mock.calls.length;
+      const prunesBefore = backendB.pruneArchivedMessages.mock.calls.length;
+      await service.archiveSession(unpinnedSessId, { scope: 'scope-r' });
+      await expect(service.drainArchive()).rejects.toThrow(/omitted targetId/i);
+      expect(backendB.commitArchiveRevision).toHaveBeenCalledTimes(commitsBefore);
+      expect(backendB.pruneArchivedMessages).toHaveBeenCalledTimes(prunesBefore);
     } finally {
       (ctx.get('dshStorageResolver') as any).leaseBackend = origLease;
     }

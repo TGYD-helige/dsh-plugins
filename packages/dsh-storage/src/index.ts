@@ -682,8 +682,15 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
             .then((historyId) => {
               if (!historyId) return;
               // When pruning is enabled on a dynamic resolver without a stable targetId, do not
-              // trigger a separate cross-lease rollover sync that could land on another database.
-              if (pruneRequested && router.isDynamic && !leasedTargetId) return;
+              // run a cross-lease rollover sync on an unverified target; surface the error on drain.
+              if (pruneRequested && router.isDynamic && !leasedTargetId) {
+                const err = new Error(
+                  `Cannot safely run rollover archive sync with pruning enabled for session '${sessionId}': dynamic backend lease omitted targetId`,
+                );
+                console.error('[dsh-storage] archive sync error:', err);
+                archiveWorker!.recordDrainFailure(sessionId, scope, err);
+                return;
+              }
               return archiveWorker!
                 .requestSync(sessionId, {
                   scope,
