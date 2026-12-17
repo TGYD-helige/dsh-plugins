@@ -336,9 +336,10 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
   const pendingSqlSeedProvenance = new Set<string>();
   const pendingArchiveTriggers = new Set<Promise<void>>();
   const childSessions = new Set<string>();
+  /** Changed child sessions not yet handed off to `archiveWorker` (worker owns retries once scheduled). */
   const dirtyChildSessions = new Map<
     string,
-    { scope: StorageScope | undefined; sessionId: string; generation: number }
+    { scope: StorageScope | undefined; sessionId: string }
   >();
 
   function trackArchiveTrigger(task: Promise<void>): void {
@@ -346,46 +347,13 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
     void task.finally(() => pendingArchiveTriggers.delete(task));
   }
 
-  function markChildDirty(
-    scopedKey: string,
-    scope: StorageScope | undefined,
-    sessionId: string,
-  ): void {
-    if (!archiveWorker) return;
-    const prev = dirtyChildSessions.get(scopedKey);
-    dirtyChildSessions.set(scopedKey, {
-      scope,
-      sessionId,
-      generation: (prev?.generation ?? 0) + 1,
-    });
-  }
-
-  function clearChildDirtyIfMatching(scopedKey: string, expectedGeneration: number): void {
-    const current = dirtyChildSessions.get(scopedKey);
-    if (current && current.generation === expectedGeneration) {
-      dirtyChildSessions.delete(scopedKey);
-    }
-  }
-
-  /**
-   * Centralized child sync scheduler used by completion (`turn/end`), `session/flush`,
-   * `session/disposed`, and `drainArchive()`. Clears dirty state ONLY after a sync
-   * succeeds (`committed` / `unchanged`), retaining failed work for the next explicit drain.
-   */
   function syncDirtyChild(scopedKey: string): void {
     const entry = dirtyChildSessions.get(scopedKey);
     if (!archiveWorker || !entry) return;
-    const expectedGeneration = entry.generation;
+    dirtyChildSessions.delete(scopedKey);
     void archiveWorker
       .requestSync(entry.sessionId, { scope: entry.scope, reportOnDrain: true })
-      .then(
-        (outcome) => {
-          if (outcome.status === 'committed' || outcome.status === 'unchanged') {
-            clearChildDirtyIfMatching(scopedKey, expectedGeneration);
-          }
-        },
-        (error) => console.error('[dsh-storage] archive sync error:', error),
-      );
+      .catch((error) => console.error('[dsh-storage] archive sync error:', error));
   }
 
   function scheduleDirtyChildren(): void {
@@ -956,22 +924,46 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       }
     }
     const scopedKey = scopedSessionKey(scope, sessionId);
-    // Track authorized native child changes and attachment references independently
-    // of which events need SQL projection rows.
+    // Track authorized native attachment references, child changes, and archive triggers
+    // completely independently of SQL projection filtering or `compressionSnapshot()`.
     if (attachmentSync) {
       const eventRefs = extractAttachmentRefsFromEvent(event);
       if (eventRefs.length > 0) {
         attachmentSync.admitEventReferences(scope, sessionId, eventRefs);
       }
     }
-    const isChildSession =
-      childSessions.has(scopedKey) ||
-      event.type === 'subagent/descriptor' ||
-      (typeof session?.header?.parentSession === 'string' &&
-        session.header.parentSession.length > 0);
-    if (isChildSession) {
-      childSessions.add(scopedKey);
-      markChildDirty(scopedKey, scope, sessionId);
+    if (archiveWorker) {
+      const isChildSession =
+        childSessions.has(scopedKey) ||
+        event.type === 'subagent/descriptor' ||
+        (typeof session?.header?.parentSession === 'string' &&
+          session.header.parentSession.length > 0);
+      if (isChildSession) {
+        childSessions.add(scopedKey);
+        dirtyChildSessions.set(scopedKey, { scope, sessionId });
+      }
+      if (
+        event.type === 'compaction/end' &&
+        event.data?.error === undefined &&
+        archiveTriggers.compaction
+      ) {
+        dirtyChildSessions.delete(scopedKey);
+        void archiveWorker
+          .requestSync(sessionId, { scope, reportOnDrain: true })
+          .catch((error) => console.error('[dsh-storage] archive sync error:', error));
+      } else if (event.type === 'turn/end') {
+        if (archiveTriggers.turnDebounceMs > 0) {
+          dirtyChildSessions.delete(scopedKey);
+          void archiveWorker
+            .scheduleDebouncedSync(sessionId, archiveTriggers.turnDebounceMs, {
+              scope,
+              reportOnDrain: true,
+            })
+            .catch((error) => console.error('[dsh-storage] archive sync error:', error));
+        } else if (isChildSession) {
+          syncDirtyChild(scopedKey);
+        }
+      }
     }
 
     if (
@@ -1018,46 +1010,6 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       });
     } else {
       toolBatches.delete(scopedKey);
-      // Schedule archive triggers independently of best-effort SQL mirroring so a SQL
-      // write failure never blocks native backup, and drainArchive() observes the job immediately.
-      if (archiveWorker) {
-        if (snapshot && archiveTriggers.compaction) {
-          const childGen = dirtyChildSessions.get(scopedKey)?.generation;
-          void archiveWorker.requestSync(sessionId, { scope, reportOnDrain: true }).then(
-            (outcome) => {
-              if (
-                childGen !== undefined &&
-                (outcome.status === 'committed' || outcome.status === 'unchanged')
-              ) {
-                clearChildDirtyIfMatching(scopedKey, childGen);
-              }
-            },
-            (error) => console.error('[dsh-storage] archive sync error:', error),
-          );
-        } else if (event.type === 'turn/end') {
-          if (archiveTriggers.turnDebounceMs > 0) {
-            const childGen = dirtyChildSessions.get(scopedKey)?.generation;
-            void archiveWorker
-              .scheduleDebouncedSync(sessionId, archiveTriggers.turnDebounceMs, {
-                scope,
-                reportOnDrain: true,
-              })
-              .then(
-                (outcome) => {
-                  if (
-                    childGen !== undefined &&
-                    (outcome.status === 'committed' || outcome.status === 'unchanged')
-                  ) {
-                    clearChildDirtyIfMatching(scopedKey, childGen);
-                  }
-                },
-                (error) => console.error('[dsh-storage] archive sync error:', error),
-              );
-          } else if (isChildSession) {
-            syncDirtyChild(scopedKey);
-          }
-        }
-      }
       enqueue(scopedKey, () => mirrorEvent(scope, scopedKey, session, event, snapshot));
     }
   });

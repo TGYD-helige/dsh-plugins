@@ -1913,4 +1913,95 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
     expect(backend.archives.get(`scope-a\0${nonSqlChildId}`)?.revision).toBe(1);
     expect(backend.upsertEvent).not.toHaveBeenCalled();
   });
+
+  it('retries failed regular-session compaction syncs on next drain, decouples compaction archival from SQL snapshot errors, and releases SQL leases before S3 uploads', async () => {
+    const persistenceRoot = join(tempRoot, 'ha-isolation', 'sessions');
+    await jsonl.apply(ctx, { root: persistenceRoot, compression: 'none' });
+    const persistence = ctx.get('sessionPersistence')!;
+
+    const backend = createArchiveMemoryBackend('ha-iso');
+    const transport = createMemoryTransport();
+    let activeSqlLeases = 0;
+    let sqlLeasesDuringPut = -1;
+    let failNextPut = true;
+
+    const origPut = transport.putObject.getMockImplementation()!;
+    transport.putObject.mockImplementation(async (params) => {
+      sqlLeasesDuringPut = activeSqlLeases;
+      if (failNextPut) {
+        throw new Error('transient regular-session S3 outage');
+      }
+      return origPut(params);
+    });
+
+    ctx.provide('dshStorageResolver', {
+      leaseBackend: vi.fn(async () => {
+        activeSqlLeases++;
+        return {
+          backend,
+          release: vi.fn(() => {
+            activeSqlLeases--;
+          }),
+        };
+      }),
+    } satisfies DshStorageResolverService);
+    ctx.provide('dshArchiveTransport', transport);
+
+    apply(ctx, {
+      enabled: true,
+      database: { enabled: false, provider: 'sqlite', url: '' },
+      archive: { enabled: true, provider: 'custom', persistenceRoot },
+    });
+
+    const service = ctx.get('dshStorage')!;
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const sessId = SessionId('regular-compaction-ha');
+    const built = await buildNativeSession(sessId, tempRoot, (session) => {
+      session.append(
+        'user/message',
+        {
+          id: 'ha1' as any,
+          role: 'user',
+          content: [{ type: 'text', text: 'compacted regular session' }],
+          source: { kind: 'user' },
+        },
+        { surfaceOp: 'append' },
+      );
+    });
+    const h = await persistence.create(built.header);
+    await h.append(built.events);
+    await h.flush();
+    await h.close();
+
+    // Even if legacy SQL `compressionSnapshot` throws via `deriveMessages`, native compaction archival runs.
+    const regularSess = {
+      id: sessId,
+      deriveMessages: () => {
+        throw new Error('legacy SQL snapshot failure');
+      },
+    };
+    service.bindSession(regularSess, 'scope-a');
+    ctx.emit(
+      'session/event',
+      regularSess as any,
+      { type: 'compaction/end', seq: 2, time: 500, data: { compactionId: 'c1', turn: 0 } } as any,
+    );
+
+    // First drain rejects while S3 outage is active, and SQL lease was NOT held during S3 putObject.
+    await expect(service.drainArchive()).rejects.toThrow(/transient regular-session S3 outage/i);
+    expect(sqlLeasesDuringPut).toBe(0);
+    expect(backend.archives.get(`scope-a\0${sessId}`)).toBeUndefined();
+
+    // S3 recovers -> second drain retries the failed regular-session sync and commits revision 1.
+    failNextPut = false;
+    await service.drainArchive();
+    expect(sqlLeasesDuringPut).toBe(0);
+    expect(backend.archives.get(`scope-a\0${sessId}`)?.revision).toBe(1);
+
+    // Third drain performs zero additional PUTs.
+    transport.putObject.mockClear();
+    await service.drainArchive();
+    expect(transport.putObject).not.toHaveBeenCalled();
+  });
 });

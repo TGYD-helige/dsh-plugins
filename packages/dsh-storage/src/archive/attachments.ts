@@ -200,6 +200,22 @@ export async function atomicWriteFile(targetPath: string, bytes: Uint8Array): Pr
   }
 }
 
+/** Deduplicate typed attachment references across a sequence of native session events. */
+export function collectAttachmentRefs(events: readonly unknown[]): TypedAttachmentRef[] {
+  const refs: TypedAttachmentRef[] = [];
+  const seen = new Set<string>();
+  for (const event of events) {
+    for (const item of extractAttachmentRefsFromEvent(event)) {
+      const key = `${item.kind}:${item.ref.attachmentId}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        refs.push(item);
+      }
+    }
+  }
+  return refs;
+}
+
 export interface EnsureLocalAttachmentResult {
   readonly restored: boolean;
   readonly hostPath: string;
@@ -214,19 +230,21 @@ export class AttachmentSyncManager {
   private readonly authorizedBySession = new Map<string, Set<string>>();
   /** In-flight event-driven background uploads tracked for drain. */
   private readonly pendingUploads = new Set<Promise<void>>();
-  /**
-   * Latest unresolved upload failure per `(scope, kind, attachmentId)` surfaced on explicit drain.
-   * Cleared automatically if a later sync succeeds for that attachment.
-   */
-  private readonly pendingUploadErrors = new Map<string, unknown>();
   /** Attachments currently being uploaded via event-driven admission (`errorKey`). */
   private readonly inFlightUploads = new Set<string>();
-  /** Attachments verified as uploaded in this process (`errorKey`, bounded LRU). */
-  private readonly verifiedUploads = new Set<string>();
-  /** Event-driven admissions that failed and are retained for retry on next admission or drain. */
+  /**
+   * Unresolved event-driven upload failures per `(scope, kind, attachmentId)`.
+   * Cleared automatically as soon as a subsequent sync or manifest verification succeeds,
+   * and retried once per explicit `drainUploads()` or re-admission.
+   */
   private readonly failedUploads = new Map<
     string,
-    { scope: StorageScope | undefined; item: TypedAttachmentRef }
+    {
+      scope: StorageScope | undefined;
+      item: TypedAttachmentRef;
+      error: unknown;
+      unreported: boolean;
+    }
   >();
 
   constructor(
@@ -259,36 +277,17 @@ export class AttachmentSyncManager {
     return `${scope ?? ''}\0${kind}\0${id}`;
   }
 
-  private rememberUploadError(
+  private rememberUploadFailure(
     key: string,
     scope: StorageScope | undefined,
     item: TypedAttachmentRef,
     error: unknown,
   ): void {
-    if (
-      !this.pendingUploadErrors.has(key) &&
-      this.pendingUploadErrors.size >= UPLOADED_CACHE_LIMIT
-    ) {
-      const oldest = this.pendingUploadErrors.keys().next().value;
-      if (oldest !== undefined) this.pendingUploadErrors.delete(oldest);
-    }
-    this.pendingUploadErrors.set(key, error);
-
     if (!this.failedUploads.has(key) && this.failedUploads.size >= UPLOADED_CACHE_LIMIT) {
       const oldest = this.failedUploads.keys().next().value;
       if (oldest !== undefined) this.failedUploads.delete(oldest);
     }
-    this.failedUploads.set(key, { scope, item });
-  }
-
-  private markVerifiedUpload(key: string): void {
-    this.pendingUploadErrors.delete(key);
-    this.failedUploads.delete(key);
-    if (!this.verifiedUploads.has(key) && this.verifiedUploads.size >= UPLOADED_CACHE_LIMIT) {
-      const oldest = this.verifiedUploads.keys().next().value;
-      if (oldest !== undefined) this.verifiedUploads.delete(oldest);
-    }
-    this.verifiedUploads.add(key);
+    this.failedUploads.set(key, { scope, item, error, unreported: true });
   }
 
   private enqueueUploadBatch(
@@ -311,17 +310,17 @@ export class AttachmentSyncManager {
           const key = keys[i];
           try {
             await this.syncReferences(scope, [item], destination);
-            this.markVerifiedUpload(key);
+            this.failedUploads.delete(key);
           } catch (error) {
             console.error('[dsh-storage] attachment upload error:', error);
-            this.rememberUploadError(key, scope, item, error);
+            this.rememberUploadFailure(key, scope, item, error);
           }
         }
       })
       .catch((error) => {
         console.error('[dsh-storage] attachment upload error:', error);
         for (let i = 0; i < items.length; i++) {
-          this.rememberUploadError(keys[i], scope, items[i], error);
+          this.rememberUploadFailure(keys[i], scope, items[i], error);
         }
       })
       .finally(() => {
@@ -358,8 +357,8 @@ export class AttachmentSyncManager {
   /**
    * Admit attachment references from an authorized `session/event` and queue
    * background whole-file uploads (raw saves without a session event are never admitted).
-   * Deduplicates against pending/verified uploads separately from session authorization
-   * so failed or prepared-only references still upload on admission or retry.
+   * Deduplicates concurrent in-flight admissions here and destination-scoped verified
+   * uploads inside `syncReferences`, so destination rotations and failed retries always run.
    */
   admitEventReferences(
     scope: StorageScope | undefined,
@@ -373,11 +372,7 @@ export class AttachmentSyncManager {
     const seenBatch = new Set<string>();
     for (const item of refs) {
       const uploadKey = this.errorKey(scope, item.kind, item.ref.attachmentId);
-      if (
-        seenBatch.has(uploadKey) ||
-        this.inFlightUploads.has(uploadKey) ||
-        this.verifiedUploads.has(uploadKey)
-      ) {
+      if (seenBatch.has(uploadKey) || this.inFlightUploads.has(uploadKey)) {
         continue;
       }
       seenBatch.add(uploadKey);
@@ -401,6 +396,11 @@ export class AttachmentSyncManager {
     this.authorizedBySession.delete(this.sessionKey(scope, sessionId));
   }
 
+  /** True when event-driven attachment uploads are currently in flight. */
+  hasPendingUploads(): boolean {
+    return this.pendingUploads.size > 0;
+  }
+
   /** Wait for all queued event-driven attachment uploads to settle and surface any failures. */
   async drainUploads(): Promise<void> {
     // Snapshot previously failed admissions once per explicit drain so transient outages
@@ -408,7 +408,7 @@ export class AttachmentSyncManager {
     if (this.failedUploads.size > 0) {
       const byScope = new Map<StorageScope | undefined, TypedAttachmentRef[]>();
       for (const [key, entry] of [...this.failedUploads.entries()]) {
-        if (this.inFlightUploads.has(key) || this.verifiedUploads.has(key)) continue;
+        if (this.inFlightUploads.has(key)) continue;
         const list = byScope.get(entry.scope) ?? [];
         list.push(entry.item);
         byScope.set(entry.scope, list);
@@ -421,9 +421,14 @@ export class AttachmentSyncManager {
     while (this.pendingUploads.size > 0) {
       await Promise.allSettled([...this.pendingUploads]);
     }
-    if (this.pendingUploadErrors.size === 0) return;
-    const errors = [...this.pendingUploadErrors.values()];
-    this.pendingUploadErrors.clear();
+    const errors: unknown[] = [];
+    for (const entry of this.failedUploads.values()) {
+      if (entry.unreported) {
+        entry.unreported = false;
+        errors.push(entry.error);
+      }
+    }
+    if (errors.length === 0) return;
     if (errors.length === 1) throw errors[0];
     throw new AggregateError(errors, `Attachment upload drain failed with ${errors.length} errors`);
   }
@@ -482,7 +487,7 @@ export class AttachmentSyncManager {
             ...(check.versionId ? { objectVersion: check.versionId } : {}),
           };
           this.rememberUploaded(cacheKey, verifiedEntry);
-          this.pendingUploadErrors.delete(errKey);
+          this.failedUploads.delete(errKey);
           entries.push(verifiedEntry);
           continue;
         }
@@ -558,7 +563,7 @@ export class AttachmentSyncManager {
         ...(item.kind === 'image' ? { mediaType: item.ref.mediaType } : {}),
       };
       this.rememberUploaded(cacheKey, entry);
-      this.markVerifiedUpload(errKey);
+      this.failedUploads.delete(errKey);
       entries.push(entry);
     }
 

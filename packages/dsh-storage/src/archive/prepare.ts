@@ -20,19 +20,22 @@
 import { readFile, unlink } from 'node:fs/promises';
 import { isAbsolute, relative, resolve } from 'node:path';
 import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session';
-import type {
-  SessionPersistence,
-  SessionPersistenceSnapshot,
-} from '@deepseek-ai/dsh-session-persistence';
+import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence';
 import { type BackendRouter, normalizeScope, scopedSessionKey } from '../backend-router.js';
 import type { SessionArchiveRecord, StorageScope } from '../types.js';
 import {
   atomicWriteFile,
+  collectAttachmentRefs,
   extractAttachmentRefsFromEvent,
   sha256Hex,
   type TypedAttachmentRef,
 } from './attachments.js';
-import type { ArchiveDestinationRouter, LocalSessionOwnership } from './transport.js';
+import {
+  type ArchiveDestinationRouter,
+  type LocalSessionOwnership,
+  raceAbort,
+  revisionsEqual,
+} from './transport.js';
 
 export interface SqlReconstructionCandidate {
   readonly header: SessionHeader;
@@ -89,17 +92,6 @@ interface SharedPrepareOutcome {
   readonly unarchivedMissingLocal?: boolean;
 }
 
-function revisionsEqual(
-  a: SessionPersistenceSnapshot['revision'],
-  b: SessionPersistenceSnapshot['revision'],
-): boolean {
-  if (a === b) return true;
-  if (a && b && typeof (a as any).equals === 'function') {
-    return Boolean((a as any).equals(b));
-  }
-  return String(a) === String(b);
-}
-
 /** Resolve an archive relative path strictly inside `persistenceRoot`, rejecting traversal. */
 function resolveInstallPath(persistenceRoot: string, relativePath: string): string {
   const absRoot = resolve(persistenceRoot);
@@ -143,36 +135,6 @@ function verifyTranscriptMatchesSeed(
     }
   }
   return null;
-}
-
-function collectAttachmentRefs(events: readonly SessionEvent[]): TypedAttachmentRef[] {
-  const refs: TypedAttachmentRef[] = [];
-  const seen = new Set<string>();
-  for (const event of events) {
-    for (const item of extractAttachmentRefsFromEvent(event)) {
-      const key = `${item.kind}:${item.ref.attachmentId}`;
-      if (!seen.has(key)) {
-        seen.add(key);
-        refs.push(item);
-      }
-    }
-  }
-  return refs;
-}
-
-async function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return promise;
-  signal.throwIfAborted();
-  let onAbort: (() => void) | undefined;
-  const aborted = new Promise<never>((_resolve, reject) => {
-    onAbort = () => reject(signal.reason ?? new Error('Aborted'));
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-  try {
-    return await Promise.race([promise, aborted]);
-  } finally {
-    if (onAbort) signal.removeEventListener('abort', onAbort);
-  }
 }
 
 export class SessionPreparer {

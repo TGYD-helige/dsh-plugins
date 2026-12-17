@@ -330,3 +330,28 @@ export class ArchiveDestinationRouter {
     }
   }
 }
+
+/** Compare opaque DSH persistence revision tokens safely. */
+export function revisionsEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a && b && typeof (a as { equals?: (other: unknown) => boolean }).equals === 'function') {
+    return Boolean((a as { equals: (other: unknown) => boolean }).equals(b));
+  }
+  return String(a) === String(b);
+}
+
+/** Race a shared operation promise against one caller's optional AbortSignal without cancelling the shared work. */
+export async function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  signal.throwIfAborted();
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(signal.reason ?? new Error('Aborted'));
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([promise, aborted]);
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+  }
+}
