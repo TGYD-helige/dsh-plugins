@@ -616,9 +616,15 @@ export class AttachmentSyncManager {
         throw new Error(`Attachment SHA-256 mismatch for '${id}'`);
       }
 
-      // Pin this logical destination BEFORE sending any bytes so concurrent session syncs
-      // or retries cannot split this attachment onto another destination mid-flight or after failure.
-      if (!this.pinnedDestinations.has(errKey)) {
+      // Synchronously verify-and-pin BEFORE sending any bytes (no `await` between check and set)
+      // so concurrent session syncs or retries cannot split this attachment across destinations.
+      const existingPin = this.pinnedDestinations.get(errKey);
+      if (existingPin && existingPin !== destination.destinationId && !manifestByKey.has(seenKey)) {
+        throw new Error(
+          `Archive destination mismatch for attachment '${id}': expected '${existingPin}', got '${destination.destinationId}'`,
+        );
+      }
+      if (!existingPin) {
         this.pinnedDestinations.set(errKey, destination.destinationId);
       }
       const existingCheck = await verifyStoredObjectChecksum(destination.transport, {
