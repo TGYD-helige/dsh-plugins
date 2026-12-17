@@ -1140,10 +1140,7 @@ async function backendOnlyLeg(dbProvider) {
     );
 
     const p1Events = session1.snapshotEvents();
-    const h1 = await p1.persistence.create(session1.header);
-    await h1.append(p1Events);
-    await h1.flush();
-    await h1.close();
+    await p1.persistence.flush(sessId);
     await p1.ctx.events.parallel('session/flush', session1);
 
     const sync1 = await p1.service.requestSync(sessId, { localScopeVerified: true });
@@ -1213,11 +1210,10 @@ async function backendOnlyLeg(dbProvider) {
       `Process 2 attachment restore hash mismatch: ${JSON.stringify(restoredAtt)}`,
     );
 
-    const session2 = Session.fromData(
-      await p2.ctx.sessionData.open(readH2.header, restored2.events),
-      { mode: 'resume' },
-    );
-    const evU3 = await appendAndEmit(
+    const session2 = Session.fromData(await p2.ctx.sessionData.open(sessId, { mode: 'write' }), {
+      mode: 'resume',
+    });
+    await appendAndEmit(
       p2,
       session2,
       'user/message',
@@ -1229,10 +1225,7 @@ async function backendOnlyLeg(dbProvider) {
       },
       { surfaceOp: 'append' },
     );
-    const writeH2 = await p2.persistence.open(sessId, 'write');
-    await writeH2.append([evU3]);
-    await writeH2.flush();
-    await writeH2.close();
+    await p2.persistence.flush(sessId);
     await p2.ctx.events.parallel('session/flush', session2);
 
     const sync2 = await p2.service.requestSync(sessId, { localScopeVerified: true });
