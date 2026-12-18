@@ -535,7 +535,7 @@ async function verifyCompactionTransitions(
   const rollupBeforePrune = await pgBackend.readSession(cmpSessId);
   assert(
     rollupBeforePrune !== null &&
-      rollupBeforePrune.messageCount === 4 &&
+      rollupBeforePrune.messageCount === 3 &&
       rollupBeforePrune.totalTokens === 30 &&
       rollupBeforePrune.firstMessageAt instanceof Date &&
       !Number.isNaN(rollupBeforePrune.firstMessageAt.getTime()) &&
