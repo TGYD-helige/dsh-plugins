@@ -174,7 +174,7 @@ export async function runDynamicMultiDbLeg() {
     });
     apply(dynCtx, {
       enabled: true,
-      database: { enabled: false, provider: 'sqlite', url: '' },
+      database: { enabled: true, provider: 'sqlite', url: '' },
       archive: { enabled: false },
     });
     const dynService = dynCtx.get('dshStorage');
