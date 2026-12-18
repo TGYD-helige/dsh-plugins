@@ -418,6 +418,23 @@ jobs:
             ln -sfn "$RUNNER_TEMP/s3-sdk/node_modules/@aws-sdk" packages/dsh-storage/node_modules/@aws-sdk
           }
           case "${{ matrix.provider }}" in
+            dynamic)
+              docker run -d --name ci-mysql -p 3306:3306 -e MYSQL_ROOT_PASSWORD='Dsh_ci_Passw0rd' -e MYSQL_DATABASE=dsh mysql:8.4
+              docker run -d --name ci-pg -p 5432:5432 -e POSTGRES_PASSWORD='Dsh_ci_Passw0rd' -e POSTGRES_DB=dsh postgres:16-alpine
+              docker run -d --name ci-s3 -p 9000:9000 \
+                -e RUSTFS_ACCESS_KEY=dsh-ci-key \
+                -e RUSTFS_SECRET_KEY=dsh-ci-secret \
+                -e RUSTFS_ADDRESS=:9000 \
+                rustfs/rustfs:latest /data
+              {
+                echo "DSH_DB_URL=file:$RUNNER_TEMP/dsh-storage-dynamic.db"
+                echo 'DSH_MYSQL_URL=mysql://root:Dsh_ci_Passw0rd@127.0.0.1:3306/dsh'
+                echo 'DSH_PG_URL=postgresql://postgres:Dsh_ci_Passw0rd@127.0.0.1:5432/dsh'
+              } >> "$GITHUB_ENV"
+              until docker exec ci-mysql mysql -uroot -pDsh_ci_Passw0rd -e 'SELECT 1' >/dev/null 2>&1; do sleep 2; done
+              until docker exec ci-pg pg_isready -U postgres >/dev/null 2>&1; do sleep 2; done
+              setup_s3_ci http://127.0.0.1:9000
+              ;;
             sqlite)
               echo "DSH_DB_URL=file:$RUNNER_TEMP/dsh-storage-projection.db" >> "$GITHUB_ENV"
               if [ "${{ matrix.package }}" = "dsh-storage" ]; then
