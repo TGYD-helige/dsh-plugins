@@ -188,6 +188,13 @@ async function verifyDynamicRouting(mods, { sqliteBackend, mysqlBackend, pgBacke
     await dynCtx.events.parallel('session/flush', sess);
     dynCtx.events.emit('session/disposed', sess);
   }
+  // Verify every lease was released during normal operation, before dispose() runs router.shutdown().
+  for (const scope of backendsByScope.keys()) {
+    assert(
+      (leaseCounts.get(scope) ?? 0) >= 1 && leaseCounts.get(scope) === releaseCounts.get(scope),
+      `${scope} lease/release mismatch before dispose: leased=${leaseCounts.get(scope)} released=${releaseCounts.get(scope)}`,
+    );
+  }
   await dynCtx.fiber.dispose();
 
   const allSessionIds = [...backendsByScope.values()].map((e) => e.sessionId);
@@ -210,10 +217,6 @@ async function verifyDynamicRouting(mods, { sqliteBackend, mysqlBackend, pgBacke
     assert(
       rollup?.messageCount === 1,
       `${scope} expected messageCount=1, got ${rollup?.messageCount}`,
-    );
-    assert(
-      (leaseCounts.get(scope) ?? 0) >= 1 && leaseCounts.get(scope) === releaseCounts.get(scope),
-      `${scope} lease/release mismatch: leased=${leaseCounts.get(scope)} released=${releaseCounts.get(scope)}`,
     );
   }
   console.log('Scenario 1 passed: dynamic routing across SQLite, MySQL, and PostgreSQL');
@@ -530,6 +533,17 @@ async function verifyCompactionTransitions(
     `Phase B sync failed: ${JSON.stringify(syncB)}`,
   );
   const rollupBeforePrune = await pgBackend.readSession(cmpSessId);
+  assert(
+    rollupBeforePrune !== null &&
+      rollupBeforePrune.messageCount === 4 &&
+      rollupBeforePrune.totalTokens === 30 &&
+      rollupBeforePrune.firstMessageAt instanceof Date &&
+      !Number.isNaN(rollupBeforePrune.firstMessageAt.getTime()) &&
+      rollupBeforePrune.lastMessageAt instanceof Date &&
+      !Number.isNaN(rollupBeforePrune.lastMessageAt.getTime()) &&
+      rollupBeforePrune.lastMessageAt.getTime() >= rollupBeforePrune.firstMessageAt.getTime(),
+    `Phase B rollup mismatch before pruning: ${JSON.stringify(rollupBeforePrune)}`,
+  );
   await cmpSession.data.close();
   await cmp.ctx.fiber.dispose();
 
@@ -588,11 +602,13 @@ async function verifyCompactionTransitions(
   );
   const rollupAfterPrune = await pgBackend.readSession(cmpSessId);
   assert(
-    rollupAfterPrune?.messageCount === rollupBeforePrune?.messageCount &&
-      rollupAfterPrune?.totalTokens === rollupBeforePrune?.totalTokens &&
-      rollupAfterPrune?.firstMessageAt?.getTime() ===
-        rollupBeforePrune?.firstMessageAt?.getTime() &&
-      rollupAfterPrune?.lastMessageAt?.getTime() === rollupBeforePrune?.lastMessageAt?.getTime(),
+    rollupAfterPrune !== null &&
+      rollupAfterPrune.messageCount === rollupBeforePrune.messageCount &&
+      rollupAfterPrune.totalTokens === rollupBeforePrune.totalTokens &&
+      rollupAfterPrune.firstMessageAt instanceof Date &&
+      rollupAfterPrune.firstMessageAt.getTime() === rollupBeforePrune.firstMessageAt.getTime() &&
+      rollupAfterPrune.lastMessageAt instanceof Date &&
+      rollupAfterPrune.lastMessageAt.getTime() === rollupBeforePrune.lastMessageAt.getTime(),
     `Phase C lifetime rollup drifted after pruning: before=${JSON.stringify(rollupBeforePrune)} after=${JSON.stringify(rollupAfterPrune)}`,
   );
   const manifestC = await pgBackend.readArchive('', cmpSessId);
