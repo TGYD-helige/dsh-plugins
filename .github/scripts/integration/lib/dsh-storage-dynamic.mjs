@@ -162,15 +162,36 @@ export async function runDynamicMultiDbLeg() {
 
   try {
     // =========================================================================
-    // 1. PR 1 dynamic database routing: 3 sessions -> SQLite / MySQL / PostgreSQL
+    // 1. PR 1 dynamic database routing: 3 distinct sessions -> SQLite / MySQL / PostgreSQL
     // =========================================================================
     const backendsByScope = new Map([
       [
         'scope-sqlite',
-        { backend: sqliteBackend, targetId: 'db-sqlite', text: 'sqlite-only-payload' },
+        {
+          sessionId: 'sess-dyn-sqlite',
+          backend: sqliteBackend,
+          targetId: 'db-sqlite',
+          text: 'sqlite-only-payload',
+        },
       ],
-      ['scope-mysql', { backend: mysqlBackend, targetId: 'db-mysql', text: 'mysql-only-payload' }],
-      ['scope-pg', { backend: pgBackend, targetId: 'db-pg', text: 'pg-only-payload' }],
+      [
+        'scope-mysql',
+        {
+          sessionId: 'sess-dyn-mysql',
+          backend: mysqlBackend,
+          targetId: 'db-mysql',
+          text: 'mysql-only-payload',
+        },
+      ],
+      [
+        'scope-pg',
+        {
+          sessionId: 'sess-dyn-pg',
+          backend: pgBackend,
+          targetId: 'db-pg',
+          text: 'pg-only-payload',
+        },
+      ],
     ]);
     const leaseCounts = new Map();
     const releaseCounts = new Map();
@@ -197,11 +218,9 @@ export async function runDynamicMultiDbLeg() {
     });
     const dynService = dynCtx.get('dshStorage');
 
-    // Use the exact same sessionId & messageId across all 3 scopes to verify tenant isolation.
-    const sharedSessionId = 'shared-dyn-sess';
     const liveSessions = [];
     for (const [scope, entry] of backendsByScope) {
-      const sess = { id: sharedSessionId };
+      const sess = { id: entry.sessionId };
       dynService.bindSession(sess, scope);
       liveSessions.push(sess);
       await dynCtx.events.parallel('session/event', sess, {
@@ -209,7 +228,7 @@ export async function runDynamicMultiDbLeg() {
         seq: 1,
         time: 1700001000000,
         data: {
-          id: 'shared-msg-1',
+          id: `msg-${entry.sessionId}`,
           role: 'user',
           content: [{ type: 'text', text: entry.text }],
           source: { kind: 'user' },
@@ -236,15 +255,21 @@ export async function runDynamicMultiDbLeg() {
     }
     await dynCtx.fiber.dispose();
 
+    const allDynamicSessionIds = [...backendsByScope.values()].map((e) => e.sessionId);
     for (const [scope, entry] of backendsByScope) {
-      const rows = await readSessionMessages(entry.backend, sharedSessionId);
+      const rows = await readSessionMessages(entry.backend, entry.sessionId);
       assert(
         rows.length === 1 && rows[0].content === entry.text,
-        `${scope} expected 1 isolated message '${entry.text}', got ${JSON.stringify(rows)}`,
+        `${scope} expected 1 message '${entry.text}' for ${entry.sessionId}, got ${JSON.stringify(rows)}`,
       );
+      for (const otherId of allDynamicSessionIds) {
+        if (otherId === entry.sessionId) continue;
+        const leaked = await readSessionMessages(entry.backend, otherId);
+        assert(leaked.length === 0, `${scope} unexpectedly received rows from ${otherId}`);
+      }
       const unboundRows = await readSessionMessages(entry.backend, 'unbound-dyn-sess');
       assert(unboundRows.length === 0, `${scope} unexpectedly wrote unbound session`);
-      const rollup = await entry.backend.readSession(sharedSessionId);
+      const rollup = await entry.backend.readSession(entry.sessionId);
       assert(
         rollup?.messageCount === 1,
         `${scope} expected messageCount=1, got ${rollup?.messageCount}`,
