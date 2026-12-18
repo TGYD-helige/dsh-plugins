@@ -85,6 +85,24 @@ async function emitEvent(ctx, session, type, data, opts) {
   return ev;
 }
 
+async function readSessionMessages(backend, sessionId) {
+  const rows = await backend.client().aiMessage.findMany({
+    where: { sessionId, deletedAt: null },
+    orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+  });
+  return rows.map((row) => {
+    const metadata =
+      typeof row.metadata === 'string' ? JSON.parse(row.metadata) : (row.metadata ?? {});
+    const toolCalls = typeof row.toolCalls === 'string' ? JSON.parse(row.toolCalls) : row.toolCalls;
+    return {
+      ...row,
+      logicalId: metadata?.id ?? row.id,
+      metadata,
+      toolCalls,
+    };
+  });
+}
+
 export async function runDynamicMultiDbLeg() {
   const sqliteUrl = process.env.DSH_DB_URL;
   const mysqlUrl = process.env.DSH_MYSQL_URL;
@@ -219,12 +237,12 @@ export async function runDynamicMultiDbLeg() {
     await dynCtx.fiber.dispose();
 
     for (const [scope, entry] of backendsByScope) {
-      const rows = await entry.backend.readMessages(sharedSessionId);
+      const rows = await readSessionMessages(entry.backend, sharedSessionId);
       assert(
         rows.length === 1 && rows[0].content === entry.text,
         `${scope} expected 1 isolated message '${entry.text}', got ${JSON.stringify(rows)}`,
       );
-      const unboundRows = await entry.backend.readMessages('unbound-dyn-sess');
+      const unboundRows = await readSessionMessages(entry.backend, 'unbound-dyn-sess');
       assert(unboundRows.length === 0, `${scope} unexpectedly wrote unbound session`);
       const rollup = await entry.backend.readSession(sharedSessionId);
       assert(
@@ -383,9 +401,9 @@ export async function runDynamicMultiDbLeg() {
       onHead.ContentLength === onManifest.sizeBytes,
       'RustFS object size mismatch for archive=true',
     );
-    const onSqlRows = await sqliteBackend.readMessages(onSessId);
+    const onSqlRows = await readSessionMessages(sqliteBackend, onSessId);
     assert(
-      onSqlRows.length === 1 && onSqlRows[0].id === 'on-u1',
+      onSqlRows.length === 1 && onSqlRows[0].logicalId === 'on-u1',
       'SQL row should stay intact when pruning is off',
     );
     console.log('Scenario 2 passed: archive.enabled false vs true');
@@ -505,17 +523,17 @@ export async function runDynamicMultiDbLeg() {
       `Phase A sync failed: ${JSON.stringify(syncA)}`,
     );
 
-    const sqlPhaseA = await pgBackend.readMessages(cmpSessId);
+    const sqlPhaseA = await readSessionMessages(pgBackend, cmpSessId);
     assert(
-      sqlPhaseA.some((r) => r.id === 'cmp-u1') &&
+      sqlPhaseA.some((r) => r.logicalId === 'cmp-u1') &&
         sqlPhaseA.some(
           (r) =>
-            r.id === 'cmp-a1' &&
+            r.logicalId === 'cmp-a1' &&
             Array.isArray(r.toolCalls) &&
             JSON.stringify(r.toolCalls[0]?.result).includes('pg-tool-result-ok'),
         ) &&
         !sqlPhaseA.some((r) => r.type === 'utility_compressor'),
-      `Phase A SQL mismatch: ${JSON.stringify(sqlPhaseA.map((r) => ({ id: r.id, type: r.type })))}`,
+      `Phase A SQL mismatch: ${JSON.stringify(sqlPhaseA.map((r) => ({ id: r.logicalId, type: r.type })))}`,
     );
     const manifestA = await pgBackend.readArchive('', cmpSessId);
     assert(
@@ -563,15 +581,15 @@ export async function runDynamicMultiDbLeg() {
     await cmpSession.data.close();
     await cmpCtx.fiber.dispose();
 
-    const sqlPhaseB = await pgBackend.readMessages(cmpSessId);
+    const sqlPhaseB = await readSessionMessages(pgBackend, cmpSessId);
     assert(
-      sqlPhaseB.some((r) => r.id === 'cmp-u1') &&
-        sqlPhaseB.some((r) => r.id === 'cmp-a1') &&
+      sqlPhaseB.some((r) => r.logicalId === 'cmp-u1') &&
+        sqlPhaseB.some((r) => r.logicalId === 'cmp-a1') &&
         sqlPhaseB.some(
           (r) => r.type === 'utility_compressor' && JSON.parse(r.content).length > 0,
         ) &&
-        sqlPhaseB.some((r) => r.id === 'cmp-u2'),
-      `Phase B SQL mismatch: ${JSON.stringify(sqlPhaseB.map((r) => ({ id: r.id, type: r.type })))}`,
+        sqlPhaseB.some((r) => r.logicalId === 'cmp-u2'),
+      `Phase B SQL mismatch: ${JSON.stringify(sqlPhaseB.map((r) => ({ id: r.logicalId, type: r.type })))}`,
     );
     const manifestB = await pgBackend.readArchive('', cmpSessId);
     assert(
@@ -610,13 +628,13 @@ export async function runDynamicMultiDbLeg() {
     await pruneCtx.get('dshStorage').drainArchive();
     await pruneCtx.fiber.dispose();
 
-    const sqlPhaseC = await pgBackend.readMessages(cmpSessId);
+    const sqlPhaseC = await readSessionMessages(pgBackend, cmpSessId);
     assert(
-      !sqlPhaseC.some((r) => r.id === 'cmp-u1') &&
-        !sqlPhaseC.some((r) => r.id === 'cmp-a1') &&
+      !sqlPhaseC.some((r) => r.logicalId === 'cmp-u1') &&
+        !sqlPhaseC.some((r) => r.logicalId === 'cmp-a1') &&
         sqlPhaseC.some((r) => r.type === 'utility_compressor') &&
-        sqlPhaseC.some((r) => r.id === 'cmp-u2'),
-      `Phase C SQL after pruning mismatch: ${JSON.stringify(sqlPhaseC.map((r) => ({ id: r.id, type: r.type })))}`,
+        sqlPhaseC.some((r) => r.logicalId === 'cmp-u2'),
+      `Phase C SQL after pruning mismatch: ${JSON.stringify(sqlPhaseC.map((r) => ({ id: r.logicalId, type: r.type })))}`,
     );
     const rollupAfterPrune = await pgBackend.readSession(cmpSessId);
     assert(
