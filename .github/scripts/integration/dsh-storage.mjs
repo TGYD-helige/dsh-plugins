@@ -44,6 +44,11 @@ if (process.env.DSH_SIGKILL_PHASE) {
   await runSigkillChildPhase(process.env.DSH_SIGKILL_PHASE);
   process.exit(0);
 }
+if (provider === 'dynamic') {
+  const { runDynamicMultiDbLeg } = await import('./lib/dsh-storage-dynamic.mjs');
+  await runDynamicMultiDbLeg();
+  process.exit(0);
+}
 if (process.env.DSH_DB_URL) {
   await backendOnlyLeg(provider);
   process.exit(0);
