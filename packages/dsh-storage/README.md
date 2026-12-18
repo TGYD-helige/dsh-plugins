@@ -10,7 +10,7 @@ Use it when a dsh profile needs durable, queryable session data in an existing r
 
 The default mirror records child discovery entries in the parent’s `ai_chat_histories.metadata` under `dsh-storage:catalog`. Child rows retain `dsh-storage:parentSessionId` and the display fields of `dsh-storage:descriptor`. The descriptor omits agent options and cannot authorize continuation.
 
-Hosts using DSH `0.2.2-rc.5+` (tested `0.3.0-rc.2`) can mount `@amaster.ai/dsh-storage/persistence` in place of `@deepseek-ai/dsh-session-persistence-jsonl` with the same root and compression settings. Install the matching DSH session persistence and JSONL peers. Keep the mirror enabled for SQL writes.
+Hosts using DSH `0.2.2-rc.5+` (tested `0.3.0-rc.4`) can mount `@amaster.ai/dsh-storage/persistence` in place of `@deepseek-ai/dsh-session-persistence-jsonl` with the same root and compression settings. Install the matching DSH session persistence and JSONL peers. Keep the mirror enabled for SQL writes.
 
 After authorizing a session, supply a reader that returns its validated header and contiguous events from sequence zero, or `undefined` for a missing record.
 

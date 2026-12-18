@@ -40,23 +40,23 @@ This is an early dsh-preview ecosystem. The plugin shapes, config schemas, and s
 
 | @amaster.ai/dsh-* | dsh | cordis | @a2a-js/sdk (dsh-a2a) |
 | --- | --- | --- | --- |
-| 0.1.x | `0.1.5-rc.1+` (min, `*` peer) / `0.3.0-rc.2` (tested) | `^4.0.1` (tested `4.2.0`) | `^1.1.0` (A2A 1.0 + v0.3 compat) |
+| 0.1.x | `0.1.5-rc.1+` (min, `*` peer) / `0.3.0-rc.4` (tested) | `^4.0.1` (tested `4.2.1`) | `^1.1.0` (A2A 1.0 + v0.3 compat) |
 
 dsh is in developer preview and **will** break compatibility between releases. All `@deepseek-ai/dsh-*` peer dependencies use `*` so neither pnpm nor npm blocks installs when dsh moves to a new prerelease line (npm rejects prerelease versions against non-`*` ranges unless the exact release tuple is named). Minimum compatible and tested dsh versions are recorded in this matrix instead.
 
-`dsh-a2a` inbox execution additionally tests the unmodified official DSH `0.3.0-rc.2` npm runtime. It requires `@deepseek-ai/dsh-agent` `0.2.2-rc.1+` for initial model selection through agent options and the scoped model-switch notice hook. Queueing uses `Agent.send`; no core patch is required.
+`dsh-a2a` inbox execution additionally tests the unmodified official DSH `0.3.0-rc.4` npm runtime. It requires `@deepseek-ai/dsh-agent` `0.2.2-rc.1+` for initial model selection through agent options and the scoped model-switch notice hook. Queueing uses `Agent.send`; no core patch is required.
 
-`dsh-a2a`'s optional Goal integration requires `@deepseek-ai/dsh-goal` `0.2.0-rc.2+` and preserves official Goal round validation (tested with the Goal service and round driver at `0.3.0-rc.2`).
+`dsh-a2a`'s optional Goal integration requires `@deepseek-ai/dsh-goal` `0.2.0-rc.2+` and preserves official Goal round validation (tested with the Goal service and round driver at `0.3.0-rc.4`).
 
-`dsh-a2a`'s approval bridge optionally uses `@deepseek-ai/dsh-user-approval` `0.1.6-alpha.2+` (tested at `0.3.0-rc.2`).
+`dsh-a2a`'s approval bridge optionally uses `@deepseek-ai/dsh-user-approval` `0.1.6-alpha.2+` (tested at `0.3.0-rc.4`).
 
 `dsh-a2a` requires `@deepseek-ai/dsh-session` `0.2.1-rc.5+` for the owner-scoped `SessionStore.flush` durability barrier used by native inbox operations and checkpointed invalidations. Optional subagent streaming also consumes the session lifecycle offset to distinguish new children from restored sessions.
 
-`dsh-langfuse`'s optional image display uses `@deepseek-ai/dsh-attachment` `0.2.0-rc.1+` (tested at `0.3.0-rc.2`); metadata-only tracing does not require an attachment backend.
+`dsh-langfuse`'s optional image display uses `@deepseek-ai/dsh-attachment` `0.2.0-rc.1+` (tested at `0.3.0-rc.4`); metadata-only tracing does not require an attachment backend.
 
-`dsh-subagent-filesystem` requires `@deepseek-ai/dsh-subagent` `0.2.2-rc.2+` (tested at `0.3.0-rc.2`) and the native in-process `spawn` provider. It supports foreground reports and continuable background children; Markdown definitions cannot override models, tools, or permissions.
+`dsh-subagent-filesystem` requires `@deepseek-ai/dsh-subagent` `0.2.2-rc.2+` (tested at `0.3.0-rc.4`) and the native in-process `spawn` provider. It supports foreground reports and continuable background children; Markdown definitions cannot override models, tools, or permissions.
 
-`dsh-telemetry` tests the same dsh `0.3.0-rc.2` collector with OTel API `1.9.1`, SDK/resources `2.10.0`, and OTLP/HTTP protobuf exporter `0.221.0`. It needs no Langfuse SDK. See its README for backend server/version limits, project configuration and migration; enable one collector per profile.
+`dsh-telemetry` tests the same dsh `0.3.0-rc.4` collector with OTel API `1.9.1`, SDK/resources `2.10.0`, and OTLP/HTTP protobuf exporter `0.221.0`. It needs no Langfuse SDK. See its README for backend server/version limits, project configuration and migration; enable one collector per profile.
 
 Starting with dsh `0.2.2-rc.5`, the default profiles route web searches for DeepSeek models through a separate Messages endpoint. If you use a custom model gateway, set `DSH_WEB_SEARCH_PROVIDER=deepseek-search-api` to retain the previous routing, or configure `web-search-deepseek.baseURL` explicitly before enabling Messages search with your gateway credentials. See the [upstream migration guide](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/docs/upgrade-guide/v0.2.2-rc.4/web-search-deepseek-model-default/guide.md).
 
@@ -150,7 +150,7 @@ The logical message id rides in `metadata.id`; message rows use a deterministic 
 
 Task updates use standard A2A streaming/subscriptions, snapshots, and optional [official SDK Push Notifications](packages/dsh-a2a/README.md#standard-a2a-notifications). Enable `pushNotifications: true` to let clients register standard task webhooks.
 
-**Native inbox mode is opt-in and uses the official DSH APIs**; it is tested with the unmodified `0.3.0-rc.2` npm runtime. See [native inbox execution](packages/dsh-a2a/README.md#native-inbox-execution) for queueing, steering, pause/recovery semantics and the runtime integration checks.
+**Native inbox mode is opt-in and uses the official DSH APIs**; it is tested with the unmodified `0.3.0-rc.4` npm runtime. See [native inbox execution](packages/dsh-a2a/README.md#native-inbox-execution) for queueing, steering, pause/recovery semantics and the runtime integration checks.
 
 Opt into `inbox: { enabled: true, shutdown: retain-pending }` to retain unclaimed A2A steering and future turns across graceful host restarts. Retain both the session persistence and TaskStore storage; hosts still discover and wake eligible work. Explicit cancellation and context clearing remain terminal. See [the shutdown contract](packages/dsh-a2a/README.md#graceful-host-shutdown).
 
