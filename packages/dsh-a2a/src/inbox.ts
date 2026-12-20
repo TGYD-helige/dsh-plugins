@@ -21,6 +21,7 @@ import type { A2aBridge, TaskEntry } from './bridge.js';
 import { InboxChanges } from './inbox-changes.js';
 import type { A2aTurnContext } from './index.js';
 import type { A2aServer } from './server.js';
+import { coalesceStreamUpdates } from './stream-update-coalescer.js';
 import {
   commitInboxInput,
   findRecoveryCandidates,
@@ -258,6 +259,7 @@ export class NativeInbox implements A2aInbox {
     private readonly store: ManagedTaskStore,
     private readonly retainPending = false,
     notifications = false,
+    private readonly streamUpdateIntervalMs = 0,
   ) {
     this.changes = new InboxChanges(
       ctx,
@@ -1684,7 +1686,10 @@ export class NativeInbox implements A2aInbox {
     for (const message of committed) commitInboxInput(snapshot.history, message);
 
     if (!this.server) throw new Error('A2A task recovery requires the running server.');
-    const bus = this.server.restoreTask(snapshot, context);
+    const bus = coalesceStreamUpdates(
+      this.server.restoreTask(snapshot, context),
+      this.streamUpdateIntervalMs,
+    );
     const restored = this.task(snapshot, bus, context);
     run.tasks.set(snapshot.id, restored);
     void restored.done.finally(() => bus.finished());

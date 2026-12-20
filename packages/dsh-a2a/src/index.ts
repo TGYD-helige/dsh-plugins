@@ -295,6 +295,7 @@ function startPlugin(
           store,
           config.inbox.shutdown === 'retain-pending',
           config.inbox.notifications,
+          config.streamUpdateIntervalMs ?? 0,
         )
       : undefined;
     await store.init?.();

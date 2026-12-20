@@ -80,7 +80,12 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-function harness(seed: SessionEvent[] = [], store = new MemoryTaskStore(), retainPending = false) {
+function harness(
+  seed: SessionEvent[] = [],
+  store = new MemoryTaskStore(),
+  retainPending = false,
+  streamUpdateIntervalMs = 0,
+) {
   const ctx = new Context();
   contexts.push(ctx);
   const log = structuredClone(seed);
@@ -268,8 +273,8 @@ function harness(seed: SessionEvent[] = [], store = new MemoryTaskStore(), retai
     resume: async () => handle,
   } as never);
   const bridge = new A2aBridge(ctx, { cwd: '/tmp' });
-  const native = new NativeInbox(ctx, bridge, store, retainPending);
-  const executor = new DshAgentExecutor(bridge);
+  const native = new NativeInbox(ctx, bridge, store, retainPending, false, streamUpdateIntervalMs);
+  const executor = new DshAgentExecutor(bridge, undefined, streamUpdateIntervalMs);
   const send = (
     id: string,
     options: { parked?: boolean; taskId?: string; target?: string } = {},
@@ -568,6 +573,52 @@ describe('native A2A inbox', () => {
     restored.agent.drive();
     await restored.agent.whenIdle();
     expect(restored.consumed).toHaveLength(1);
+  });
+
+  it('coalesces streamed deltas for a task restored into the native inbox', async () => {
+    const store = new MemoryTaskStore();
+    const first = harness([], store, true);
+    const request = first.send('one', { parked: true });
+    await vi.waitFor(() => expect(first.agent.inbox.nextTurn).toHaveLength(1));
+    await first.native.shutdown();
+    await request.execution;
+
+    const restored = harness(structuredClone(first.log), store, true, 20);
+    await restored.start();
+    await restored.native.resolve('context');
+
+    const internals = restored.native as unknown as {
+      contexts: Map<
+        string,
+        {
+          tasks: Map<
+            string,
+            { bus: { on(name: 'event', listener: (event: Record<string, any>) => void): void } }
+          >;
+        }
+      >;
+    };
+    const task = internals.contexts.get('context')!.tasks.get('task-one')!;
+    const seen: Record<string, any>[] = [];
+    task.bus.on('event', (event) => seen.push(event));
+    // Restored work becomes active when its retained input is claimed.
+    restored.ctx.emit('agent/inbox/claimed', {
+      agent: restored.agent,
+      message: restored.agent.inbox.nextTurn[0]!,
+      turn: 1,
+    } as never);
+    for (const text of ['hel', 'lo ', 'there'])
+      restored.ctx.emit('agent/assistant-stream', {
+        agent: restored.agent,
+        frame: { type: 'chunk', chunk: { type: 'text-delta', index: 0, text } },
+      } as never);
+
+    const streamedTexts = () =>
+      seen
+        .filter((event) => event.kind === 'statusUpdate')
+        .map((event) => event.data.status?.message?.parts?.[0]?.content?.value);
+    expect(streamedTexts()).toEqual([]);
+    await vi.waitFor(() => expect(streamedTexts()).toEqual(['hello there']));
   });
 
   it('resumes terminal retained input under a fresh task', async () => {
