@@ -24,6 +24,7 @@ import { AgentEvent, STATE_HEADERS_KEY } from '@a2a-js/sdk/server';
 import { AdmissionGate } from './admission.js';
 import { ApprovalReplyError } from './approval.js';
 import type { A2aBridge } from './bridge.js';
+import { coalesceStreamUpdates } from './stream-update-coalescer.js';
 import { agentTextMessage, terminalStatusUpdate } from './translator.js';
 
 export class DshAgentExecutor implements AgentExecutor {
@@ -33,9 +34,15 @@ export class DshAgentExecutor implements AgentExecutor {
   constructor(
     private readonly bridge: A2aBridge,
     private readonly suppressTask?: (taskId: string) => void,
-  ) {}
+    streamUpdateIntervalMs = 0,
+  ) {
+    this.streamUpdateIntervalMs = streamUpdateIntervalMs;
+  }
+
+  private readonly streamUpdateIntervalMs: number;
 
   async execute(requestContext: RequestContext, eventBus: ExecutionEventBus): Promise<void> {
+    eventBus = coalesceStreamUpdates(eventBus, this.streamUpdateIntervalMs);
     if (this.bridge.inbox && !this.bridge.validateApprovalMessage(requestContext.userMessage)) {
       return this.bridge.trackExecution(requestContext.contextId, () =>
         this.bridge.inbox!.execute(requestContext, eventBus),

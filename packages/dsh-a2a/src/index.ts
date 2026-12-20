@@ -143,6 +143,12 @@ export const Config = Schema.object({
     enabled: Schema.boolean().default(false),
     intervalMs: Schema.natural().min(1).max(2_147_483_647).default(15_000),
   }),
+  streamUpdateIntervalMs: Schema.natural()
+    .max(2_147_483_647)
+    .default(0)
+    .description(
+      'Minimum milliseconds between streamed text/reasoning status updates. Deltas in the interval are combined; 0 publishes every delta.',
+    ),
   /** Working directory for agents spawned by A2A tasks. Must be absolute. */
   cwd: Schema.string().default(process.cwd()),
   /**
@@ -209,6 +215,7 @@ export interface A2aPluginConfig {
   rest?: boolean;
   grpc?: { enabled: boolean; port: number; publicUrl?: string };
   heartbeat?: { enabled: boolean; intervalMs: number };
+  streamUpdateIntervalMs?: number;
   pushNotifications?: boolean;
   cwd: string;
   uploadsDir: string;
@@ -324,7 +331,11 @@ function startPlugin(
       },
     } satisfies A2aTasks);
 
-    const executor = new DshAgentExecutor(bridge, (taskId) => store.suppress(taskId));
+    const executor = new DshAgentExecutor(
+      bridge,
+      (taskId) => store.suppress(taskId),
+      config.streamUpdateIntervalMs ?? 0,
+    );
     const server = await startA2aServer({
       router,
       inbox,
