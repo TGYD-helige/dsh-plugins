@@ -1058,7 +1058,6 @@ export class NativeInbox implements A2aInbox {
     const existingIds = new Set([...destinationIds['next-step'], ...destinationIds['next-turn']]);
     type Candidate = (typeof inputs)[number];
     const byPosition = new Map<InboxTarget, Map<number, Candidate[]>>();
-    this.assertLiveEntry(run);
     for (const input of ordered) {
       const positions = byPosition.get(input.target) ?? new Map<number, Candidate[]>();
       const group = positions.get(input.position) ?? [];
@@ -1205,12 +1204,14 @@ export class NativeInbox implements A2aInbox {
             }
           }
           await this.flush(entry.handle.agent.session);
+          this.assertLiveEntry(run);
           const events = entry.handle.agent.session.snapshotEvents();
           const committed = snapshots.size
             ? this.committedInputs(run, new Set(snapshots.keys()), events)
             : new Map<string, Message[]>();
           run.canceledMessages = this.canceledMessageIds(events);
-          for (const snapshot of snapshots.values())
+          for (const snapshot of snapshots.values()) {
+            this.assertLiveEntry(run);
             await this.restoreTask(
               run,
               snapshot,
@@ -1218,6 +1219,7 @@ export class NativeInbox implements A2aInbox {
               committed.get(snapshot.id) ?? [],
               pendingByTask.get(snapshot.id)?.ids ?? new Set(),
             );
+          }
           this.assertLiveEntry(run);
           run.retained = structuredClone({
             'next-step': [...entry.handle.agent.inbox.nextStep],
@@ -2143,6 +2145,7 @@ export class NativeInbox implements A2aInbox {
       if (snapshot.history.length !== before) {
         await this.checkpoint(structuredClone(snapshot), context);
       }
+      this.assertLiveEntry(run);
 
       const raced = run.tasks.get(snapshot.id);
       if (raced) return raced;

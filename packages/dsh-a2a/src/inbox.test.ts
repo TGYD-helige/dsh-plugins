@@ -3802,93 +3802,128 @@ describe('native A2A inbox', () => {
     }
   });
 
-  it('rejects unscoped retry after failed scoped init and prevents disposed binding resurrection', async () => {
+  const parkScopedRetained = async (rpcId: number, messageId: string, text: string) => {
     const inner = new MemoryTaskStore();
-    const store1 = new SanitizedTaskStore(inner);
-    const f1 = harness([], store1, true);
-    const { port: port1 } = await f1.start();
     const scoped = new ServerCallContext({ tenant: 'tenant-a' });
-    const created = await postRpc(port1, 50, 'SendMessage', {
+    const f = harness([], new SanitizedTaskStore(inner), true);
+    const { port } = await f.start();
+    const created = await postRpc(port, rpcId, 'SendMessage', {
       tenant: 'tenant-a',
       configuration: { returnImmediately: true },
       message: {
-        messageId: 'scoped-parked-1',
+        messageId,
         contextId: 'context',
         role: 'ROLE_USER',
         metadata: { [INBOX_EXTENSION]: { wakeup: false } },
-        parts: [{ text: 'scoped-work' }],
+        parts: [{ text }],
       },
     });
     expect(created.error).toBeUndefined();
-    await f1.native.shutdown();
+    await f.native.shutdown();
+    return { inner, scoped, taskId: created.result.task.id as string };
+  };
 
-    // 1. Reject first store.list on scoped resolve; unscoped get() must be rejected (not cache empty inbox).
-    const store2 = new SanitizedTaskStore(inner);
-    const f2 = harness([], store2, true);
-    await f2.start();
-    const listSpy = vi.spyOn(store2, 'list').mockRejectedValueOnce(new Error('transient list'));
+  it('rejects unscoped retry after failed scoped init while keeping same-scope recovery working', async () => {
+    const { inner, scoped } = await parkScopedRetained(50, 'scoped-parked-1', 'scoped-work');
+    const store = new SanitizedTaskStore(inner);
+    const f = harness([], store, true);
+    await f.start();
+    const listSpy = vi.spyOn(store, 'list').mockRejectedValueOnce(new Error('transient list'));
     try {
-      await expect(f2.native.resolve('context', scoped)).rejects.toThrow('transient list');
-      await expect(f2.native.get('context')).rejects.toThrow(/different tenant or owner scope/i);
-      const agent = await f2.native.resolve('context', scoped);
+      await expect(f.native.resolve('context', scoped)).rejects.toThrow('transient list');
+      await expect(f.native.get('context')).rejects.toThrow(/different tenant or owner scope/i);
+      const agent = await f.native.resolve('context', scoped);
       expect(agent.inbox.nextTurn).toHaveLength(1);
       // Once loaded, unscoped controls work normally on the loaded run.
-      expect((await f2.native.get('context')).nextTurn).toHaveLength(1);
+      expect((await f.native.get('context')).nextTurn).toHaveLength(1);
     } finally {
       listSpy.mockRestore();
     }
+  });
 
-    // 2. Disposing the session during gated store.list must neither resurrect the disposed agent
-    //    nor consume the retained snapshot, leaving it recoverable for a fresh host.
-    const inner3 = new MemoryTaskStore();
-    const store3a = new SanitizedTaskStore(inner3);
-    const f3a = harness([], store3a, true);
-    const { port: port3a } = await f3a.start();
-    const created3 = await postRpc(port3a, 51, 'SendMessage', {
-      tenant: 'tenant-a',
-      configuration: { returnImmediately: true },
-      message: {
-        messageId: 'scoped-disposed-1',
-        contextId: 'context',
-        role: 'ROLE_USER',
-        metadata: { [INBOX_EXTENSION]: { wakeup: false } },
-        parts: [{ text: 'preserve-across-dispose' }],
-      },
-    });
-    expect(created3.error).toBeUndefined();
-    await f3a.native.shutdown();
-
-    const store3 = new SanitizedTaskStore(inner3);
-    const f3 = harness([], store3, true);
-    await f3.start();
+  it('prevents disposed binding resurrection, retained consumption, and stale snapshot publication', async () => {
+    // 1. Disposing during store.list neither populates the disposed agent nor consumes the retained snapshot.
+    const { inner: inner1, scoped } = await parkScopedRetained(
+      51,
+      'scoped-disposed-1',
+      'preserve-across-dispose',
+    );
+    const store1 = new SanitizedTaskStore(inner1);
+    const f1 = harness([], store1, true);
+    await f1.start();
     let releaseList!: () => void;
-    const realList = store3.list.bind(store3);
-    const gateSpy = vi.spyOn(store3, 'list').mockImplementationOnce(async (params, ctx) => {
+    const realList = store1.list.bind(store1);
+    const gateSpy = vi.spyOn(store1, 'list').mockImplementationOnce(async (params, ctx) => {
       await new Promise<void>((resolve) => {
         releaseList = resolve;
       });
       return realList(params, ctx);
     });
     try {
-      const resolving = f3.native.resolve('context', scoped);
+      const resolving = f1.native.resolve('context', scoped);
       await vi.waitFor(() => expect(releaseList).toBeTypeOf('function'));
-      f3.ctx.emit('session/disposed', f3.agent.session);
+      f1.ctx.emit('session/disposed', f1.agent.session);
       releaseList();
       await expect(resolving).rejects.toThrow(/disposed/i);
-      expect(f3.agent.inbox.nextTurn).toHaveLength(0);
+      expect(f1.agent.inbox.nextTurn).toHaveLength(0);
     } finally {
       gateSpy.mockRestore();
     }
 
-    // A fresh host reopening the same TaskStore with no local session still recovers the retained input.
-    const store4 = new SanitizedTaskStore(inner3);
-    const f4 = harness([], store4, true);
-    await f4.start();
-    const recovered4 = await f4.native.resolve('context', scoped);
-    expect(recovered4.inbox.nextTurn).toHaveLength(1);
-    expect(recovered4.inbox.nextTurn[0]?.content[0]).toEqual({
+    const f2 = harness([], new SanitizedTaskStore(inner1), true);
+    await f2.start();
+    const recovered = await f2.native.resolve('context', scoped);
+    expect(recovered.inbox.nextTurn).toHaveLength(1);
+    expect(recovered.inbox.nextTurn[0]?.content[0]).toEqual({
       type: 'text',
       text: 'preserve-across-dispose',
     });
+
+    // 2. Disposing during the post-recovery context flush must not run restoreTask or overwrite CANCELED.
+    const { inner: inner2, taskId } = await parkScopedRetained(
+      52,
+      'scoped-disposed-flush',
+      'preserve-canceled',
+    );
+    const store2 = new SanitizedTaskStore(inner2);
+    const f3 = harness([], store2, true);
+    await f3.start();
+    let flushCalls = 0;
+    let releaseSecondFlush!: () => void;
+    f3.ctx.on('session/flush', async () => {
+      flushCalls++;
+      if (flushCalls === 2) {
+        await new Promise<void>((resolve) => {
+          releaseSecondFlush = resolve;
+        });
+      }
+    });
+    const restoreSpy = vi.spyOn(f3.native.server!, 'restoreTask');
+    try {
+      const resolving = f3.native.resolve('context', scoped);
+      await vi.waitFor(() => expect(releaseSecondFlush).toBeTypeOf('function'));
+      f3.ctx.emit('session/disposed', f3.agent.session);
+      const current = await store2.load(taskId, scoped);
+      expect(current).toBeDefined();
+      await store2.save(
+        {
+          ...current!,
+          status: {
+            state: TaskState.TASK_STATE_CANCELED,
+            message: undefined,
+            timestamp: new Date().toISOString(),
+          },
+        },
+        scoped,
+      );
+      releaseSecondFlush();
+      await expect(resolving).rejects.toThrow(/disposed/i);
+      expect(restoreSpy).not.toHaveBeenCalled();
+      expect((await store2.load(taskId, scoped))?.status?.state).toBe(
+        TaskState.TASK_STATE_CANCELED,
+      );
+    } finally {
+      restoreSpy.mockRestore();
+    }
   });
 });
