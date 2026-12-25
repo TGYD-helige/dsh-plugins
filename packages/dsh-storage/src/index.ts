@@ -58,7 +58,15 @@ import {
   type SyncSessionOutcome,
 } from './archive/worker.js';
 import { BackendRouter, normalizeScope, scopedSessionKey } from './backend-router.js';
-import { DatabaseBackend, type DatabaseProvider } from './backends/database.js';
+import {
+  createDatabaseBackend,
+  type DatabaseBackendAdapterOptions,
+  type DatabaseBackendBaseOptions,
+  type DatabaseBackendConfig,
+  type DatabaseBackendOptions,
+  type DatabaseBackendUrlOptions,
+  type DatabaseProvider,
+} from './backends/database.js';
 import { compressionSnapshot } from './compaction.js';
 import { mergeToolResult, projectEvent, toolResultCallId, usageSampleOf } from './projector.js';
 import { SessionScopeRegistry } from './scope-registry.js';
@@ -86,6 +94,12 @@ export type {
   ArchivePluginConfig,
   CommitArchiveInput,
   CommitArchiveResult,
+  DatabaseBackendAdapterOptions,
+  DatabaseBackendBaseOptions,
+  DatabaseBackendConfig,
+  DatabaseBackendOptions,
+  DatabaseBackendUrlOptions,
+  DatabaseProvider,
   DshArchiveResolverService,
   DshStorageResolverService,
   EnsureLocalAttachmentResult,
@@ -117,6 +131,7 @@ export type {
   VerifiedCompactionCheckpoint,
   VerifiedToolResult,
 };
+export { createDatabaseBackend };
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -141,6 +156,7 @@ export const Config = Schema.object({
       'sqlite',
     ),
     url: Schema.string().role('secret').default(''),
+    legacyMessageIds: Schema.boolean().default(false),
   }),
   archive: Schema.object({
     enabled: Schema.boolean().default(false),
@@ -206,7 +222,12 @@ export const Config = Schema.object({
 
 export interface StoragePluginConfig {
   enabled: boolean;
-  database: { enabled: boolean; provider: DatabaseProvider; url: string };
+  database: {
+    enabled: boolean;
+    provider: DatabaseProvider;
+    url: string;
+    legacyMessageIds?: boolean;
+  };
   archive?: Partial<Omit<ArchivePluginConfig, 's3' | 'triggers' | 'retention'>> & {
     persistenceRoot?: string;
     s3?: Partial<S3ArchiveConfig>;
@@ -298,7 +319,7 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
   if (!config.enabled) return;
 
   const resolver = ctx.get('dshStorageResolver') as DshStorageResolverService | undefined;
-  const hasFixedDatabase = Boolean(config.database.enabled && config.database.url);
+  const hasFixedDatabase = Boolean(config.database.enabled && config.database.url.trim());
   if (!resolver && !hasFixedDatabase) return;
 
   const archiveEnabled = Boolean(config.archive?.enabled);
@@ -325,9 +346,10 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
     resolver,
     fixedBackend: resolver
       ? undefined
-      : new DatabaseBackend({
+      : createDatabaseBackend({
           provider: config.database.provider,
           url: config.database.url,
+          ...(config.database.legacyMessageIds ? { legacyMessageIds: true } : {}),
         }),
     track,
   });

@@ -1656,6 +1656,229 @@ async function backendOnlyLeg(dbProvider) {
     console.log(`${dbProvider} + S3 real SIGKILL crash-recovery (all 3 loss windows) E2E passed`);
   }
 
+  // Issue #146: verify public createDatabaseBackend, exact case-only session isolation
+  // (including MySQL/SQL Server CI collations), and opt-in legacyMessageIds writeback
+  // across backend recreation.
+  {
+    const { createDatabaseBackend } = await import(pkgUrl('lib/index.js').href);
+    const isoBackend = createDatabaseBackend({ provider: dbProvider, url });
+    await isoBackend.init();
+    try {
+      const upperSid = 'CaseIsolateA';
+      const lowerSid = 'caseisolatea';
+      const tCase = new Date(1700008000000);
+      await isoBackend.upsertEvent(
+        {
+          id: 'case-msg-1',
+          sessionId: upperSid,
+          historyId: null,
+          type: 'model',
+          content: 'upper-content',
+          toolCalls: [{ id: 'case-call-1', name: 'echo', arguments: '{}' }],
+          metadata: { id: 'case-msg-1', seq: 1 },
+          createdAt: tCase,
+        },
+        {
+          sessionId: upperSid,
+          title: 'upper-title',
+          messageCount: 1,
+          totalTokens: 11,
+          firstMessageAt: tCase,
+          lastMessageAt: tCase,
+        },
+      );
+      await isoBackend.upsertEvent(
+        {
+          id: 'case-msg-1',
+          sessionId: lowerSid,
+          historyId: null,
+          type: 'model',
+          content: 'lower-content',
+          toolCalls: [{ id: 'case-call-1', name: 'echo', arguments: '{}' }],
+          metadata: { id: 'case-msg-1', seq: 1 },
+          createdAt: tCase,
+        },
+        {
+          sessionId: lowerSid,
+          title: 'lower-title',
+          messageCount: 2,
+          totalTokens: 22,
+          firstMessageAt: tCase,
+          lastMessageAt: tCase,
+        },
+      );
+
+      const upperMsgs = await isoBackend.readMessages(upperSid, 'case-msg-1');
+      const lowerMsgs = await isoBackend.readMessages(lowerSid, 'case-msg-1');
+      assert(
+        upperMsgs.length === 1 && upperMsgs[0].content === 'upper-content',
+        `case-only upper read mismatch: ${JSON.stringify(upperMsgs)}`,
+      );
+      assert(
+        lowerMsgs.length === 1 && lowerMsgs[0].content === 'lower-content',
+        `case-only lower read mismatch: ${JSON.stringify(lowerMsgs)}`,
+      );
+
+      const upperRollup = await isoBackend.readSession(upperSid);
+      const lowerRollup = await isoBackend.readSession(lowerSid);
+      assert(
+        upperRollup?.title === 'upper-title' && upperRollup?.messageCount === 1,
+        `case-only upper rollup mismatch: ${JSON.stringify(upperRollup)}`,
+      );
+      assert(
+        lowerRollup?.title === 'lower-title' && lowerRollup?.messageCount === 2,
+        `case-only lower rollup mismatch: ${JSON.stringify(lowerRollup)}`,
+      );
+
+      const upperArchivedId = await isoBackend.archiveSession(upperSid);
+      assert(upperArchivedId, 'expected upper case-only session archive id');
+
+      // Archiving upperSid must leave lowerSid active messages and rollup untouched.
+      const lowerActive = await isoBackend.readToolCallMessages(lowerSid, 'case-call-1');
+      assert(
+        lowerActive.length === 1 &&
+          lowerActive[0].sessionId === lowerSid &&
+          lowerActive[0].historyId === null,
+        `archiving ${upperSid} affected ${lowerSid}: ${JSON.stringify(lowerActive)}`,
+      );
+      const lowerRollupAfter = await isoBackend.readSession(lowerSid);
+      assert(
+        lowerRollupAfter?.title === 'lower-title' && lowerRollupAfter?.messageCount === 2,
+        `archiving ${upperSid} altered ${lowerSid} rollup: ${JSON.stringify(lowerRollupAfter)}`,
+      );
+    } finally {
+      await isoBackend.close();
+    }
+
+    // Legacy message IDs + hashed message IDs across backend recreation.
+    const legacySid = 'legacy-e2e-sess';
+    const otherLegacySid = 'legacy-e2e-other';
+    const legacyJson = (v) => (dbProvider === 'sqlserver' ? JSON.stringify(v) : v);
+    const tLegacy = new Date(1700009000000);
+    await prisma.aiMessage.create({
+      data: {
+        id: 'legacy-e2e-m1',
+        sessionId: legacySid,
+        type: 'model',
+        content: 'legacy model call',
+        toolCalls: legacyJson([{ id: 'legacy-call-1', name: 'read', arguments: '{}' }]),
+        metadata: legacyJson({ id: 'legacy-e2e-m1', seq: 1 }),
+        createdAt: tLegacy,
+      },
+    });
+    await prisma.aiMessage.create({
+      data: {
+        id: 'legacy-other-m1',
+        sessionId: otherLegacySid,
+        type: 'model',
+        content: 'other session untouched',
+        toolCalls: legacyJson([{ id: 'other-call-1', name: 'noop', arguments: '{}' }]),
+        metadata: legacyJson({ id: 'legacy-other-m1', seq: 1 }),
+        createdAt: tLegacy,
+      },
+    });
+
+    const leg1 = createDatabaseBackend({ provider: dbProvider, url, legacyMessageIds: true });
+    await leg1.init();
+    await leg1.upsertMessage({
+      id: 'hashed-e2e-m2',
+      sessionId: legacySid,
+      historyId: null,
+      type: 'model',
+      content: 'hashed model call',
+      toolCalls: [{ id: 'hashed-call-2', name: 'calc', arguments: '{}' }],
+      metadata: { id: 'hashed-e2e-m2', seq: 2 },
+      createdAt: new Date(1700009001000),
+    });
+    await leg1.close();
+
+    const leg2 = createDatabaseBackend({ provider: dbProvider, url, legacyMessageIds: true });
+    await leg2.init();
+    try {
+      const [foundLegacy] = await leg2.readToolCallMessages(legacySid, 'legacy-call-1');
+      assert(foundLegacy?.id === 'legacy-e2e-m1', 'failed to locate seeded legacy tool call');
+      await leg2.upsertMessage({
+        ...foundLegacy,
+        toolCalls: [{ id: 'legacy-call-1', name: 'read', arguments: '{}', result: { v: 1 } }],
+      });
+      const [foundHashed] = await leg2.readMessages(legacySid, 'hashed-e2e-m2');
+      assert(foundHashed?.id === 'hashed-e2e-m2', 'failed to locate hashed tool call');
+      await leg2.upsertMessage({
+        ...foundHashed,
+        toolCalls: [{ id: 'hashed-call-2', name: 'calc', arguments: '{}', result: { sum: 10 } }],
+      });
+    } finally {
+      await leg2.close();
+    }
+
+    const leg3 = createDatabaseBackend({ provider: dbProvider, url, legacyMessageIds: true });
+    await leg3.init();
+    try {
+      const [foundLegacyAgain] = await leg3.readMessages(legacySid, 'legacy-e2e-m1');
+      assert(
+        foundLegacyAgain?.toolCalls?.[0]?.result?.v === 1,
+        'legacy writeback did not persist across backend recreation',
+      );
+      await leg3.upsertMessage({
+        ...foundLegacyAgain,
+        toolCalls: [{ id: 'legacy-call-1', name: 'read', arguments: '{}', result: { v: 2 } }],
+      });
+      const [foundHashedAgain] = await leg3.readMessages(legacySid, 'hashed-e2e-m2');
+      assert(
+        foundHashedAgain?.toolCalls?.[0]?.result?.sum === 10,
+        'hashed writeback did not persist across backend recreation',
+      );
+      await leg3.upsertMessage({
+        ...foundHashedAgain,
+        toolCalls: [{ id: 'hashed-call-2', name: 'calc', arguments: '{}', result: { sum: 42 } }],
+      });
+      await leg3.upsertMessage({
+        id: 'legacy-other-m1',
+        sessionId: legacySid,
+        historyId: null,
+        type: 'user',
+        content: 'same logical id in legacySid',
+        metadata: { id: 'legacy-other-m1', seq: 3 },
+        createdAt: new Date(1700009002000),
+      });
+    } finally {
+      await leg3.close();
+    }
+
+    const legacyRows = await prisma.aiMessage.findMany({ where: { sessionId: legacySid } });
+    assert(
+      legacyRows.length === 3,
+      `expected 3 rows in ${legacySid} (no duplicates), got ${legacyRows.length}`,
+    );
+    const updatedLegacyRow = legacyRows.find((r) => r.id.trimEnd() === 'legacy-e2e-m1');
+    const parsedCalls =
+      typeof updatedLegacyRow?.toolCalls === 'string'
+        ? JSON.parse(updatedLegacyRow.toolCalls)
+        : updatedLegacyRow?.toolCalls;
+    assert(
+      parsedCalls?.[0]?.result?.v === 2,
+      `expected in-place legacy update v=2, got ${JSON.stringify(parsedCalls)}`,
+    );
+    const updatedHashedRow = legacyRows.find((r) => {
+      const meta = typeof r.metadata === 'string' ? JSON.parse(r.metadata) : r.metadata;
+      return meta?.id === 'hashed-e2e-m2';
+    });
+    const parsedHashedCalls =
+      typeof updatedHashedRow?.toolCalls === 'string'
+        ? JSON.parse(updatedHashedRow.toolCalls)
+        : updatedHashedRow?.toolCalls;
+    assert(
+      parsedHashedCalls?.[0]?.result?.sum === 42,
+      `expected in-place hashed update sum=42, got ${JSON.stringify(parsedHashedCalls)}`,
+    );
+    const untouchedOther = await prisma.aiMessage.findFirst({ where: { id: 'legacy-other-m1' } });
+    assert(
+      untouchedOther?.sessionId === otherLegacySid &&
+        untouchedOther?.content === 'other session untouched',
+      `other session legacy row was mutated: ${JSON.stringify(untouchedOther)}`,
+    );
+  }
+
   await prisma.$disconnect();
   await backend.close();
 

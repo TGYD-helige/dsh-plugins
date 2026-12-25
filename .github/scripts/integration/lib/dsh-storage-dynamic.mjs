@@ -45,8 +45,7 @@ async function loadModules() {
   ).default;
   const jsonl = await importFromPkg('@deepseek-ai/dsh-session-persistence-jsonl');
   const { Session } = await importFromPkg('@deepseek-ai/dsh-session-store');
-  const { apply } = await import(pkgUrl('lib/index.js').href);
-  const { DatabaseBackend } = await import(pkgUrl('lib/backends/database.js').href);
+  const { apply, createDatabaseBackend } = await import(pkgUrl('lib/index.js').href);
   return {
     CreateBucketCommand,
     HeadObjectCommand,
@@ -59,7 +58,7 @@ async function loadModules() {
     jsonl,
     Session,
     apply,
-    DatabaseBackend,
+    createDatabaseBackend,
   };
 }
 
@@ -184,6 +183,24 @@ async function verifyDynamicRouting(mods, { sqliteBackend, mysqlBackend, pgBacke
     },
   );
 
+  // Also verify overlapping session and message IDs stay isolated across dynamic targets.
+  for (const [scope, entry] of backendsByScope) {
+    const overlapSess = { id: 'shared-overlap-sess' };
+    dynService.bindSession(overlapSess, scope);
+    liveSessions.push(overlapSess);
+    await dynCtx.events.parallel('session/event', overlapSess, {
+      type: 'user/message',
+      seq: 1,
+      time: 1700001000002,
+      data: {
+        id: 'shared-overlap-msg',
+        role: 'user',
+        content: [{ type: 'text', text: `overlap-${entry.text}` }],
+        source: { kind: 'user' },
+      },
+    });
+  }
+
   for (const sess of liveSessions) {
     await dynCtx.events.parallel('session/flush', sess);
     dynCtx.events.emit('session/disposed', sess);
@@ -203,6 +220,11 @@ async function verifyDynamicRouting(mods, { sqliteBackend, mysqlBackend, pgBacke
     assert(
       rows.length === 1 && rows[0].content === entry.text,
       `${scope} expected 1 message '${entry.text}' for ${entry.sessionId}, got ${JSON.stringify(rows)}`,
+    );
+    const overlapRows = await readSessionMessages(entry.backend, 'shared-overlap-sess');
+    assert(
+      overlapRows.length === 1 && overlapRows[0].content === `overlap-${entry.text}`,
+      `${scope} overlap isolation failed: ${JSON.stringify(overlapRows)}`,
     );
     for (const otherId of allSessionIds) {
       if (otherId === entry.sessionId) continue;
@@ -685,9 +707,9 @@ export async function runDynamicMultiDbLeg() {
     }
   }
 
-  const sqliteBackend = new mods.DatabaseBackend({ provider: 'sqlite', url: sqliteUrl });
-  const mysqlBackend = new mods.DatabaseBackend({ provider: 'mysql', url: mysqlUrl });
-  const pgBackend = new mods.DatabaseBackend({ provider: 'postgresql', url: pgUrl });
+  const sqliteBackend = mods.createDatabaseBackend({ provider: 'sqlite', url: sqliteUrl });
+  const mysqlBackend = mods.createDatabaseBackend({ provider: 'mysql', url: mysqlUrl });
+  const pgBackend = mods.createDatabaseBackend({ provider: 'postgresql', url: pgUrl });
   await Promise.all([sqliteBackend.init(), mysqlBackend.init(), pgBackend.init()]);
 
   try {

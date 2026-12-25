@@ -107,10 +107,23 @@ metadata to distinguish later messages in the same database second.
 
 ## Dynamic database resolution
 
-Multi-tenant hosts can route each authorized session to a different database without duplicating projection logic. Provide the optional `dshStorageResolver` Cordis service before loading `@amaster.ai/dsh-storage`, and enable the plugin without a static `database.url`:
+Multi-tenant hosts can route each authorized session to a different database without duplicating projection logic or maintaining a parallel SQL implementation. Provide the optional `dshStorageResolver` Cordis service before loading `@amaster.ai/dsh-storage`, and enable the plugin without a static `database.url`.
+
+Use `createDatabaseBackend(options)` from `@amaster.ai/dsh-storage` to construct the built-in Prisma backend (reusing the pre-generated `PrismaClient` for `mysql`, `postgresql`, `sqlite`, or `sqlserver`). Pass either a connection `url` (optional driver peers are imported lazily) or a host-configured Prisma 7 driver `adapter` (`PrismaMariaDb`, `PrismaPg`, `PrismaLibSql`, `PrismaMssql`) to enforce connection pool budgets and custom TLS/pool settings across targets:
 
 ```ts
-import type { DshStorageResolverService } from '@amaster.ai/dsh-storage';
+import {
+  createDatabaseBackend,
+  type DshStorageResolverService,
+} from '@amaster.ai/dsh-storage';
+import { PrismaPg } from '@prisma/adapter-pg';
+
+// Host constructs and initializes the backend with its own pool budget.
+const backend = createDatabaseBackend({
+  provider: 'postgresql',
+  adapter: new PrismaPg(hostPgPool), // or { provider: 'mysql', url }
+});
+await backend.init?.();
 
 ctx.provide('dshStorageResolver', {
   async leaseBackend(scope) {
@@ -122,9 +135,10 @@ ctx.provide('dshStorageResolver', {
 
 Before a live session (including a subagent child session) emits its first event, bind its opaque, stable scope via `ctx.get('dshStorage').bindSession(session, scope)` (or implement `resolveSessionScope(session)` on the resolver). Child sessions are never inferred from `parentSession` IDs alone because IDs may overlap across scopes; unresolved sessions fail closed.
 
-- **Isolation**: pending queues, rollups, tool-call caches, and tool-result batches are keyed by `(scope, sessionId)`. Two scopes with overlapping session or tool IDs never share state.
+- **Isolation**: pending queues, rollups, tool-call caches, and tool-result batches are keyed by `(scope, sessionId)`. Two scopes with overlapping session or tool IDs never share state. Database reads, rollup lookups, tool writebacks, and archival also enforce exact `session_id` identity even on case-insensitive MySQL or SQL Server collations.
 - **Fail closed**: when `dshStorageResolver` is present, unresolved scopes or failed leases are logged and skipped — writes never fall back to a static default database.
-- **Host-owned pools**: concurrent operations for the same scope coalesce onto one lease, and leases are released once pending work settles (`session/flush`, `session/disposed`, `archiveSession`, or unload). The plugin never calls `init()` or `close()` on host-leased backends.
+- **Host-owned pools & credential rotation**: concurrent operations for the same scope coalesce onto one lease, and leases are released once pending work settles (`session/flush`, `session/disposed`, `archiveSession`, or unload). Authorization, tenant routing, credential lookup, `init()`, and `close()` belong exclusively to the host — the plugin never calls `init()` or `close()` on host-leased backends. When rotating credentials, initialize a new backend for new leases and keep the retired backend open until all in-flight leases call `release()`, then call `retiredBackend.close()` (and close any host-owned underlying pool).
+- **Legacy message IDs (opt-in)**: databases containing older rows keyed by their original message ID (instead of the hashed `(sessionId, messageId)` primary key) can pass `legacyMessageIds: true` to `createDatabaseBackend(...)` (or `database.legacyMessageIds: true` in fixed config) so late tool results update the matching row in its own session in place without inserting duplicates or touching other sessions. New deployments can leave it `false` (default) for zero extra lookup overhead, or migrate historical primary keys offline.
 - **Explicit scope for non-session operations**: in dynamic mode, pass `{ scope, expectedTargetId }` to `archiveSession(sessionId, options)`. Missing scope or a mismatched logical `targetId` rejects without mutating the database.
 
 ## Verified whole-file archival (optional)

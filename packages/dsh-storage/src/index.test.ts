@@ -7,8 +7,8 @@ const backends = vi.hoisted(() => ({
   initImpl: undefined as (() => Promise<void>) | undefined,
 }));
 
-vi.mock('./backends/database.js', () => ({
-  DatabaseBackend: class {
+vi.mock('./backends/database.js', () => {
+  class MockDatabaseBackend {
     readonly name = 'database';
     init = vi.fn(() => backends.initImpl?.() ?? Promise.resolve());
     readSession = vi.fn(async () => null);
@@ -25,8 +25,12 @@ vi.mock('./backends/database.js', () => ({
     constructor(public config: unknown) {
       backends.instances.push(this);
     }
-  },
-}));
+  }
+  return {
+    DatabaseBackend: MockDatabaseBackend,
+    createDatabaseBackend: (options: unknown) => new MockDatabaseBackend(options),
+  };
+});
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 

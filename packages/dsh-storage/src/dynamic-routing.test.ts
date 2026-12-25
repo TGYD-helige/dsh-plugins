@@ -7,8 +7,8 @@ const fixedBackends = vi.hoisted(() => ({
   instances: [] as any[],
 }));
 
-vi.mock('./backends/database.js', () => ({
-  DatabaseBackend: class {
+vi.mock('./backends/database.js', () => {
+  class MockDatabaseBackend {
     readonly name = 'database';
     init = vi.fn(async () => {});
     readSession = vi.fn(async () => null);
@@ -22,8 +22,12 @@ vi.mock('./backends/database.js', () => ({
     constructor(public config: unknown) {
       fixedBackends.instances.push(this);
     }
-  },
-}));
+  }
+  return {
+    DatabaseBackend: MockDatabaseBackend,
+    createDatabaseBackend: (options: unknown) => new MockDatabaseBackend(options),
+  };
+});
 
 function createMockBackend(label: string) {
   const messages = new Map<string, MessageRow>();
@@ -805,5 +809,119 @@ describe('dsh-storage dynamic database resolution', () => {
     ctx.emit('session/event', session as any, userEvent('reauthorized', 'm3') as any);
     await ctx.parallel('session/flush', session as any);
     expect(backendA.messages.has('s-revoked\0m3')).toBe(true);
+  });
+
+  it('bounds host connections under concurrent leases, handles credential rotation mid-transaction, and closes after drain', async () => {
+    // Simulate a host pool with a strict active-lease budget across scopes and credential rotation.
+    const backendOld = createMockBackend('cred-v1');
+    const backendNew = createMockBackend('cred-v2');
+    let activeTarget = {
+      id: 'db-cred-v1',
+      backend: backendOld,
+      refs: 0,
+      retired: false,
+      closed: false,
+    };
+    const nextTarget = {
+      id: 'db-cred-v2',
+      backend: backendNew,
+      refs: 0,
+      retired: false,
+      closed: false,
+    };
+    const maxConcurrentLeases = 1;
+    let activeLeases = 0;
+    let peakLeases = 0;
+    let waitedCount = 0;
+    const waiters: Array<() => void> = [];
+
+    let releaseInFlight!: () => void;
+    const inFlightGate = new Promise<void>((resolve) => {
+      releaseInFlight = resolve;
+    });
+    const origUpsertOld = backendOld.upsertEvent.getMockImplementation()!;
+    let startedInFlight!: () => void;
+    const inFlightStarted = new Promise<void>((resolve) => {
+      startedInFlight = resolve;
+    });
+    backendOld.upsertEvent.mockImplementationOnce(async (msg, sess) => {
+      startedInFlight();
+      await inFlightGate;
+      await origUpsertOld(msg, sess);
+    });
+
+    const resolver: DshStorageResolverService = {
+      leaseBackend: vi.fn(async () => {
+        while (activeLeases >= maxConcurrentLeases) {
+          waitedCount++;
+          await new Promise<void>((resolve) => waiters.push(resolve));
+        }
+        activeLeases++;
+        peakLeases = Math.max(peakLeases, activeLeases);
+        const leasedTarget = activeTarget;
+        leasedTarget.refs++;
+        let released = false;
+        return {
+          backend: leasedTarget.backend,
+          targetId: leasedTarget.id,
+          release: async () => {
+            if (released) return;
+            released = true;
+            leasedTarget.refs--;
+            activeLeases--;
+            waiters.shift()?.();
+            if (leasedTarget.retired && leasedTarget.refs === 0 && !leasedTarget.closed) {
+              leasedTarget.closed = true;
+              await leasedTarget.backend.close();
+            }
+          },
+        } satisfies StorageBackendLease;
+      }),
+    };
+
+    ctx.provide('dshStorageResolver', resolver);
+    apply(ctx, dynamicOnlyConfig);
+    const service = ctx.get('dshStorage')!;
+
+    const s1 = { id: 's-1' };
+    const s2 = { id: 's-2' };
+    service.bindSession(s1, 'tenant-rot-a');
+    service.bindSession(s2, 'tenant-rot-b');
+
+    // Start an in-flight write on cred-v1.
+    ctx.emit('session/event', s1 as any, userEvent('before-rotation', 'm1') as any);
+    await inFlightStarted;
+
+    // Rotate credentials AND start a concurrent second-scope write while s1 holds the sole budget slot.
+    activeTarget.retired = true;
+    const retiredRef = activeTarget;
+    activeTarget = nextTarget;
+    ctx.emit('session/event', s2 as any, userEvent('after-rotation', 'm2') as any);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // s2 is queued waiting on the connection budget; retired backend stays open until s1 finishes.
+    expect(waitedCount).toBeGreaterThanOrEqual(1);
+    expect(retiredRef.closed).toBe(false);
+    expect(backendOld.close).not.toHaveBeenCalled();
+
+    // Release s1's transaction and flush both: old backend closes after s1 releases, s2 lands on cred-v2.
+    releaseInFlight();
+    await Promise.all([
+      ctx.parallel('session/flush', s1 as any),
+      ctx.parallel('session/flush', s2 as any),
+    ]);
+    expect(retiredRef.closed).toBe(true);
+    expect(backendOld.close).toHaveBeenCalledTimes(1);
+    expect(backendOld.messages.has('s-1\0m1')).toBe(true);
+    expect(backendNew.messages.has('s-2\0m2')).toBe(true);
+    expect(peakLeases).toBe(maxConcurrentLeases);
+
+    // Dispose drains cleanly without calling close() on host-owned backendNew.
+    await ctx.fiber.dispose();
+    expect(activeLeases).toBe(0);
+    expect(backendNew.close).not.toHaveBeenCalled();
+    await backendNew.close();
+    expect(backendNew.close).toHaveBeenCalledTimes(1);
   });
 });

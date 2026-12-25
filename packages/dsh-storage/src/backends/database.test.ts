@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MessageRow, SessionRow } from '../types.js';
-import { DatabaseBackend } from './database.js';
+import { createDatabaseBackend, DatabaseBackend } from './database.js';
 
 const prismaMock = vi.hoisted(() => {
   const instances: any[] = [];
@@ -9,6 +9,7 @@ const prismaMock = vi.hoisted(() => {
   class PrismaClient {
     aiMessage = {
       upsert: vi.fn(),
+      update: vi.fn(),
       findFirst: vi.fn(),
       findMany: vi.fn(),
       aggregate: vi.fn(),
@@ -1822,5 +1823,349 @@ describe('DatabaseBackend', () => {
     const prisma = prismaMock.instances[0];
     await backend.close();
     expect(prisma.$disconnect).toHaveBeenCalledTimes(1);
+  });
+
+  it('validates createDatabaseBackend options and accepts a host-managed adapter without loading driver peers', async () => {
+    expect(() => createDatabaseBackend({ provider: 'oracle' as any, url })).toThrow(/unsupported/i);
+    expect(() => createDatabaseBackend({ provider: 'sqlite', url: '   ' })).toThrow(/url/i);
+    expect(() =>
+      createDatabaseBackend({ provider: 'sqlite', url, adapter: {} as any } as any),
+    ).toThrow(/not both/i);
+    expect(() => createDatabaseBackend({ provider: 'sqlite', adapter: null as any })).toThrow(
+      /adapter/i,
+    );
+
+    const hostAdapter = { kind: 'host-pool-adapter', maxConnections: 4 };
+    const created = createDatabaseBackend({ provider: 'postgresql', adapter: hostAdapter });
+    await created.init?.();
+    await created.init?.(); // idempotent
+
+    expect(prismaMock.instances).toHaveLength(1);
+    expect(prismaMock.instances[0].options).toEqual({ adapter: hostAdapter });
+    expect(prismaMock.instances[0].$connect).toHaveBeenCalledTimes(1);
+    expect(adapterMocks.calls.pg).toHaveLength(0);
+    await created.close?.();
+    expect(prismaMock.instances[0].$disconnect).toHaveBeenCalledTimes(1);
+  });
+
+  it('coalesces concurrent init calls, disconnects orphan clients if closed mid-init, and allows re-init during close', async () => {
+    let releaseConnect!: () => void;
+    const connectGate = new Promise<void>((resolve) => {
+      releaseConnect = resolve;
+    });
+    const origLoad = (DatabaseBackend.prototype as any).loadClient;
+    try {
+      class SlowClient extends prismaMock.PrismaClient {
+        override $connect = vi.fn(async () => {
+          await connectGate;
+        });
+      }
+      vi.spyOn(DatabaseBackend.prototype as any, 'loadClient').mockResolvedValue(SlowClient);
+
+      const b1 = createDatabaseBackend(baseConfig);
+      const p1 = b1.init!();
+      const p2 = b1.init!();
+      releaseConnect();
+      await Promise.all([p1, p2]);
+      expect(prismaMock.instances).toHaveLength(1);
+      await b1.close!();
+
+      // Closing while $connect() is in flight must disconnect the client once connect settles,
+      // and a new init() started after close() must not attach to the aborted attempt.
+      let releaseSecond!: () => void;
+      let secondConnectStarted!: () => void;
+      const secondStarted = new Promise<void>((resolve) => {
+        secondConnectStarted = resolve;
+      });
+      const secondGate = new Promise<void>((resolve) => {
+        releaseSecond = resolve;
+      });
+      let connectCount = 0;
+      class SlowClient2 extends prismaMock.PrismaClient {
+        override $connect = vi.fn(async () => {
+          connectCount += 1;
+          if (connectCount === 1) {
+            secondConnectStarted();
+            await secondGate;
+          }
+        });
+      }
+      vi.spyOn(DatabaseBackend.prototype as any, 'loadClient').mockResolvedValue(SlowClient2);
+
+      const b2 = createDatabaseBackend(baseConfig);
+      const initInFlight = b2.init!();
+      await secondStarted;
+      const closePromise = b2.close!();
+      const reinitPromise = b2.init!();
+      releaseSecond();
+      await Promise.all([initInFlight, closePromise, reinitPromise]);
+
+      const abortedClient = prismaMock.instances[1];
+      const freshClient = prismaMock.instances[2];
+      expect(abortedClient.$disconnect).toHaveBeenCalledTimes(1);
+      expect(freshClient.$connect).toHaveBeenCalledTimes(1);
+      await expect(b2.readSession!('s1')).resolves.toBeNull();
+      await b2.close!();
+    } finally {
+      vi.spyOn(DatabaseBackend.prototype as any, 'loadClient').mockImplementation(origLoad);
+    }
+  });
+
+  it('isolates case-only sibling sessions on MySQL across reads, rollups, and archiveSession', async () => {
+    backend = new DatabaseBackend({ provider: 'mysql', url: 'mysql://u:p@localhost/db' });
+    await backend.init();
+    const prisma = prismaMock.instances[0];
+
+    // readMessages drops a case-only sibling row returned by a CI collation.
+    prisma.aiMessage.findMany.mockResolvedValueOnce([
+      {
+        id: createHash('sha256').update('message SessionA\0m1').digest('hex').slice(0, 36),
+        sessionId: 'sessiona',
+        historyId: null,
+        type: 'user',
+        content: 'wrong-case',
+        metadata: { id: 'm1' },
+        createdAt: new Date(1700000000000),
+      },
+    ]);
+    await expect(backend.readMessages('SessionA', 'm1')).resolves.toEqual([]);
+
+    // readSession skips case-only sibling active rollups.
+    prisma.aiChatHistory.findMany.mockResolvedValueOnce([
+      {
+        id: 'hist-lower',
+        sessionId: 'sessiona',
+        title: 'lower',
+        messageCount: 9,
+        totalTokens: 90n,
+        firstMessageAt: new Date(1700000000000),
+        lastMessageAt: new Date(1700000001000),
+        metadata: {},
+      },
+      {
+        id: 'hist-upper',
+        sessionId: 'SessionA',
+        title: 'upper',
+        messageCount: 2,
+        totalTokens: 20n,
+        firstMessageAt: new Date(1700000002000),
+        lastMessageAt: new Date(1700000003000),
+        metadata: {},
+      },
+    ]);
+    const session = await backend.readSession('SessionA');
+    expect(session).toMatchObject({ sessionId: 'SessionA', title: 'upper', messageCount: 2 });
+
+    // archiveSession on MySQL counts and attaches only exact-case rows, skipping sibling rows.
+    const tA = new Date(1700000005000);
+    prisma.aiMessage.findMany
+      // 1. activeMessageStats page
+      .mockResolvedValueOnce([
+        { id: 'row-lower-1', sessionId: 'sessiona', createdAt: new Date(1700000000000) },
+        { id: 'row-upper-1', sessionId: 'SessionA', createdAt: tA },
+      ])
+      // 2. findInProgressHistoryId page (no linked rows)
+      .mockResolvedValueOnce([])
+      // 3. batch attach page (contains both cases; only SessionA's id may be updated)
+      .mockResolvedValueOnce([
+        { id: 'row-lower-1', sessionId: 'sessiona' },
+        { id: 'row-upper-1', sessionId: 'SessionA' },
+      ]);
+    prisma.aiChatHistory.findFirst
+      .mockResolvedValueOnce({
+        id: 'hist-upper',
+        sessionId: 'SessionA',
+        messageCount: 1,
+        totalTokens: 20n,
+        firstMessageAt: tA,
+        lastMessageAt: tA,
+        metadata: {},
+      })
+      .mockResolvedValueOnce({
+        metadata: { 'dsh-storage:archive-in-progress': true },
+        totalTokens: 20n,
+        messageCount: 1,
+        firstMessageAt: tA,
+        lastMessageAt: tA,
+      });
+    prisma.aiChatHistory.findMany.mockResolvedValueOnce([]);
+    prisma.aiMessage.updateMany.mockResolvedValueOnce({ count: 1 });
+    prisma.aiMessage.aggregate.mockResolvedValueOnce({
+      _count: { _all: 1 },
+      _min: { createdAt: tA },
+      _max: { createdAt: tA },
+    });
+
+    await expect(backend.archiveSession('SessionA')).resolves.toBe('hist-upper');
+    expect(prisma.aiMessage.updateMany).toHaveBeenCalledWith({
+      where: { id: { in: ['row-upper-1'] }, historyId: null, deletedAt: null },
+      data: { historyId: 'hist-upper' },
+    });
+  });
+
+  it('supports opt-in legacyMessageIds for reading and in-place updating without touching other sessions', async () => {
+    backend = new DatabaseBackend({
+      provider: 'mysql',
+      url: 'mysql://u:p@localhost/db',
+      legacyMessageIds: true,
+    });
+    await backend.init();
+    const prisma = prismaMock.instances[0];
+    const hashedId = createHash('sha256')
+      .update('message SessionA\0legacy-m1')
+      .digest('hex')
+      .slice(0, 36);
+
+    // readMessages finds the legacy row when no hashed row exists, ignoring case-only sibling.
+    prisma.aiMessage.findMany.mockResolvedValueOnce([
+      {
+        id: 'legacy-m1',
+        sessionId: 'sessiona',
+        historyId: null,
+        type: 'model',
+        content: 'wrong-session',
+        toolCalls: [{ id: 'call-x' }],
+        metadata: { id: 'legacy-m1' },
+        createdAt: new Date(1700000000000),
+      },
+      {
+        id: 'legacy-m1',
+        sessionId: 'SessionA',
+        historyId: null,
+        type: 'model',
+        content: 'right-session',
+        toolCalls: [{ id: 'call-1' }],
+        metadata: { id: 'legacy-m1' },
+        createdAt: new Date(1700000001000),
+      },
+    ]);
+    const read = await backend.readMessages('SessionA', 'legacy-m1');
+    expect(read).toHaveLength(1);
+    expect(read[0].content).toBe('right-session');
+
+    // writeMessage updates the legacy row in place when owned by the exact same session.
+    prisma.aiMessage.findMany.mockResolvedValueOnce([
+      { id: 'legacy-m1', sessionId: 'SessionA', deletedAt: null },
+    ]);
+    await backend.upsertMessage({
+      ...messageRow,
+      id: 'legacy-m1',
+      sessionId: 'SessionA',
+      type: 'model',
+      toolCalls: [{ id: 'call-1', result: { ok: true } }],
+    });
+    expect(prisma.aiMessage.update).toHaveBeenCalledWith({
+      where: { id: 'legacy-m1' },
+      data: expect.objectContaining({
+        toolCalls: [{ id: 'call-1', result: { ok: true } }],
+      }),
+    });
+    expect(prisma.aiMessage.upsert).not.toHaveBeenCalled();
+
+    // When the legacy PK belongs to another session (even case-only different), writeMessage
+    // must NOT update it — it upserts under the current session's hashed PK instead.
+    prisma.aiMessage.update.mockClear();
+    prisma.aiMessage.findMany.mockResolvedValueOnce([
+      { id: 'legacy-m1', sessionId: 'sessiona', deletedAt: null },
+    ]);
+    await backend.upsertMessage({
+      ...messageRow,
+      id: 'legacy-m1',
+      sessionId: 'SessionA',
+    });
+    expect(prisma.aiMessage.update).not.toHaveBeenCalled();
+    expect(prisma.aiMessage.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { id: hashedId } }),
+    );
+
+    // CI-collation read asymmetry guard: readMessages('SessionA', 'LEGACY-M1') must NOT match 'legacy-m1'.
+    prisma.aiMessage.findMany.mockResolvedValueOnce([
+      {
+        id: 'legacy-m1',
+        sessionId: 'SessionA',
+        historyId: null,
+        type: 'model',
+        content: 'lowercase-id',
+        metadata: { id: 'legacy-m1' },
+        createdAt: new Date(1700000001000),
+      },
+    ]);
+    await expect(backend.readMessages('SessionA', 'LEGACY-M1')).resolves.toEqual([]);
+
+    // commitArchiveRevision and recordArchiveBlocked must never overwrite a case-only sibling archive row.
+    prisma.dshSessionArchive.findUnique.mockResolvedValueOnce({
+      id: 'arch-lower',
+      scope: 'default',
+      sessionId: 'sessiona',
+    });
+    await expect(
+      backend.commitArchiveRevision({
+        scope: 'default',
+        sessionId: 'SessionA',
+        expectedRevision: 0,
+        destinationId: 'dest',
+        objectKey: 'k',
+        relativePath: 'r',
+        sha256: 'a'.repeat(64),
+        sizeBytes: 10,
+        coveredSeq: 1,
+        attachments: [],
+        provenance: 'native',
+      }),
+    ).resolves.toEqual({ committed: false, reason: 'conflict' });
+    expect(prisma.dshSessionArchive.updateMany).not.toHaveBeenCalled();
+
+    prisma.dshSessionArchive.findUnique.mockResolvedValueOnce({
+      id: 'arch-lower',
+      scope: 'default',
+      sessionId: 'sessiona',
+    });
+    await backend.recordArchiveBlocked('default', 'SessionA', 'blocked-reason');
+    expect(prisma.dshSessionArchive.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('handles CHAR(36) right-padded legacy IDs on PostgreSQL without duplicating rows', async () => {
+    backend = new DatabaseBackend({
+      provider: 'postgresql',
+      url: 'postgresql://u:p@localhost/db',
+      legacyMessageIds: true,
+    });
+    await backend.init();
+    const prisma = prismaMock.instances[0];
+    const paddedId = 'legacy-pg-1'.padEnd(36);
+
+    prisma.aiMessage.findMany.mockResolvedValueOnce([
+      { id: paddedId, sessionId: 's1', deletedAt: null },
+    ]);
+    await backend.upsertMessage({
+      ...messageRow,
+      id: 'legacy-pg-1',
+      sessionId: 's1',
+      type: 'model',
+      toolCalls: [{ id: 'c1', result: { ok: true } }],
+    });
+    expect(prisma.aiMessage.update).toHaveBeenCalledWith({
+      where: { id: paddedId },
+      data: expect.objectContaining({
+        toolCalls: [{ id: 'c1', result: { ok: true } }],
+      }),
+    });
+    expect(prisma.aiMessage.upsert).not.toHaveBeenCalled();
+
+    prisma.aiMessage.findMany.mockResolvedValueOnce([
+      {
+        id: paddedId,
+        sessionId: 's1',
+        historyId: null,
+        type: 'model',
+        content: 'padded-row',
+        toolCalls: [{ id: 'c1', result: { ok: true } }],
+        metadata: { id: 'legacy-pg-1' },
+        createdAt: new Date(1700000000000),
+      },
+    ]);
+    const read = await backend.readMessages('s1', 'legacy-pg-1');
+    expect(read).toHaveLength(1);
+    expect(read[0].content).toBe('padded-row');
   });
 });
