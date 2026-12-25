@@ -3838,8 +3838,27 @@ describe('native A2A inbox', () => {
       listSpy.mockRestore();
     }
 
-    // 2. Disposing the session during gated store.list must not resurrect the disposed agent into contexts.
-    const store3 = new SanitizedTaskStore(inner);
+    // 2. Disposing the session during gated store.list must neither resurrect the disposed agent
+    //    nor consume the retained snapshot, leaving it recoverable for a fresh host.
+    const inner3 = new MemoryTaskStore();
+    const store3a = new SanitizedTaskStore(inner3);
+    const f3a = harness([], store3a, true);
+    const { port: port3a } = await f3a.start();
+    const created3 = await postRpc(port3a, 51, 'SendMessage', {
+      tenant: 'tenant-a',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'scoped-disposed-1',
+        contextId: 'context',
+        role: 'ROLE_USER',
+        metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+        parts: [{ text: 'preserve-across-dispose' }],
+      },
+    });
+    expect(created3.error).toBeUndefined();
+    await f3a.native.shutdown();
+
+    const store3 = new SanitizedTaskStore(inner3);
     const f3 = harness([], store3, true);
     await f3.start();
     let releaseList!: () => void;
@@ -3856,8 +3875,20 @@ describe('native A2A inbox', () => {
       f3.ctx.emit('session/disposed', f3.agent.session);
       releaseList();
       await expect(resolving).rejects.toThrow(/disposed/i);
+      expect(f3.agent.inbox.nextTurn).toHaveLength(0);
     } finally {
       gateSpy.mockRestore();
     }
+
+    // A fresh host reopening the same TaskStore with no local session still recovers the retained input.
+    const store4 = new SanitizedTaskStore(inner3);
+    const f4 = harness([], store4, true);
+    await f4.start();
+    const recovered4 = await f4.native.resolve('context', scoped);
+    expect(recovered4.inbox.nextTurn).toHaveLength(1);
+    expect(recovered4.inbox.nextTurn[0]?.content[0]).toEqual({
+      type: 'text',
+      text: 'preserve-across-dispose',
+    });
   });
 });

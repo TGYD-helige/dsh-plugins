@@ -1058,6 +1058,7 @@ export class NativeInbox implements A2aInbox {
     const existingIds = new Set([...destinationIds['next-step'], ...destinationIds['next-turn']]);
     type Candidate = (typeof inputs)[number];
     const byPosition = new Map<InboxTarget, Map<number, Candidate[]>>();
+    this.assertLiveEntry(run);
     for (const input of ordered) {
       const positions = byPosition.get(input.target) ?? new Map<number, Candidate[]>();
       const group = positions.get(input.position) ?? [];
@@ -1108,6 +1109,7 @@ export class NativeInbox implements A2aInbox {
       }
       return undefined;
     };
+    this.assertLiveEntry(run);
     for (const input of ordered) {
       const { message, target } = input;
       if (message.source.kind !== 'a2a') continue;
@@ -1133,10 +1135,16 @@ export class NativeInbox implements A2aInbox {
     }
     if (!snapshots.length) return;
     await this.flush(agent.session);
+    this.assertLiveEntry(run);
     for (const task of snapshots) {
       clearRetainedSnapshot(task);
       await this.checkpoint(task, context);
     }
+  }
+
+  private assertLiveEntry(run: ContextRun): void {
+    if (!this.bridge.isInboxEntryLive(run.entry.sessionId, run.entry))
+      throw new Error('Context was disposed during initialization.');
   }
 
   private context(contextId: string, context?: ServerCallContext): Promise<ContextRun> {
@@ -1210,8 +1218,7 @@ export class NativeInbox implements A2aInbox {
               committed.get(snapshot.id) ?? [],
               pendingByTask.get(snapshot.id)?.ids ?? new Set(),
             );
-          if (!this.bridge.isInboxEntryLive(contextId, entry))
-            throw new Error('Context was disposed during initialization.');
+          this.assertLiveEntry(run);
           run.retained = structuredClone({
             'next-step': [...entry.handle.agent.inbox.nextStep],
             'next-turn': [...entry.handle.agent.inbox.nextTurn],

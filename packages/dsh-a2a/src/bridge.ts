@@ -379,16 +379,15 @@ export class A2aBridge {
 
   /** Reuse a still-bound inbox entry for the same scope, or bind a new one. */
   async ensureInboxContext(contextId: string, scope: string): Promise<TaskEntry> {
+    if (this.clearing.has(contextId)) throw new Error('Context is being cleared.');
     const existing = this.bySession.get(contextId);
-    if (existing?.inboxScope !== undefined) {
-      if (existing.inboxScope !== scope)
-        throw new Error('Context is already loaded in a different tenant or owner scope.');
-      return existing;
-    }
-    const { entry } = await this.ensureTask(randomUUID(), contextId);
+    const entry =
+      existing?.inboxScope !== undefined
+        ? existing
+        : (await this.ensureTask(randomUUID(), contextId)).entry;
     if (entry.inboxScope !== undefined && entry.inboxScope !== scope)
       throw new Error('Context is already loaded in a different tenant or owner scope.');
-    entry.inboxScope = scope;
+    entry.inboxScope ??= scope;
     return entry;
   }
 
