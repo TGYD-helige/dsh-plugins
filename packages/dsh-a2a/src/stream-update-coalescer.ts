@@ -107,7 +107,7 @@ class StreamUpdateCoalescer implements ExecutionEventBus {
     }
   }
 
-  private flush(): void {
+  flush(): void {
     if (this.timer !== undefined) {
       clearTimeout(this.timer);
       this.timer = undefined;
@@ -162,4 +162,8 @@ export function coalesceStreamUpdates(
   intervalMs: number,
 ): ExecutionEventBus {
   return intervalMs > 0 ? new StreamUpdateCoalescer(bus, intervalMs) : bus;
+}
+
+export function flushStreamUpdates(bus: ExecutionEventBus): void {
+  if (bus instanceof StreamUpdateCoalescer) bus.flush();
 }

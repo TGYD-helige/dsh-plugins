@@ -71,6 +71,7 @@ export function sanitizeTask(task: Task): Task {
 export interface ManagedTaskStore extends TaskStore {
   /** Conservative discovery only; does not establish that input is safe to execute. */
   recoveryCandidates?(context: ServerCallContext): Promise<string[]>;
+  drainWrites?(taskId: string): Promise<void>;
   /** Durable admission checkpoint even when task state has not changed. */
   checkpoint?(task: Task, context: ServerCallContext): Promise<void>;
   init?(): Promise<void>;
@@ -209,6 +210,16 @@ export class SanitizedTaskStore implements ManagedTaskStore {
     this.lastState.delete(taskId);
     this.writes.delete(taskId);
     this.terminalStates.delete(taskId);
+  }
+
+  async drainWrites(taskId: string): Promise<void> {
+    let pending: Promise<void> | undefined;
+    do {
+      pending = this.writes.get(taskId);
+      await pending;
+      // SDK event processing resumes after save and can queue another write.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    } while (this.writes.get(taskId) !== pending);
   }
 
   checkpoint(task: Task, context: ServerCallContext): Promise<void> {

@@ -832,6 +832,29 @@ describe('native A2A inbox', () => {
     expect(f.consumed).toHaveLength(0);
   });
 
+  it('flushes pending text before a same-task follow-up publishes its snapshot', async () => {
+    const f = harness([], new MemoryTaskStore(), false, 3000);
+    const first = f.send('one', { parked: true });
+    await vi.waitFor(() => expect(f.agent.inbox.nextTurn).toHaveLength(1));
+    f.ctx.emit('agent/inbox/claimed', {
+      agent: f.agent,
+      message: f.agent.inbox.nextTurn[0]!,
+      turn: 1,
+    } as never);
+    f.ctx.emit('agent/assistant-stream', {
+      agent: f.agent,
+      frame: { type: 'chunk', chunk: { type: 'text-delta', index: 0, text: 'earlier' } },
+    } as never);
+    const second = f.send('two', { taskId: 'task-one', parked: true });
+    try {
+      await vi.waitFor(() => expect(second.events[0]?.kind).toBe('task'));
+      expect(first.events.at(-1).data.status.message?.parts[0].content.value).toBe('earlier');
+    } finally {
+      await f.native.cancel('task-one');
+      await Promise.all([first.execution, second.execution]);
+    }
+  });
+
   it('rejects duplicate follow-up admission without terminating the accepted task', async () => {
     const f = harness();
     const original = f.send('one', { parked: true });
