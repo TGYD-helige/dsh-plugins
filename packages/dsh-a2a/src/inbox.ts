@@ -565,16 +565,22 @@ export class NativeInbox implements A2aInbox {
     queued.agent.inbox.splice(queued.target, start, items.length, items);
   }
 
+  private recordCanceledMessages(run: ContextRun, messages: Iterable<UserMessage>): void {
+    for (const message of messages) {
+      if (message.source.kind !== 'a2a') continue;
+      run.canceledMessages.add(Message.fromJSON(JSON.parse(message.source.message)).messageId);
+    }
+  }
+
   private async removed(run: ContextRun, messages: UserMessage[]): Promise<void> {
     const removedIds = new Set<string>(messages.map((message) => message.id));
     for (const [messageId, entry] of run.unconfirmedAdmissions) {
       if (removedIds.has(entry.dshMessageId)) run.unconfirmedAdmissions.delete(messageId);
     }
+    this.recordCanceledMessages(run, messages);
     const removed = new Map<TaskRun, Set<string>>();
     for (const message of messages) {
       if (message.source.kind !== 'a2a') continue;
-      const a2aMessageId = Message.fromJSON(JSON.parse(message.source.message)).messageId;
-      run.canceledMessages.add(a2aMessageId);
       const task = this.owner(run, message);
       if (!task) continue;
       let ids = removed.get(task);
@@ -582,7 +588,7 @@ export class NativeInbox implements A2aInbox {
         ids = new Set();
         removed.set(task, ids);
       }
-      ids.add(a2aMessageId);
+      ids.add(Message.fromJSON(JSON.parse(message.source.message)).messageId);
     }
     // One queue durability barrier precedes all terminal task publications.
     await this.flush(run.entry.handle.agent.session);
@@ -1148,32 +1154,33 @@ export class NativeInbox implements A2aInbox {
         };
         await this.recoverRetained(run, call);
         await this.recoverPromotions(run, call);
-        const snapshots = new Map<string, Task>();
+        const pendingByTask = new Map<string, { messages: UserMessage[]; ids: Set<string> }>();
         for (const message of this.pending(run)) {
-          if (message.source.kind !== 'a2a' || snapshots.has(message.source.taskId)) continue;
-          const snapshot = await this.store.load(message.source.taskId, call);
+          if (message.source.kind !== 'a2a') continue;
+          let group = pendingByTask.get(message.source.taskId);
+          if (!group) {
+            group = { messages: [], ids: new Set() };
+            pendingByTask.set(message.source.taskId, group);
+          }
+          group.messages.push(message);
+          group.ids.add(Message.fromJSON(JSON.parse(message.source.message)).messageId);
+        }
+        const snapshots = new Map<string, Task>();
+        for (const [taskId, group] of pendingByTask) {
+          const snapshot = await this.store.load(taskId, call);
           if (!snapshot || snapshot.contextId !== contextId)
             throw new Error('Queued A2A task is not accessible.');
-          if (isTerminalTask(snapshot)) entry.handle.agent.inbox.remove(message.id);
-          else snapshots.set(snapshot.id, snapshot);
+          if (isTerminalTask(snapshot)) {
+            for (const message of group.messages) entry.handle.agent.inbox.remove(message.id);
+          } else {
+            snapshots.set(snapshot.id, snapshot);
+          }
         }
         await this.flush(entry.handle.agent.session);
         const events = entry.handle.agent.session.snapshotEvents();
         const committed = snapshots.size
           ? this.committedInputs(run, new Set(snapshots.keys()), events)
           : new Map<string, Message[]>();
-        const pendingByTask = new Map<string, Set<string>>();
-        if (snapshots.size) {
-          for (const message of this.pending(run)) {
-            if (message.source.kind !== 'a2a') continue;
-            let ids = pendingByTask.get(message.source.taskId);
-            if (!ids) {
-              ids = new Set();
-              pendingByTask.set(message.source.taskId, ids);
-            }
-            ids.add(Message.fromJSON(JSON.parse(message.source.message)).messageId);
-          }
-        }
         run.canceledMessages = this.canceledMessageIds(events);
         for (const snapshot of snapshots.values())
           await this.restoreTask(
@@ -1181,7 +1188,7 @@ export class NativeInbox implements A2aInbox {
             snapshot,
             call,
             committed.get(snapshot.id) ?? [],
-            pendingByTask.get(snapshot.id) ?? new Set(),
+            pendingByTask.get(snapshot.id)?.ids ?? new Set(),
           );
         run.retained = structuredClone({
           'next-step': [...entry.handle.agent.inbox.nextStep],
@@ -1343,6 +1350,10 @@ export class NativeInbox implements A2aInbox {
       return;
     }
     const verify = this.flush(run.entry.handle.agent.session).then(() => {
+      if (run.canceledMessages.has(entry.a2aMessageId)) {
+        run.unconfirmedAdmissions.delete(entry.a2aMessageId);
+        throw new RequestMalformedError('Message was canceled and cannot be retried.');
+      }
       run.unconfirmedAdmissions.delete(entry.a2aMessageId);
       const task = run.tasks.get(entry.taskId);
       if (!task || task.settled || task.discardInput || run.discardInput) return;
@@ -2152,7 +2163,12 @@ export class NativeInbox implements A2aInbox {
       );
     if (task.settled || this.stopping) return;
     if (terminal) {
-      this.discard(run, task.task.id);
+      this.discard(
+        run,
+        task.task.id,
+        task.final?.kind === 'statusUpdate' &&
+          task.final.data.status?.state === TaskState.TASK_STATE_CANCELED,
+      );
     } else if (
       !task.settlementReady ||
       task.pendingRequests ||
@@ -2222,13 +2238,17 @@ export class NativeInbox implements A2aInbox {
     });
   }
 
-  private discard(run: ContextRun, taskId: string): void {
+  private discard(run: ContextRun, taskId: string, recordCanceled = false): void {
     for (const [messageId, entry] of run.unconfirmedAdmissions) {
       if (entry.taskId === taskId) run.unconfirmedAdmissions.delete(messageId);
     }
+    const removed: UserMessage[] = [];
     for (const message of this.pending(run))
-      if (message.source.kind === 'a2a' && message.source.taskId === taskId)
+      if (message.source.kind === 'a2a' && message.source.taskId === taskId) {
+        removed.push(message);
         run.entry.handle.agent.inbox.remove(message.id);
+      }
+    if (recordCanceled) this.recordCanceledMessages(run, removed);
   }
 
   async cancel(taskId: string): Promise<string | undefined> {
@@ -2258,7 +2278,7 @@ export class NativeInbox implements A2aInbox {
     const contextId = run.entry.sessionId;
     const taskId = task.task.id;
     task.discardInput = true;
-    this.discard(run, taskId);
+    this.discard(run, taskId, true);
     task.controller.abort();
     task.settled = true;
     task.final = terminalStatusUpdate(taskId, contextId, 'canceled', 'Task canceled by request.');

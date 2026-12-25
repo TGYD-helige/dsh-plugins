@@ -2521,4 +2521,130 @@ describe('native A2A inbox', () => {
     expect(retryClearedC.error).toBeDefined();
     expect(f.agent.inbox.nextTurn).toHaveLength(0);
   });
+
+  it('rejects a gated retry and emits zero admissions when the queued follow-up is removed mid-flush', async () => {
+    const store = new MemoryTaskStore();
+    const f = harness([], store, false);
+    let mode: 'ok' | 'fail' | 'gate' = 'ok';
+    let releaseRetryFlush: (() => void) | undefined;
+    const admittedForB: unknown[] = [];
+    f.ctx.on('a2a/message-admitted', (detail) => {
+      if (detail.a2aMessageId === 'gated-B') admittedForB.push(detail);
+    });
+    f.ctx.provide('sessions', {
+      flush: vi.fn(async () => {
+        if (mode === 'fail') throw new Error('flush B failed');
+        if (mode === 'gate') {
+          mode = 'ok';
+          await new Promise<void>((resolve) => {
+            releaseRetryFlush = resolve;
+          });
+        }
+        return true;
+      }),
+    } as never);
+    const { port } = await f.start();
+
+    const task = (
+      await postRpc(port, 1, 'SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: true },
+        message: {
+          messageId: 'gated-A',
+          contextId: 'context',
+          role: 'ROLE_USER',
+          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+          parts: [{ text: 'keep-A' }],
+        },
+      })
+    ).result.task;
+
+    mode = 'fail';
+    const failB = await postRpc(port, 2, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'gated-B',
+        contextId: 'context',
+        taskId: task.id,
+        role: 'ROLE_USER',
+        metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+        parts: [{ text: 'remove-mid-retry' }],
+      },
+    });
+    expect(failB.error).toBeDefined();
+    const nativeBId = f.agent.inbox.nextTurn[1]!.id;
+
+    // Gate the retry flush for B, remove B while the flush is in flight, then release the gate.
+    mode = 'gate';
+    const retryBPromise = postRpc(port, 3, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'gated-B',
+        contextId: 'context',
+        taskId: task.id,
+        role: 'ROLE_USER',
+        metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+        parts: [{ text: 'remove-mid-retry' }],
+      },
+    });
+    await vi.waitFor(() => expect(releaseRetryFlush).toBeTypeOf('function'));
+    await f.native.remove('context', nativeBId);
+    releaseRetryFlush!();
+
+    const retryB = await retryBPromise;
+    expect(retryB.error?.code).toBe(-32602);
+    expect(admittedForB).toHaveLength(0);
+    expect(f.agent.inbox.nextTurn).toHaveLength(1);
+  });
+
+  it('returns identical retry rejection before and after restart for explicitly canceled tasks', async () => {
+    const store = new MemoryTaskStore();
+    const pod1 = harness([], store, false);
+    const { port: port1 } = await pod1.start();
+
+    const task = (
+      await postRpc(port1, 1, 'SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: true },
+        message: {
+          messageId: 'explicit-cancel-A',
+          contextId: 'context',
+          role: 'ROLE_USER',
+          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+          parts: [{ text: 'cancel-me' }],
+        },
+      })
+    ).result.task;
+    await pod1.native.cancel(task.id);
+
+    const liveRetry = await postRpc(port1, 2, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'explicit-cancel-A',
+        contextId: 'context',
+        role: 'ROLE_USER',
+        parts: [{ text: 'cancel-me' }],
+      },
+    });
+
+    const pod2 = harness(structuredClone(pod1.log), store, false);
+    const { port: port2 } = await pod2.start();
+    const coldRetry = await postRpc(port2, 3, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'explicit-cancel-A',
+        contextId: 'context',
+        role: 'ROLE_USER',
+        parts: [{ text: 'cancel-me' }],
+      },
+    });
+
+    expect(liveRetry.error?.code).toBe(-32602);
+    expect(coldRetry.error?.code).toBe(-32602);
+    expect(liveRetry.error?.message).toBe(coldRetry.error?.message);
+  });
 });
