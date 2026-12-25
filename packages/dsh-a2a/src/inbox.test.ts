@@ -302,6 +302,7 @@ function harness(seed: SessionEvent[] = [], store = new MemoryTaskStore(), retai
   };
   const start = async () => {
     const server = await startA2aServer({
+      inbox: native,
       host: '127.0.0.1',
       port: 0,
       basePath: '/a2a',
@@ -310,6 +311,7 @@ function harness(seed: SessionEvent[] = [], store = new MemoryTaskStore(), retai
       taskStore: store,
       extensions: [{ uri: INBOX_EXTENSION, description: '', required: false, params: undefined }],
       beforeMessage: (message, context) => native.beforeMessage(message, context),
+      beforeTask: (taskId, context) => native.beforeTask(taskId, context),
     });
     native.server = server;
     cleanups.push(() => server.close());
@@ -1582,5 +1584,548 @@ describe('native A2A inbox', () => {
     expect(sendSpy.mock.calls[0]?.[0].id).toBe(laterId);
     expect(sendSpy.mock.calls[0]?.[2]).toBe(true);
     expect(f.consumed).toEqual([recoveredId, laterId]);
+  });
+
+  const postRpc = async (
+    port: number,
+    id: number,
+    method: string,
+    params: Record<string, unknown>,
+  ) =>
+    (await (
+      await fetch(`http://127.0.0.1:${port}/a2a/`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'A2A-Version': '1.0' },
+        body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
+      })
+    ).json()) as any;
+
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+  };
+
+  it('delays positive ACK and agent wakeup until session flush completes across non-blocking JSON and SSE', async () => {
+    const store = new MemoryTaskStore();
+    const f = harness([], store);
+    let releaseFlush!: () => void;
+    let flushCalls = 0;
+    f.ctx.provide('sessions', {
+      flush: vi.fn(async () => {
+        flushCalls++;
+        if (flushCalls === 2) {
+          // 1st flush is during context() initial resolve; 2nd is during admit().
+          await new Promise<void>((resolve) => {
+            releaseFlush = resolve;
+          });
+        }
+        return true;
+      }),
+    } as never);
+    const { port } = await f.start();
+    const base = `http://127.0.0.1:${port}/a2a/`;
+
+    // Non-blocking JSON SendMessage (returnImmediately: true)
+    let acked = false;
+    const req = postRpc(port, 1, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'm-delayed-json',
+        contextId: 'context',
+        role: 'ROLE_USER',
+        parts: [{ text: 'hello' }],
+      },
+    }).then((body) => {
+      acked = true;
+      return body;
+    });
+
+    await vi.waitFor(() => expect(flushCalls).toBe(2));
+    await flushMicrotasks();
+    expect(acked).toBe(false);
+    expect(f.agent.drive).not.toHaveBeenCalled();
+
+    releaseFlush();
+    const body = await req;
+    expect(body.result.task.status.state).toBe('TASK_STATE_SUBMITTED');
+    await vi.waitFor(() => expect(f.consumed).toHaveLength(1));
+
+    // SSE SendStreamingMessage with delayed flush
+    let releaseSseFlush!: () => void;
+    const prevCalls = flushCalls;
+    (f.ctx.get('sessions') as any).flush = vi.fn(async () => {
+      flushCalls++;
+      if (flushCalls === prevCalls + 1) {
+        await new Promise<void>((resolve) => {
+          releaseSseFlush = resolve;
+        });
+      }
+      return true;
+    });
+    let sseResolved = false;
+    const ssePromise = fetch(base, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'text/event-stream',
+        'A2A-Version': '1.0',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'SendStreamingMessage',
+        params: {
+          tenant: '',
+          message: {
+            messageId: 'm-delayed-sse',
+            contextId: 'context',
+            role: 'ROLE_USER',
+            parts: [{ text: 'stream-hello' }],
+          },
+        },
+      }),
+    }).then((res) => {
+      sseResolved = true;
+      return res;
+    });
+    await vi.waitFor(() => expect(releaseSseFlush).toBeTypeOf('function'));
+    await flushMicrotasks();
+    expect(sseResolved).toBe(false);
+    expect(f.consumed).toHaveLength(1);
+    releaseSseFlush();
+    const sseRes = await ssePromise;
+    expect(sseRes.status).toBe(200);
+    const sseText = await sseRes.text();
+    expect(sseText).toContain('TASK_STATE_SUBMITTED');
+    expect(sseText).toContain('TASK_STATE_COMPLETED');
+    await vi.waitFor(() => expect(f.consumed).toHaveLength(2));
+  });
+
+  it('surfaces flush failures across JSON, SSE, concurrent in-flight retries, active-driver prepare, and late retries', async () => {
+    const store = new MemoryTaskStore();
+    const f = harness([], store);
+    let failFlush = false;
+    let releaseGate: (() => void) | undefined;
+    let blockNextFlush = false;
+    let flushAttempts = 0;
+    const admittedEvents: unknown[] = [];
+    f.ctx.on('a2a/message-admitted', (detail) => {
+      admittedEvents.push(detail);
+    });
+    f.ctx.provide('sessions', {
+      flush: vi.fn(async () => {
+        flushAttempts++;
+        if (blockNextFlush) {
+          blockNextFlush = false;
+          await new Promise<void>((resolve) => {
+            releaseGate = resolve;
+          });
+        }
+        if (failFlush) throw new Error('archive flush failed');
+        return true;
+      }),
+    } as never);
+    const { port } = await f.start();
+    const base = `http://127.0.0.1:${port}/a2a/`;
+    const sendRpc = (id: number, message: Record<string, unknown>, returnImmediately = true) =>
+      postRpc(port, id, 'SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately },
+        message,
+      });
+
+    // 1. Failing flush on a new task (non-blocking JSON & SSE): never returns submitted/working/completed.
+    await f.native.resolve('context');
+    failFlush = true;
+
+    const failedJson = await sendRpc(1, {
+      messageId: 'm-fail-json',
+      contextId: 'context',
+      role: 'ROLE_USER',
+      parts: [{ text: 'first' }],
+    });
+    expect(failedJson.result.task.status.state).toBe('TASK_STATE_FAILED');
+    expect(f.consumed).toHaveLength(0);
+
+    const failedSseRes = await fetch(base, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'text/event-stream',
+        'A2A-Version': '1.0',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'SendStreamingMessage',
+        params: {
+          tenant: '',
+          message: {
+            messageId: 'm-fail-sse',
+            contextId: 'context',
+            role: 'ROLE_USER',
+            parts: [{ text: 'sse-fail' }],
+          },
+        },
+      }),
+    });
+    const failedSseText = await failedSseRes.text();
+    expect(failedSseText).toContain('TASK_STATE_FAILED');
+    expect(failedSseText).not.toContain('TASK_STATE_SUBMITTED');
+    expect(failedSseText).not.toContain('TASK_STATE_COMPLETED');
+
+    // After flush recovers, late retry for the failed/discarded task returns TASK_STATE_FAILED
+    // and does NOT emit a spurious a2a/message-admitted event.
+    failFlush = false;
+    const lateFailedTask = await sendRpc(3, {
+      messageId: 'm-fail-json',
+      contextId: 'context',
+      role: 'ROLE_USER',
+      parts: [{ text: 'first' }],
+    });
+    expect(lateFailedTask.result.task.status.state).toBe('TASK_STATE_FAILED');
+    expect(admittedEvents).toHaveLength(0);
+
+    // 2. Concurrent retry genuinely overlapping entry.inFlight (different AdmissionGate keys:
+    //    follow-up with taskId vs retry with contextId only) + late retry recovery.
+    const baseTask = await sendRpc(4, {
+      messageId: 'm-base',
+      contextId: 'context',
+      role: 'ROLE_USER',
+      metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+      parts: [{ text: 'base' }],
+    });
+    const baseTaskId = baseTask.result.task.id;
+    expect(baseTask.result.task.status.state).toBe('TASK_STATE_SUBMITTED');
+
+    failFlush = true;
+    blockNextFlush = true;
+    releaseGate = undefined;
+    const flushesBeforeConcurrent = flushAttempts;
+    const followupReq = sendRpc(5, {
+      messageId: 'm-followup-fail',
+      contextId: 'context',
+      taskId: baseTaskId,
+      role: 'ROLE_USER',
+      parts: [{ text: 'followup' }],
+    });
+    await vi.waitFor(() => expect(releaseGate).toBeTypeOf('function'));
+    expect(flushAttempts).toBe(flushesBeforeConcurrent + 1);
+
+    const retriedSpy = vi.spyOn(f.native, 'retriedTask');
+    const concurrentRetry = sendRpc(6, {
+      messageId: 'm-followup-fail',
+      contextId: 'context',
+      role: 'ROLE_USER',
+      parts: [{ text: 'followup' }],
+    });
+    // Wait deterministically until concurrentRetry enters retriedTask and attaches to entry.inFlight.
+    await vi.waitFor(() => expect(retriedSpy).toHaveBeenCalledTimes(1));
+    await flushMicrotasks();
+    // Coalesced onto entry.inFlight: no second flush started yet.
+    expect(flushAttempts).toBe(flushesBeforeConcurrent + 1);
+
+    releaseGate!();
+    const [followupBody, concurrentBody] = await Promise.all([followupReq, concurrentRetry]);
+    expect(followupBody.error).toBeDefined();
+    expect(concurrentBody.error).toBeDefined();
+    expect(f.consumed).toHaveLength(0);
+
+    // Late retry while flush is STILL failing: must reject.
+    const followupLateFail = await sendRpc(7, {
+      messageId: 'm-followup-fail',
+      contextId: 'context',
+      taskId: baseTaskId,
+      role: 'ROLE_USER',
+      parts: [{ text: 'followup' }],
+    });
+    expect(followupLateFail.error).toBeDefined();
+    expect(f.consumed).toHaveLength(0);
+
+    // Once flush recovers, late retry confirms durability, wakes the agent, and completes.
+    failFlush = false;
+    const followupRecovered = await sendRpc(
+      8,
+      {
+        messageId: 'm-followup-fail',
+        contextId: 'context',
+        taskId: baseTaskId,
+        role: 'ROLE_USER',
+        parts: [{ text: 'followup' }],
+      },
+      false,
+    );
+    expect(followupRecovered.error).toBeUndefined();
+    expect(followupRecovered.result.task.id).toBe(baseTaskId);
+    expect(followupRecovered.result.task.status.state).toBe('TASK_STATE_COMPLETED');
+    expect(f.consumed).toHaveLength(2);
+
+    // 3. Active driver claiming an unconfirmed queued message at pre-step must wait on
+    //    confirmAdmission and fail if flush fails (completed cannot race ahead of failing flush).
+    let releaseFirstStep!: () => void;
+    let firstStepCount = 0;
+    const stepOff = f.ctx.on('a2a/before-step', async () => {
+      firstStepCount++;
+      if (firstStepCount === 1) {
+        await new Promise<void>((resolve) => {
+          releaseFirstStep = resolve;
+        });
+      }
+    });
+    try {
+      const runningReq = sendRpc(
+        9,
+        {
+          messageId: 'm-running',
+          contextId: 'context',
+          role: 'ROLE_USER',
+          parts: [{ text: 'hold-driver' }],
+        },
+        false,
+      );
+      await vi.waitFor(() => expect(releaseFirstStep).toBeTypeOf('function'));
+
+      failFlush = true;
+      blockNextFlush = true;
+      releaseGate = undefined;
+      const queuedDuringRun = sendRpc(10, {
+        messageId: 'm-during-run',
+        contextId: 'context',
+        role: 'ROLE_USER',
+        parts: [{ text: 'queued-while-running' }],
+      });
+      await vi.waitFor(() => expect(releaseGate).toBeTypeOf('function'));
+
+      // Release the running turn so the active driver advances to claim m-during-run
+      // and hits prepare() while m-during-run's flush is still pending.
+      releaseFirstStep();
+      const runningBody = await runningReq;
+      expect(runningBody.result.task.status.state).toBe('TASK_STATE_COMPLETED');
+      await flushMicrotasks();
+      expect(f.consumed).toHaveLength(3); // Only m-running consumed, NOT m-during-run.
+
+      releaseGate!();
+      const queuedBody = await queuedDuringRun;
+      expect(queuedBody.result.task.status.state).toBe('TASK_STATE_FAILED');
+      expect(f.consumed).toHaveLength(3);
+    } finally {
+      stepOff();
+    }
+  });
+
+  it('recovers cold taskId operations and inbox state across no-PVC abrupt crash (SIGKILL) without resurrecting canceled tasks', async () => {
+    const durableStore = new MemoryTaskStore();
+    const pod1 = harness([], durableStore, false);
+    const { port: port1 } = await pod1.start();
+
+    const t1 = (
+      await postRpc(port1, 1, 'SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: true },
+        message: {
+          messageId: 'sigkill-1',
+          contextId: 'context',
+          role: 'ROLE_USER',
+          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+          parts: [{ text: 'keep-me' }],
+        },
+      })
+    ).result.task;
+    const t2 = (
+      await postRpc(port1, 2, 'SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: true },
+        message: {
+          messageId: 'sigkill-2',
+          contextId: 'context',
+          role: 'ROLE_USER',
+          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+          parts: [{ text: 'cancel-before-crash' }],
+        },
+      })
+    ).result.task;
+    const t3 = (
+      await postRpc(port1, 3, 'SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: true },
+        message: {
+          messageId: 'sigkill-3',
+          contextId: 'context',
+          role: 'ROLE_USER',
+          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+          parts: [{ text: 'cancel-after-crash' }],
+        },
+      })
+    ).result.task;
+    const t4 = (
+      await postRpc(port1, 4, 'SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: true },
+        message: {
+          messageId: 'sigkill-4',
+          contextId: 'context',
+          role: 'ROLE_USER',
+          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+          parts: [{ text: 'cold-followup-target' }],
+        },
+      })
+    ).result.task;
+
+    // Explicit cancel of t2 before crash.
+    const cancelT2 = await postRpc(port1, 5, 'CancelTask', { tenant: '', id: t2.id });
+    expect(cancelT2.result.status.state).toBe('TASK_STATE_CANCELED');
+
+    // Simulate SIGKILL: capture durable session log snapshot (as archived to object storage),
+    // do NOT call pod1.native.shutdown(), and start pod2 completely cold with durableStore.
+    const archivedLog = structuredClone(pod1.log);
+    const pod2 = harness(archivedLog, durableStore, false);
+    const { port: port2 } = await pod2.start();
+
+    // Cold tasks/cancel on t3 MUST NOT wake the agent.
+    const cancelT3 = await postRpc(port2, 6, 'CancelTask', { tenant: '', id: t3.id });
+    expect(cancelT3.result.status.state).toBe('TASK_STATE_CANCELED');
+    expect(pod2.agent.drive).not.toHaveBeenCalled();
+
+    // Cold inbox/get sees ONLY t1 and t4 (t2 and t3 are not resurrected).
+    const snap = await pod2.native.get('context');
+    expect(snap.nextTurn).toHaveLength(2);
+    expect(snap.nextTurn.map((item) => (item.message as any).messageId)).toEqual([
+      'sigkill-1',
+      'sigkill-4',
+    ]);
+
+    // Cold tasks/resubscribe on t1 + wake consumes t1 & t4 and settles t1 completed.
+    const resubRes = await fetch(`http://127.0.0.1:${port2}/a2a/`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'text/event-stream',
+        'A2A-Version': '1.0',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 7,
+        method: 'SubscribeToTask',
+        params: { tenant: '', id: t1.id },
+      }),
+    });
+    expect(resubRes.status).toBe(200);
+    // Cold taskId-first follow-up on t4 resolves task ownership against durableStore and wakes queue.
+    const coldFollowup = await postRpc(port2, 8, 'SendMessage', {
+      tenant: '',
+      message: {
+        messageId: 'sigkill-4-followup',
+        taskId: t4.id,
+        role: 'ROLE_USER',
+        parts: [{ text: 'followup-after-sigkill' }],
+      },
+    });
+    expect(coldFollowup.result.task.id).toBe(t4.id);
+    expect(coldFollowup.result.task.status.state).toBe('TASK_STATE_COMPLETED');
+    const resubBody = await resubRes.text();
+    expect(resubBody).toContain('TASK_STATE_COMPLETED');
+    expect(pod2.consumed).toHaveLength(3);
+
+    // Subsequent send on pod2 works cleanly.
+    const afterSend = await postRpc(port2, 9, 'SendMessage', {
+      tenant: '',
+      message: {
+        messageId: 'sigkill-after',
+        contextId: 'context',
+        role: 'ROLE_USER',
+        parts: [{ text: 'after-recovery' }],
+      },
+    });
+    expect(afterSend.result.task.status.state).toBe('TASK_STATE_COMPLETED');
+    expect(pod2.consumed).toHaveLength(4);
+  });
+
+  it('recovers retain-pending inputs across graceful shutdown + wiped local state without resurrecting explicit cancellations', async () => {
+    const durableStore = new MemoryTaskStore();
+    const pod1 = harness([], durableStore, true);
+    const { port: port1 } = await pod1.start();
+
+    const t1 = (
+      await postRpc(port1, 1, 'SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: true },
+        message: {
+          messageId: 'retain-1',
+          contextId: 'context',
+          role: 'ROLE_USER',
+          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+          parts: [{ text: 'retained-one' }],
+        },
+      })
+    ).result.task;
+    const t2 = (
+      await postRpc(port1, 2, 'SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: true },
+        message: {
+          messageId: 'retain-2',
+          contextId: 'context',
+          role: 'ROLE_USER',
+          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+          parts: [{ text: 'canceled-one' }],
+        },
+      })
+    ).result.task;
+    const t3 = (
+      await postRpc(port1, 3, 'SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: true },
+        message: {
+          messageId: 'retain-3',
+          contextId: 'context',
+          role: 'ROLE_USER',
+          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+          parts: [{ text: 'cancel-on-pod2' }],
+        },
+      })
+    ).result.task;
+
+    // Cancel t2 before graceful shutdown.
+    const cancelT2 = await postRpc(port1, 4, 'CancelTask', { tenant: '', id: t2.id });
+    expect(cancelT2.result.status.state).toBe('TASK_STATE_CANCELED');
+
+    // Graceful shutdown with retain-pending: simulate borrowed-session queue clear captured
+    // in the final session archive.
+    await pod1.native.shutdown();
+    const archivedLogAfterShutdown = structuredClone(pod1.log);
+    archivedLogAfterShutdown.push({
+      type: 'agent/inbox/spliced',
+      seq: archivedLogAfterShutdown.length,
+      time: Date.now(),
+      data: { target: 'next-turn', start: 0, removedCount: 2, inserted: [] },
+    } as any);
+
+    // Pod 2 starts cold with wiped local state, empty-queue archived session log, and durableStore.
+    const pod2 = harness(archivedLogAfterShutdown, durableStore, true);
+    const { port: port2 } = await pod2.start();
+
+    // Cold CancelTask on t3 cancels without waking the agent.
+    const cancelT3 = await postRpc(port2, 5, 'CancelTask', { tenant: '', id: t3.id });
+    expect(cancelT3.result.status.state).toBe('TASK_STATE_CANCELED');
+    expect(pod2.agent.drive).not.toHaveBeenCalled();
+
+    // Cold inbox/get sees ONLY t1 (t2 and t3 are NOT resurrected).
+    const snap2 = await pod2.native.get('context');
+    expect(snap2.nextTurn).toHaveLength(1);
+    expect((snap2.nextTurn[0].message as any).messageId).toBe('retain-1');
+
+    // Another graceful shutdown + Pod 3 recycle confirms t3 cancellation is NOT resurrected.
+    await pod2.native.shutdown();
+    const pod3 = harness(structuredClone(pod2.log), durableStore, true);
+    await pod3.start();
+    const snap3 = await pod3.native.get('context');
+    expect(snap3.nextTurn).toHaveLength(1);
+    expect((snap3.nextTurn[0].message as any).messageId).toBe('retain-1');
+
+    // Wake on Pod 3 consumes t1 and settles it.
+    await pod3.native.wake('context');
+    await vi.waitFor(() => expect(pod3.consumed).toHaveLength(1));
+    const finalT1 = await durableStore.load(t1.id, new ServerCallContext());
+    expect(finalT1?.status?.state).toBe(TaskState.TASK_STATE_COMPLETED);
   });
 });

@@ -275,4 +275,112 @@ describe('dsh-a2a plugin', () => {
     ).json()) as any;
     expect(got.error).toBeDefined();
   });
+
+  it('uses an injected a2aTaskStore service across plugin restarts and invokes init/close', async () => {
+    const backing = new Map<string, any>();
+    const init = vi.fn(async () => {});
+    const close = vi.fn(async () => {});
+    const customStore = {
+      init,
+      close,
+      save: vi.fn(async (task: any, call: any) => {
+        backing.set(`${call.tenant ?? ''}:${task.id}`, structuredClone(task));
+      }),
+      load: vi.fn(async (taskId: string, call: any) => {
+        const hit = backing.get(`${call.tenant ?? ''}:${taskId}`);
+        return hit ? structuredClone(hit) : undefined;
+      }),
+      list: vi.fn(async (params: any, call: any) => {
+        const prefix = `${call.tenant ?? ''}:`;
+        const tasks = [...backing.entries()]
+          .filter(([k]) => k.startsWith(prefix))
+          .map(([, v]) => structuredClone(v))
+          .filter((t) => !params.contextId || t.contextId === params.contextId);
+        return { tasks, nextPageToken: '', pageSize: tasks.length, totalSize: tasks.length };
+      }),
+      delete: vi.fn(async (taskId: string, call: any) => {
+        backing.delete(`${call.tenant ?? ''}:${taskId}`);
+      }),
+    };
+
+    ctx.provide('a2aTaskStore', customStore);
+    ctx.provide('agents', {
+      create: async ({ sessionId }: { sessionId: string }) => {
+        const session = { id: sessionId };
+        return {
+          agent: {
+            session,
+            followup: () => {
+              ctx.emit(
+                'session/event',
+                session as never,
+                { type: 'turn/start', seq: 0, time: Date.now(), data: { turn: 1 } } as never,
+              );
+              ctx.emit(
+                'session/event',
+                session as never,
+                {
+                  type: 'turn/end',
+                  seq: 1,
+                  time: Date.now(),
+                  data: { turn: 1, reason: { kind: 'completed' } },
+                } as never,
+              );
+            },
+            cancel: () => {},
+            whenIdle: async () => {},
+          },
+          dispose: async () => {},
+        };
+      },
+    } as never);
+
+    const { port } = (await apply(ctx, config()))!;
+    expect(init).toHaveBeenCalledTimes(1);
+    const sent = (await (
+      await fetch(`http://127.0.0.1:${port}/a2a/`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'A2A-Version': '1.0' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'SendMessage',
+          params: {
+            tenant: '',
+            message: { messageId: 'm-injected', role: 'ROLE_USER', parts: [{ text: 'hello' }] },
+          },
+        }),
+      })
+    ).json()) as any;
+    const taskId = sent.result.task.id;
+    const contextId = sent.result.task.contextId;
+    await ctx.fiber.dispose();
+    expect(close).toHaveBeenCalledTimes(1);
+
+    // Cold replacement instance backed by the same injected KV store.
+    const ctx2 = new Context();
+    ctx2.provide('a2aTaskStore', customStore);
+    try {
+      const started2 = (await apply(ctx2, config()))!;
+      expect(init).toHaveBeenCalledTimes(2);
+      expect(await ctx2.a2aTasks.getContextId(taskId)).toBe(contextId);
+      const got = (await (
+        await fetch(`http://127.0.0.1:${started2.port}/a2a/`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'A2A-Version': '1.0' },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 2,
+            method: 'GetTask',
+            params: { tenant: '', id: taskId },
+          }),
+        })
+      ).json()) as any;
+      expect(got.result.id).toBe(taskId);
+      expect(got.result.contextId).toBe(contextId);
+    } finally {
+      await ctx2.fiber.dispose();
+    }
+    expect(close).toHaveBeenCalledTimes(2);
+  });
 });

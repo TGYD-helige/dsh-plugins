@@ -29,7 +29,13 @@ import { type CardSkill, startA2aServer } from './server.js';
 import { FilesystemTaskStore } from './stores/filesystem.js';
 import { GcsTaskStore } from './stores/gcs.js';
 import { RedisTaskStore } from './stores/redis.js';
-import { MemoryTaskStore, SanitizedTaskStore } from './task-store.js';
+import {
+  listShells,
+  type ManagedTaskStore,
+  MemoryTaskStore,
+  SanitizedTaskStore,
+  taskScopeKey,
+} from './task-store.js';
 
 export type { ExtendedAgentCardProvider } from '@a2a-js/sdk/server';
 export type { A2aApproval, A2aApprovalCodec, A2aApprovalReply } from './approval.js';
@@ -47,6 +53,7 @@ export type {
 export { INBOX_EXTENSION } from './inbox.js';
 export type { InboxChange } from './inbox-changes.js';
 export type { SubagentToolSource } from './translator.js';
+export { listShells, type ManagedTaskStore, taskScopeKey };
 
 /** Event emitted when one A2A user message enters the dsh inbox. */
 export const A2A_MESSAGE_ADMITTED_EVENT = 'a2a/message-admitted' as const;
@@ -280,7 +287,12 @@ function startPlugin(
       subagentTools: config.subagentTools,
     });
 
-    const store = createTaskStore(config);
+    const injectedStore = ctx.get('a2aTaskStore') as ManagedTaskStore | undefined;
+    const store = injectedStore
+      ? injectedStore instanceof SanitizedTaskStore
+        ? injectedStore
+        : new SanitizedTaskStore(injectedStore)
+      : createTaskStore(config);
     const inbox = config.inbox?.enabled
       ? new NativeInbox(
           ctx,
