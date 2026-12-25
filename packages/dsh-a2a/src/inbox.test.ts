@@ -1775,7 +1775,7 @@ describe('native A2A inbox', () => {
     expect(failedSseText).not.toContain('TASK_STATE_COMPLETED');
 
     // After flush recovers, late retry for the failed/discarded task returns TASK_STATE_FAILED
-    // and does NOT emit a spurious a2a/message-admitted event.
+    // and does NOT emit a spurious a2a/message-admitted event — both live and after restart.
     failFlush = false;
     const lateFailedTask = await sendRpc(3, {
       messageId: 'm-fail-json',
@@ -1785,6 +1785,23 @@ describe('native A2A inbox', () => {
     });
     expect(lateFailedTask.result.task.status.state).toBe('TASK_STATE_FAILED');
     expect(admittedEvents).toHaveLength(0);
+
+    // Cold restart with the failure-cleanup log and same TaskStore must preserve TASK_STATE_FAILED
+    // rather than replaying failure cleanup as an explicit user cancellation (-32602).
+    const coldAfterFail = harness(structuredClone(f.log), store, false);
+    const { port: coldFailPort } = await coldAfterFail.start();
+    const coldFailedRetry = await postRpc(coldFailPort, 30, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'm-fail-json',
+        contextId: 'context',
+        role: 'ROLE_USER',
+        parts: [{ text: 'first' }],
+      },
+    });
+    expect(coldFailedRetry.error).toBeUndefined();
+    expect(coldFailedRetry.result.task.status.state).toBe('TASK_STATE_FAILED');
 
     // 2. Concurrent retry genuinely overlapping entry.inFlight (different AdmissionGate keys:
     //    follow-up with taskId vs retry with contextId only) + late retry recovery.
@@ -2646,5 +2663,88 @@ describe('native A2A inbox', () => {
     expect(liveRetry.error?.code).toBe(-32602);
     expect(coldRetry.error?.code).toBe(-32602);
     expect(liveRetry.error?.message).toBe(coldRetry.error?.message);
+
+    // Also cover a follow-up waiting on TaskStore.checkpoint when the task is canceled:
+    // releasing B after cancel must record B as explicitly canceled so live & cold retries match.
+    const inner = new MemoryTaskStore();
+    let releaseCpB: (() => void) | undefined;
+    let gateNextCp = false;
+    const gatedInner: ManagedTaskStore = {
+      save: (t, c) => inner.save(t, c),
+      load: (id, c) => inner.load(id, c),
+      list: (p, c) => inner.list(p, c),
+      delete: (id, c) => inner.delete(id, c),
+      checkpoint: async (t, c) => {
+        if (gateNextCp) {
+          gateNextCp = false;
+          await new Promise<void>((resolve) => {
+            releaseCpB = resolve;
+          });
+        }
+        await inner.save(t, c);
+      },
+    };
+    const wrappedStore = new SanitizedTaskStore(gatedInner);
+    const podG1 = harness([], wrappedStore as unknown as MemoryTaskStore, false);
+    const { port: portG1 } = await podG1.start();
+
+    const taskG = (
+      await postRpc(portG1, 10, 'SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: true },
+        message: {
+          messageId: 'cp-cancel-A',
+          contextId: 'context',
+          role: 'ROLE_USER',
+          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+          parts: [{ text: 'park-A' }],
+        },
+      })
+    ).result.task;
+
+    gateNextCp = true;
+    const sendB = postRpc(portG1, 11, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'cp-cancel-B',
+        contextId: 'context',
+        taskId: taskG.id,
+        role: 'ROLE_USER',
+        metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+        parts: [{ text: 'gated-B' }],
+      },
+    });
+    await vi.waitFor(() => expect(releaseCpB).toBeTypeOf('function'));
+    const cancelTaskG = podG1.native.cancel(taskG.id);
+    releaseCpB!();
+    await Promise.all([sendB, cancelTaskG]);
+
+    const liveRetryB = await postRpc(portG1, 12, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'cp-cancel-B',
+        contextId: 'context',
+        taskId: taskG.id,
+        role: 'ROLE_USER',
+        parts: [{ text: 'gated-B' }],
+      },
+    });
+    const podG2 = harness(structuredClone(podG1.log), inner, false);
+    const { port: portG2 } = await podG2.start();
+    const coldRetryB = await postRpc(portG2, 13, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'cp-cancel-B',
+        contextId: 'context',
+        taskId: taskG.id,
+        role: 'ROLE_USER',
+        parts: [{ text: 'gated-B' }],
+      },
+    });
+    expect(liveRetryB.error?.code).toBe(-32602);
+    expect(coldRetryB.error?.code).toBe(-32602);
   });
 });
