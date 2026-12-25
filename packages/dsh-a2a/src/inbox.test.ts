@@ -12,7 +12,7 @@ import { A2aBridge } from './bridge.js';
 import { DshAgentExecutor } from './executor.js';
 import { INBOX_EXTENSION, NativeInbox } from './inbox.js';
 import { startA2aServer } from './server.js';
-import { MemoryTaskStore } from './task-store.js';
+import { type ManagedTaskStore, MemoryTaskStore, SanitizedTaskStore } from './task-store.js';
 
 const contexts: Context[] = [];
 const cleanups: Array<() => Promise<void>> = [];
@@ -80,7 +80,13 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-function harness(seed: SessionEvent[] = [], store = new MemoryTaskStore(), retainPending = false) {
+function harness(
+  seed: SessionEvent[] = [],
+  store: ManagedTaskStore = new MemoryTaskStore(),
+  retainPending = false,
+  streamUpdateIntervalMs = 0,
+  holdTurn?: Promise<void>,
+) {
   const ctx = new Context();
   contexts.push(ctx);
   const log = structuredClone(seed);
@@ -230,6 +236,7 @@ function harness(seed: SessionEvent[] = [], store = new MemoryTaskStore(), retai
                   { surfaceOp: { kind: 'append' } } as never,
                 );
               }
+              if (holdTurn) await holdTurn;
               session.append('turn/end', { turn, reason: { kind: 'completed' } });
             } catch {
               session.append('turn/end', {
@@ -268,8 +275,8 @@ function harness(seed: SessionEvent[] = [], store = new MemoryTaskStore(), retai
     resume: async () => handle,
   } as never);
   const bridge = new A2aBridge(ctx, { cwd: '/tmp' });
-  const native = new NativeInbox(ctx, bridge, store, retainPending);
-  const executor = new DshAgentExecutor(bridge);
+  const native = new NativeInbox(ctx, bridge, store, retainPending, false, streamUpdateIntervalMs);
+  const executor = new DshAgentExecutor(bridge, undefined, streamUpdateIntervalMs);
   const send = (
     id: string,
     options: { parked?: boolean; taskId?: string; target?: string } = {},
@@ -570,6 +577,52 @@ describe('native A2A inbox', () => {
     expect(restored.consumed).toHaveLength(1);
   });
 
+  it('coalesces streamed deltas for a task restored into the native inbox', async () => {
+    const store = new MemoryTaskStore();
+    const first = harness([], store, true);
+    const request = first.send('one', { parked: true });
+    await vi.waitFor(() => expect(first.agent.inbox.nextTurn).toHaveLength(1));
+    await first.native.shutdown();
+    await request.execution;
+
+    const restored = harness(structuredClone(first.log), store, true, 20);
+    await restored.start();
+    await restored.native.resolve('context');
+
+    const internals = restored.native as unknown as {
+      contexts: Map<
+        string,
+        {
+          tasks: Map<
+            string,
+            { bus: { on(name: 'event', listener: (event: Record<string, any>) => void): void } }
+          >;
+        }
+      >;
+    };
+    const task = internals.contexts.get('context')!.tasks.get('task-one')!;
+    const seen: Record<string, any>[] = [];
+    task.bus.on('event', (event) => seen.push(event));
+    // Restored work becomes active when its retained input is claimed.
+    restored.ctx.emit('agent/inbox/claimed', {
+      agent: restored.agent,
+      message: restored.agent.inbox.nextTurn[0]!,
+      turn: 1,
+    } as never);
+    for (const text of ['hel', 'lo ', 'there'])
+      restored.ctx.emit('agent/assistant-stream', {
+        agent: restored.agent,
+        frame: { type: 'chunk', chunk: { type: 'text-delta', index: 0, text } },
+      } as never);
+
+    const streamedTexts = () =>
+      seen
+        .filter((event) => event.kind === 'statusUpdate')
+        .map((event) => event.data.status?.message?.parts?.[0]?.content?.value);
+    expect(streamedTexts()).toEqual([]);
+    await vi.waitFor(() => expect(streamedTexts()).toEqual(['hello there']));
+  });
+
   it('resumes terminal retained input under a fresh task', async () => {
     const f = harness([], new MemoryTaskStore(), true);
     f.send('one', { parked: true });
@@ -779,6 +832,110 @@ describe('native A2A inbox', () => {
     expect(request.events.at(-1).data.status.state).toBe(TaskState.TASK_STATE_FAILED);
     expect(f.agent.inbox.nextTurn).toHaveLength(0);
     expect(f.consumed).toHaveLength(0);
+  });
+
+  it('releases a follow-up reservation on shutdown while a prior write is stalled', async () => {
+    const backend = new MemoryTaskStore();
+    const store = new SanitizedTaskStore(backend);
+    const f = harness([], store);
+    const first = f.send('one', { parked: true });
+    await vi.waitFor(() => expect(f.agent.inbox.nextTurn).toHaveLength(1));
+    const release = vi.fn(async () => {});
+    f.ctx.provide('a2aAdmission', { reserve: async () => true, release });
+    const context = new ServerCallContext();
+    const task = await store.load('task-one', context);
+    let resume!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    vi.spyOn(backend, 'save').mockReturnValueOnce(gate);
+    const write = store.checkpoint(task!, context);
+    const drain = vi.spyOn(store, 'drainWrites');
+    const second = f.send('two', { taskId: 'task-one', parked: true });
+    await vi.waitFor(() => expect(drain).toHaveBeenCalled());
+    const shutdown = f.native.shutdown();
+    try {
+      await vi.waitFor(() => expect(release).toHaveBeenCalledOnce());
+      expect(f.agent.send).toHaveBeenCalledOnce();
+    } finally {
+      resume();
+      await Promise.all([write, shutdown, first.execution, second.execution]);
+    }
+  });
+
+  it('preserves buffered text in the HTTP follow-up snapshot and managed history', async () => {
+    let resume!: () => void;
+    const hold = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    const backend = new MemoryTaskStore();
+    const store = new SanitizedTaskStore(backend);
+    const f = harness([], store, false, 3000, hold);
+    const server = await f.start();
+    const send = async (messageId: string, taskId?: string) => {
+      const response = await fetch(`http://127.0.0.1:${server.port}/a2a/`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'A2A-Version': '1.0' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'SendMessage',
+          params: {
+            message: {
+              messageId,
+              taskId,
+              contextId: 'context',
+              role: 'user',
+              parts: [{ text: messageId }],
+            },
+            configuration: { returnImmediately: true },
+          },
+        }),
+      });
+      return Task.fromJSON(((await response.json()) as { result: { task: unknown } }).result.task);
+    };
+    try {
+      const { id } = await send('one');
+      await vi.waitFor(() => expect(f.consumed).toHaveLength(1));
+      f.ctx.emit('agent/assistant-stream', {
+        agent: f.agent,
+        frame: { type: 'chunk', chunk: { type: 'text-delta', index: 0, text: 'earlier' } },
+      } as never);
+      const snapshot = await send('two', id);
+      const context = new ServerCallContext();
+      for (const task of [snapshot, await store.load(id, context), await backend.load(id, context)])
+        expect(task?.history.map((m) => m.parts[0].content?.value)).toEqual([
+          'one',
+          'earlier',
+          'two',
+        ]);
+    } finally {
+      resume();
+      await f.agent.whenIdle();
+    }
+  });
+
+  it('flushes pending text before a same-task follow-up publishes its snapshot', async () => {
+    const f = harness([], new MemoryTaskStore(), false, 3000);
+    const first = f.send('one', { parked: true });
+    await vi.waitFor(() => expect(f.agent.inbox.nextTurn).toHaveLength(1));
+    f.ctx.emit('agent/inbox/claimed', {
+      agent: f.agent,
+      message: f.agent.inbox.nextTurn[0]!,
+      turn: 1,
+    } as never);
+    f.ctx.emit('agent/assistant-stream', {
+      agent: f.agent,
+      frame: { type: 'chunk', chunk: { type: 'text-delta', index: 0, text: 'earlier' } },
+    } as never);
+    const second = f.send('two', { taskId: 'task-one', parked: true });
+    try {
+      await vi.waitFor(() => expect(second.events[0]?.kind).toBe('task'));
+      expect(first.events.at(-1).data.status.message?.parts[0].content.value).toBe('earlier');
+    } finally {
+      await f.native.cancel('task-one');
+      await Promise.all([first.execution, second.execution]);
+    }
   });
 
   it('rejects duplicate follow-up admission without terminating the accepted task', async () => {

@@ -34,7 +34,7 @@ const MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024;
 const DOWNLOAD_TIMEOUT_MS = 30_000;
 
 /** Stop waiting even when a backend cannot cancel its underlying work. */
-async function abortable<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+export async function abortable<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return work;
   let onAbort!: () => void;
   try {

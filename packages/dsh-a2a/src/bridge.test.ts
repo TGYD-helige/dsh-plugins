@@ -1114,6 +1114,37 @@ describe('A2aBridge + DshAgentExecutor', () => {
     expect(final.metadata?.usage).toEqual({ inputTokens: 3, outputTokens: 4 });
   });
 
+  it('coalesces streamed deltas when streamUpdateIntervalMs is configured', async () => {
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    runScript = (fake) => {
+      fake.emit([event('turn/start', { turn: 1 })]);
+      fake.stream([textDelta('hel'), textDelta('lo '), textDelta('there')]);
+      void hold.then(() =>
+        fake.emit([assistantMessage('hello there'), turnEnd({ kind: 'completed' })]),
+      );
+    };
+    const executor = new DshAgentExecutor(bridge, undefined, 20);
+    const bus = new DefaultExecutionEventBus();
+    const { seen, isFinished } = collect(bus);
+    const execution = executor.execute(requestContext(userMessage('hi'), 't1', 'ctx1'), bus);
+    try {
+      await vi.waitFor(() =>
+        expect(statusUpdates(seen).some((status) => textOfStatus(status) === 'hello there')).toBe(
+          true,
+        ),
+      );
+      expect(statusUpdates(seen).map(textOfStatus).filter(Boolean)).toEqual(['hello there']);
+    } finally {
+      release();
+      await execution;
+    }
+    expect(isFinished()).toBe(true);
+    expect(textOfStatus(statusUpdates(seen).at(-1))).toBe('hello there');
+  });
+
   it('awaits admission before enqueueing and fails the task when admission rejects', async () => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
@@ -1623,13 +1654,19 @@ describe('A2aBridge + DshAgentExecutor', () => {
       if (fake.prompts.length === 2)
         fake.emit([assistantMessage('second'), turnEnd({ kind: 'completed' })]);
     };
-    const executor = new DshAgentExecutor(bridge);
+    const executor = new DshAgentExecutor(bridge, undefined, 3000);
     const firstBus = new DefaultExecutionEventBus();
     const first = collect(firstBus);
     const firstRun = executor.execute(requestContext(userMessage('one'), 't1', 'ctx1'), firstBus);
     await vi.waitFor(() => expect(agents.created[0]?.prompts).toEqual(['one']));
 
+    agents.created[0].stream([textDelta('first')]);
+    const order: string[] = [];
+    firstBus.on('event', (event) => {
+      if (event.kind === 'statusUpdate') order.push(textOfStatus(event.data) ?? '');
+    });
     const secondBus = new DefaultExecutionEventBus();
+    secondBus.once('event', (event) => order.push(event.kind));
     const second = collect(secondBus);
     const secondRun = executor.execute(requestContext(userMessage('two'), 't1', 'ctx1'), secondBus);
     await new Promise((resolve) => setImmediate(resolve));
@@ -1640,6 +1677,7 @@ describe('A2aBridge + DshAgentExecutor', () => {
     expect(agents.created[0].prompts).toEqual(['one', 'two']);
     expect(textOfStatus(statusUpdates(first.seen).at(-1))).toBe('first');
     expect(textOfStatus(statusUpdates(second.seen).at(-1))).toBe('second');
+    expect(order.slice(0, 2)).toEqual(['first', 'task']);
     expect(first.isFinished()).toBe(true);
     expect(second.isFinished()).toBe(true);
   });

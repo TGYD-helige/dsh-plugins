@@ -21,6 +21,7 @@ import type { A2aBridge, TaskEntry } from './bridge.js';
 import { InboxChanges } from './inbox-changes.js';
 import type { A2aTurnContext } from './index.js';
 import type { A2aServer } from './server.js';
+import { coalesceStreamUpdates, flushStreamUpdates } from './stream-update-coalescer.js';
 import {
   commitInboxInput,
   findRecoveryCandidates,
@@ -258,6 +259,7 @@ export class NativeInbox implements A2aInbox {
     private readonly store: ManagedTaskStore,
     private readonly retainPending = false,
     notifications = false,
+    private readonly streamUpdateIntervalMs = 0,
   ) {
     this.changes = new InboxChanges(
       ctx,
@@ -1500,6 +1502,11 @@ export class NativeInbox implements A2aInbox {
         }
         let acceptedHistory: Message[];
         try {
+          // Let the SDK process the previous delta before reading live history for this follow-up.
+          if (task.task.history.length) {
+            flushStreamUpdates(task.bus);
+            await this.store.drainWrites?.(task.task.id, abort.signal);
+          }
           const saved = await this.store.load(task.task.id, context);
           if (unavailable()) {
             await releaseReservation();
@@ -1597,6 +1604,11 @@ export class NativeInbox implements A2aInbox {
     const { userMessage, taskId, contextId, context } = request;
     let task: TaskRun | undefined;
     let ownsTask = false;
+    const snapshotTask = () => {
+      if (!task) return;
+      if (task.bus !== bus) flushStreamUpdates(task.bus);
+      bus.publish(AgentEvent.task(structuredClone(task.task)));
+    };
     try {
       const controls = this.controls(userMessage);
       const run = await this.context(contextId, context);
@@ -1623,12 +1635,18 @@ export class NativeInbox implements A2aInbox {
       }
       const preadmitted = this.preadmitted.get(context)?.delete(userMessage.messageId);
       if (!preadmitted)
-        await this.admit(run, task, userMessage, context, controls.target, controls.wakeup, () =>
-          bus.publish(AgentEvent.task(structuredClone(task!.task))),
+        await this.admit(
+          run,
+          task,
+          userMessage,
+          context,
+          controls.target,
+          controls.wakeup,
+          snapshotTask,
         );
       else {
         task.pendingRequests--;
-        bus.publish(AgentEvent.task(structuredClone(task.task)));
+        snapshotTask();
       }
       this.settle(run, task);
       await task.done;
@@ -1636,7 +1654,7 @@ export class NativeInbox implements A2aInbox {
     } catch (error) {
       if (task?.settled || (this.stopping && this.retainPending)) return;
       if (task && !ownsTask) {
-        bus.publish(AgentEvent.task(structuredClone(task.task)));
+        snapshotTask();
         return;
       }
       const text = error instanceof Error ? error.message : String(error);
@@ -1684,7 +1702,10 @@ export class NativeInbox implements A2aInbox {
     for (const message of committed) commitInboxInput(snapshot.history, message);
 
     if (!this.server) throw new Error('A2A task recovery requires the running server.');
-    const bus = this.server.restoreTask(snapshot, context);
+    const bus = coalesceStreamUpdates(
+      this.server.restoreTask(snapshot, context),
+      this.streamUpdateIntervalMs,
+    );
     const restored = this.task(snapshot, bus, context);
     run.tasks.set(snapshot.id, restored);
     void restored.done.finally(() => bus.finished());
