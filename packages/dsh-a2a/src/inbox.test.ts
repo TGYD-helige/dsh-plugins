@@ -1803,6 +1803,36 @@ describe('native A2A inbox', () => {
     expect(coldFailedRetry.error).toBeUndefined();
     expect(coldFailedRetry.result.task.status.state).toBe('TASK_STATE_FAILED');
 
+    // Also cover split state where the archive was truncated immediately before the failure
+    // cleanup splice (so recovery itself calls inbox.remove for the FAILED snapshot):
+    // retrying m-fail-json must still return TASK_STATE_FAILED, not -32602.
+    const truncatedBeforeCleanup = structuredClone(
+      f.log.slice(
+        0,
+        f.log.findIndex(
+          (e) =>
+            e.type === 'agent/inbox/spliced' &&
+            (e.data as any).outcome === 'canceled' &&
+            (e.data as any).removedCount === 1,
+        ),
+      ),
+    );
+    expect(truncatedBeforeCleanup.length).toBeGreaterThan(0);
+    const coldTruncated = harness(truncatedBeforeCleanup, store, false);
+    const { port: coldTruncPort } = await coldTruncated.start();
+    const coldTruncRetry = await postRpc(coldTruncPort, 31, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'm-fail-json',
+        contextId: 'context',
+        role: 'ROLE_USER',
+        parts: [{ text: 'first' }],
+      },
+    });
+    expect(coldTruncRetry.error).toBeUndefined();
+    expect(coldTruncRetry.result.task.status.state).toBe('TASK_STATE_FAILED');
+
     // 2. Concurrent retry genuinely overlapping entry.inFlight (different AdmissionGate keys:
     //    follow-up with taskId vs retry with contextId only) + late retry recovery.
     const baseTask = await sendRpc(4, {
@@ -2746,5 +2776,75 @@ describe('native A2A inbox', () => {
     });
     expect(liveRetryB.error?.code).toBe(-32602);
     expect(coldRetryB.error?.code).toBe(-32602);
+  });
+
+  it('rejects prepare when an unconfirmed claimed task is canceled while waiting for admission confirmation', async () => {
+    const store = new MemoryTaskStore();
+    const f = harness([], store, false);
+    let releaseFirstStep!: () => void;
+    let releaseSecondFlush: (() => void) | undefined;
+    let gateNextFlush = false;
+    const beforeStepMessageIds: string[] = [];
+    f.ctx.on('a2a/before-step', async (detail) => {
+      beforeStepMessageIds.push(detail.a2aMessage.messageId);
+      if (detail.a2aMessage.messageId === 'prep-run-1') {
+        await new Promise<void>((resolve) => {
+          releaseFirstStep = resolve;
+        });
+      }
+    });
+    f.ctx.provide('sessions', {
+      flush: vi.fn(async () => {
+        if (gateNextFlush) {
+          gateNextFlush = false;
+          await new Promise<void>((resolve) => {
+            releaseSecondFlush = resolve;
+          });
+        }
+        return true;
+      }),
+    } as never);
+    const { port } = await f.start();
+
+    const firstReq = postRpc(port, 1, 'SendMessage', {
+      tenant: '',
+      message: {
+        messageId: 'prep-run-1',
+        contextId: 'context',
+        role: 'ROLE_USER',
+        parts: [{ text: 'first' }],
+      },
+    });
+    await vi.waitFor(() => expect(releaseFirstStep).toBeTypeOf('function'));
+
+    gateNextFlush = true;
+    const secondReq = postRpc(port, 2, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'prep-cancel-2',
+        contextId: 'context',
+        role: 'ROLE_USER',
+        parts: [{ text: 'second' }],
+      },
+    });
+    await vi.waitFor(() => expect(releaseSecondFlush).toBeTypeOf('function'));
+
+    // Find the second task's ID from the pending inbox before releasing the first step.
+    const secondTaskId = (f.agent.inbox.nextTurn[0]!.source as any).taskId as string;
+
+    // Release first turn so the active driver claims prep-cancel-2 and waits in prepare().
+    releaseFirstStep();
+    await firstReq;
+    await vi.waitFor(() => expect(f.agent.inbox.nextTurn).toHaveLength(0));
+
+    // Cancel second task while prepare() is waiting for confirmAdmission, then release flush.
+    const cancelSecond = f.native.cancel(secondTaskId);
+    releaseSecondFlush!();
+    await Promise.all([secondReq, cancelSecond]);
+    await f.agent.whenIdle();
+
+    expect(beforeStepMessageIds).toEqual(['prep-run-1']);
+    expect(f.consumed).toHaveLength(1);
   });
 });

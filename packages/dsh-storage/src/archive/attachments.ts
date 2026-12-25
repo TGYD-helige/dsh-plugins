@@ -128,18 +128,11 @@ export function extractAttachmentRefsFromEvent(event: any): TypedAttachmentRef[]
     return extractAttachmentRefsFromContent(data.message?.content);
   }
   if (event.type === 'agent/inbox/spliced' && Array.isArray(data.inserted)) {
-    const refs: TypedAttachmentRef[] = [];
-    const seen = new Set<string>();
+    const blocks: unknown[] = [];
     for (const item of data.inserted) {
-      for (const ref of extractAttachmentRefsFromContent(item?.content)) {
-        const key = `${ref.kind}:${ref.ref.attachmentId}`;
-        if (!seen.has(key)) {
-          seen.add(key);
-          refs.push(ref);
-        }
-      }
+      if (Array.isArray(item?.content)) blocks.push(...item.content);
     }
-    return refs;
+    return extractAttachmentRefsFromContent(blocks);
   }
   return [];
 }
