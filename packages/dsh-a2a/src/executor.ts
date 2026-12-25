@@ -24,7 +24,7 @@ import { AgentEvent, STATE_HEADERS_KEY } from '@a2a-js/sdk/server';
 import { AdmissionGate } from './admission.js';
 import { ApprovalReplyError } from './approval.js';
 import type { A2aBridge } from './bridge.js';
-import { coalesceStreamUpdates } from './stream-update-coalescer.js';
+import { coalesceStreamUpdates, flushStreamUpdates } from './stream-update-coalescer.js';
 import { agentTextMessage, terminalStatusUpdate } from './translator.js';
 
 export class DshAgentExecutor implements AgentExecutor {
@@ -110,6 +110,7 @@ export class DshAgentExecutor implements AgentExecutor {
       }
       const content = await this.bridge.buildContent(userMessage, contextId, undefined, taskId);
       const { entry, freshTask } = await this.bridge.ensureTask(taskId, contextId);
+      if (!freshTask && entry.bus) flushStreamUpdates(entry.bus);
       eventBus.publish(
         freshTask
           ? // First contact: the submitted anchor carries the user message

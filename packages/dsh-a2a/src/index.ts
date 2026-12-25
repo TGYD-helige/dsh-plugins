@@ -147,7 +147,7 @@ export const Config = Schema.object({
     .max(2_147_483_647)
     .default(0)
     .description(
-      'Minimum milliseconds between streamed text/reasoning status updates. Deltas in the interval are combined; 0 publishes every delta.',
+      'Maximum wait in milliseconds to combine consecutive text or reasoning deltas. Other events flush pending text; 0 publishes every delta.',
     ),
   /** Working directory for agents spawned by A2A tasks. Must be absolute. */
   cwd: Schema.string().default(process.cwd()),

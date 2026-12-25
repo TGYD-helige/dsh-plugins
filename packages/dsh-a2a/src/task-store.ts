@@ -26,6 +26,7 @@ import {
   TaskState,
 } from '@a2a-js/sdk';
 import { resolveUserScope, type ServerCallContext, type TaskStore } from '@a2a-js/sdk/server';
+import { abortable } from './content.js';
 
 function inboxMetadata(message: Message): Record<string, unknown> {
   const value = message.metadata?.dshAgent;
@@ -71,7 +72,7 @@ export function sanitizeTask(task: Task): Task {
 export interface ManagedTaskStore extends TaskStore {
   /** Conservative discovery only; does not establish that input is safe to execute. */
   recoveryCandidates?(context: ServerCallContext): Promise<string[]>;
-  drainWrites?(taskId: string): Promise<void>;
+  drainWrites?(taskId: string, signal: AbortSignal): Promise<void>;
   /** Durable admission checkpoint even when task state has not changed. */
   checkpoint?(task: Task, context: ServerCallContext): Promise<void>;
   init?(): Promise<void>;
@@ -212,13 +213,14 @@ export class SanitizedTaskStore implements ManagedTaskStore {
     this.terminalStates.delete(taskId);
   }
 
-  async drainWrites(taskId: string): Promise<void> {
+  async drainWrites(taskId: string, signal: AbortSignal): Promise<void> {
     let pending: Promise<void> | undefined;
     do {
       pending = this.writes.get(taskId);
-      await pending;
+      if (pending) await abortable(pending, signal);
       // SDK event processing resumes after save and can queue another write.
       await new Promise<void>((resolve) => setImmediate(resolve));
+      signal.throwIfAborted();
     } while (this.writes.get(taskId) !== pending);
   }
 

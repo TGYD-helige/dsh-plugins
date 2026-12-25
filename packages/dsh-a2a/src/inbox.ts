@@ -1505,7 +1505,7 @@ export class NativeInbox implements A2aInbox {
           // Let the SDK process the previous delta before reading live history for this follow-up.
           if (task.task.history.length) {
             flushStreamUpdates(task.bus);
-            await this.store.drainWrites?.(task.task.id);
+            await this.store.drainWrites?.(task.task.id, abort.signal);
           }
           const saved = await this.store.load(task.task.id, context);
           if (unavailable()) {

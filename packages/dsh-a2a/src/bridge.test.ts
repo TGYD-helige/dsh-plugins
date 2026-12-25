@@ -1654,13 +1654,19 @@ describe('A2aBridge + DshAgentExecutor', () => {
       if (fake.prompts.length === 2)
         fake.emit([assistantMessage('second'), turnEnd({ kind: 'completed' })]);
     };
-    const executor = new DshAgentExecutor(bridge);
+    const executor = new DshAgentExecutor(bridge, undefined, 3000);
     const firstBus = new DefaultExecutionEventBus();
     const first = collect(firstBus);
     const firstRun = executor.execute(requestContext(userMessage('one'), 't1', 'ctx1'), firstBus);
     await vi.waitFor(() => expect(agents.created[0]?.prompts).toEqual(['one']));
 
+    agents.created[0].stream([textDelta('first')]);
+    const order: string[] = [];
+    firstBus.on('event', (event) => {
+      if (event.kind === 'statusUpdate') order.push(textOfStatus(event.data) ?? '');
+    });
     const secondBus = new DefaultExecutionEventBus();
+    secondBus.once('event', (event) => order.push(event.kind));
     const second = collect(secondBus);
     const secondRun = executor.execute(requestContext(userMessage('two'), 't1', 'ctx1'), secondBus);
     await new Promise((resolve) => setImmediate(resolve));
@@ -1671,6 +1677,7 @@ describe('A2aBridge + DshAgentExecutor', () => {
     expect(agents.created[0].prompts).toEqual(['one', 'two']);
     expect(textOfStatus(statusUpdates(first.seen).at(-1))).toBe('first');
     expect(textOfStatus(statusUpdates(second.seen).at(-1))).toBe('second');
+    expect(order.slice(0, 2)).toEqual(['first', 'task']);
     expect(first.isFinished()).toBe(true);
     expect(second.isFinished()).toBe(true);
   });
