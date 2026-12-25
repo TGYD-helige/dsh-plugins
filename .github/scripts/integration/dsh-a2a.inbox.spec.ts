@@ -4546,18 +4546,22 @@ describe('graceful retention', () => {
       [textResponse('done-A'), textResponse('done-B')],
       'retain-pending',
     );
-    let flushCount = 0;
     const realFlush = second.ctx.sessions.flush.bind(second.ctx.sessions);
-    const flushSpy = vi.spyOn(second.ctx.sessions, 'flush').mockImplementation(async (session) => {
-      flushCount++;
-      if (flushCount === 2) throw new Error('transient second flush failure');
-      return realFlush(session);
-    });
+    const flushSpy = vi
+      .spyOn(second.ctx.sessions, 'flush')
+      .mockImplementationOnce(realFlush)
+      .mockRejectedValueOnce(new Error('transient second flush failure'));
     try {
-      await expect(second.inbox.resolve('graceful')).rejects.toThrow(
+      const originalScope = new ServerCallContext({ tenant: '' });
+      const otherScope = new ServerCallContext({ tenant: 'other-tenant' });
+      await expect(second.inbox.resolve('graceful', originalScope)).rejects.toThrow(
         'transient second flush failure',
       );
-      const restored = await second.inbox.resolve('graceful');
+      // A different tenant/owner scope must not hijack the partially initialized binding.
+      await expect(second.inbox.resolve('graceful', otherScope)).rejects.toThrow(
+        /different tenant or owner scope/i,
+      );
+      const restored = await second.inbox.resolve('graceful', originalScope);
       expect(restored.inbox.nextTurn.map((m) => m.content[0].text)).toEqual([
         'parked-A',
         'parked-B',
