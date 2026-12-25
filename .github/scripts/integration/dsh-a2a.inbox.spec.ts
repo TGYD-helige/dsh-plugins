@@ -3870,4 +3870,57 @@ describe('graceful retention', () => {
       );
     },
   );
+
+  it('honors a single wake requested during a canceled mixed-claim turn while preserving expectedIds', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'a2a-mixed-cancel-early-wake-'));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const f = await host(root, [textResponse('done')], 'cancel');
+    const taskA = await f.send('steer-A', { wakeup: false });
+    const taskB = await f.send('turn-B', { wakeup: false });
+    const agent = await f.inbox.resolve('graceful');
+    await expect.poll(() => agent.inbox.nextTurn.length).toBe(2);
+
+    const [msgA, msgB] = agent.inbox.nextTurn;
+    agent.inbox.remove(msgA.id);
+    agent.inbox.append('next-step', msgA);
+
+    let releaseAssemble!: () => void;
+    const assemble = f.ctx.systemPrompt.assemble.bind(f.ctx.systemPrompt);
+    let gated = true;
+    f.ctx.systemPrompt.assemble = async (...args) => {
+      if (gated) {
+        gated = false;
+        await new Promise<void>((resolve) => {
+          releaseAssemble = resolve;
+        });
+      }
+      return assemble(...args);
+    };
+
+    await f.inbox.wake('graceful');
+    await expect.poll(() => typeof releaseAssemble).toBe('function');
+
+    // Await CancelTask(A) while assembly is still gated, then wake BEFORE releasing assembly.
+    expect((await f.rpc('CancelTask', { id: taskA.id })).result.status.state).toBe(
+      'TASK_STATE_CANCELED',
+    );
+    // An unrelated expectedIds filter must be ignored and not latch a deferred wake.
+    expect(await f.inbox.wake('graceful', new Set(['unrelated-id']))).toEqual([]);
+    // Matching expectedIds (or unfiltered wake) latches a single wake for B once turn/end restores it.
+    expect(await f.inbox.wake('graceful', new Set([msgB.id]))).toEqual([]);
+    releaseAssemble();
+
+    await expect
+      .poll(async () => (await f.rpc('GetTask', { id: taskB.id })).result.status.state)
+      .toBe('TASK_STATE_COMPLETED');
+    expect((await f.rpc('GetTask', { id: taskA.id })).result.status.state).toBe(
+      'TASK_STATE_CANCELED',
+    );
+    expect(f.adapter.requests).toHaveLength(1);
+    const userMessages = agent.session
+      .snapshotEvents()
+      .filter((event) => event.type === 'user/message');
+    expect(userMessages).toHaveLength(1);
+    expect(userMessages[0].data.content[0].text).toBe('turn-B');
+  });
 });

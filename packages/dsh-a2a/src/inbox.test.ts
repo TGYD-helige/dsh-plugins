@@ -3245,4 +3245,101 @@ describe('native A2A inbox', () => {
       );
     });
   });
+
+  it('retains uncommitted survivor claims after a failed prepend and retries on wake', async () => {
+    const inner = new MemoryTaskStore();
+    const store = new SanitizedTaskStore(inner);
+    const f = harness([], store, false);
+    let releaseGap!: () => void;
+    f.hooks.beforePreStep = async (messages) => {
+      if (messages.length === 2) {
+        await new Promise<void>((resolve) => {
+          releaseGap = resolve;
+        });
+        throw new Error('aborted during systemPrompt.assemble');
+      }
+    };
+    const { port } = await f.start();
+    const taskA = (
+      await postRpc(port, 20, 'SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: true },
+        message: {
+          messageId: 'retry-prepend-A',
+          contextId: 'context',
+          role: 'ROLE_USER',
+          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+          parts: [{ text: 'active-A' }],
+        },
+      })
+    ).result.task;
+    const taskB = (
+      await postRpc(port, 21, 'SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: true },
+        message: {
+          messageId: 'retry-prepend-B',
+          contextId: 'context',
+          role: 'ROLE_USER',
+          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+          parts: [{ text: 'survivor-B' }],
+        },
+      })
+    ).result.task;
+
+    const msgA = f.agent.inbox.nextTurn[0]!;
+    const msgB = f.agent.inbox.nextTurn[1]!;
+    f.agent.session.append('agent/inbox/spliced', {
+      target: 'next-turn',
+      start: 0,
+      removedCount: 1,
+      inserted: [],
+    } as never);
+    f.agent.inbox.append('next-step', msgA);
+
+    await f.native.wake('context');
+    await vi.waitFor(() => expect(releaseGap).toBeTypeOf('function'));
+
+    let remainingFailures = 2;
+    const realPrepend = f.agent.inbox.prepend.bind(f.agent.inbox);
+    f.agent.inbox.prepend = ((target, message) => {
+      if (remainingFailures > 0) {
+        remainingFailures--;
+        throw new Error('transient prepend failure');
+      }
+      return realPrepend(target, message);
+    }) as typeof f.agent.inbox.prepend;
+
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const cancelA = f.native.cancel(taskA.id);
+      f.agent.session.append('turn/end', { turn: 1, reason: { kind: 'aborted' } } as never);
+      releaseGap();
+      await cancelA;
+      await f.agent.whenIdle();
+
+      expect(
+        errors.mock.calls.some((args) => String(args[0]).includes('failed to requeue claimed')),
+      ).toBe(true);
+      expect(f.agent.inbox.nextTurn).toEqual([]);
+      expect(f.consumed).toEqual([]);
+
+      // Second prepend failure surfaces to the caller and still preserves B's uncommitted claim.
+      f.hooks.beforePreStep = undefined;
+      await expect(f.native.wake('context')).rejects.toThrow('transient prepend failure');
+      expect(f.agent.inbox.nextTurn).toEqual([]);
+
+      // Next wake succeeds in requeuing B and completes it once.
+      await f.native.wake('context');
+      await f.agent.whenIdle();
+      expect(f.consumed).toEqual([msgB.id]);
+      await vi.waitFor(async () => {
+        expect((await inner.load(taskB.id, new ServerCallContext()))?.status?.state).toBe(
+          TaskState.TASK_STATE_COMPLETED,
+        );
+      });
+    } finally {
+      errors.mockRestore();
+    }
+  });
 });

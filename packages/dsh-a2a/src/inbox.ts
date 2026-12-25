@@ -252,6 +252,7 @@ interface ContextRun {
   unconfirmedAdmissions: Map<string, UnconfirmedAdmission>;
   canceledMessages: Set<string>;
   pendingRequeue?: Promise<void>;
+  pendingWake?: { all: boolean; expectedIds: Set<string> };
   retained: Record<InboxTarget, UserMessage[]>;
 }
 
@@ -2431,42 +2432,85 @@ export class NativeInbox implements A2aInbox {
 
   private scheduleRequeue(run: ContextRun): void {
     if (run.pendingRequeue) return;
-    const scheduled = new Promise<void>((resolve) => {
-      queueMicrotask(() => {
-        try {
-          if (this.contexts.get(run.entry.sessionId) === run && !this.stopping && !run.discardInput)
-            this.requeueClaimed(run);
-        } catch (error) {
-          console.error('[dsh-a2a] failed to requeue claimed inputs:', error);
-        } finally {
-          if (run.pendingRequeue === scheduled) run.pendingRequeue = undefined;
-          resolve();
-        }
+    const scheduled = Promise.resolve()
+      .then(() => {
+        if (this.contexts.get(run.entry.sessionId) !== run || this.stopping || run.discardInput)
+          return;
+        this.requeueClaimed(run);
+        const deferredWake = run.pendingWake;
+        if (!deferredWake || run.paused) return;
+        run.pendingWake = undefined;
+        const pending = this.pending(run);
+        if (
+          !pending.length ||
+          (!deferredWake.all && !pending.some(({ id }) => deferredWake.expectedIds.has(id)))
+        )
+          return;
+        this.wakeAgent(run.entry.handle.agent);
+        const taskIds = [
+          ...new Set(
+            pending.flatMap((input) => (input.source.kind === 'a2a' ? [input.source.taskId] : [])),
+          ),
+        ];
+        this.observe('woken', run, { taskIds });
+      })
+      .finally(() => {
+        if (run.pendingRequeue === scheduled) run.pendingRequeue = undefined;
       });
+    scheduled.catch((error) => {
+      console.error('[dsh-a2a] failed to requeue claimed inputs:', error);
     });
     run.pendingRequeue = scheduled;
   }
 
   private requeueClaimed(run: ContextRun): void {
-    const claimedTasks = [...run.tasks.values()].filter((task) => task.claimedInputs?.length);
-    const discardTasks = [...run.tasks.values()].filter((task) => task.discardInput);
-    if (!claimedTasks.length && !discardTasks.length) return;
-    for (const task of discardTasks) {
-      this.discard(run, task.task.id, task.task.status?.state === TaskState.TASK_STATE_CANCELED);
+    const claimedTasks: TaskRun[] = [];
+    const discardedIds = new Set<string>();
+    const canceledIds = new Set<string>();
+    for (const task of run.tasks.values()) {
+      if (task.claimedInputs?.length) claimedTasks.push(task);
+      if (task.discardInput) {
+        discardedIds.add(task.task.id);
+        if (task.task.status?.state === TaskState.TASK_STATE_CANCELED)
+          canceledIds.add(task.task.id);
+      }
+    }
+    if (!claimedTasks.length && !discardedIds.size) return;
+    if (discardedIds.size) {
+      for (const [messageId, entry] of run.unconfirmedAdmissions) {
+        if (discardedIds.has(entry.taskId)) run.unconfirmedAdmissions.delete(messageId);
+      }
+    }
+    const queuedIds = new Set<string>();
+    for (const message of this.pending(run)) {
+      if (message.source.kind === 'a2a' && discardedIds.has(message.source.taskId)) {
+        if (canceledIds.has(message.source.taskId)) this.recordCanceledMessage(run, message.source);
+        run.entry.handle.agent.inbox.remove(message.id);
+        continue;
+      }
+      queuedIds.add(message.id);
     }
     if (!claimedTasks.length) return;
     const committed = this.committedMessageIds(run);
-    const queuedIds = new Set<string>(this.pending(run).map((pending) => pending.id));
     for (const task of claimedTasks) {
       const inputs = task.claimedInputs;
-      task.claimedInputs = undefined;
-      if (!inputs || task.settled || task.discardInput || run.discardInput) continue;
-      for (const message of [...inputs].reverse()) {
-        if (message.source.kind !== 'a2a' || committed.has(message.id) || queuedIds.has(message.id))
-          continue;
-        run.entry.handle.agent.inbox.prepend(message.source.target, message);
-        queuedIds.add(message.id);
+      if (!inputs || task.settled || task.discardInput || run.discardInput) {
+        task.claimedInputs = undefined;
+        continue;
       }
+      for (let index = inputs.length - 1; index >= 0; index--) {
+        const message = inputs[index]!;
+        if (
+          message.source.kind === 'a2a' &&
+          !committed.has(message.id) &&
+          !queuedIds.has(message.id)
+        ) {
+          run.entry.handle.agent.inbox.prepend(message.source.target, message);
+          queuedIds.add(message.id);
+        }
+        inputs.splice(index, 1);
+      }
+      if (!inputs.length) task.claimedInputs = undefined;
     }
   }
 
@@ -2474,6 +2518,7 @@ export class NativeInbox implements A2aInbox {
     const run = await this.context(contextId);
     if (run.paused) return;
     run.paused = true;
+    run.pendingWake = undefined;
     for (const admission of run.admissions) admission.abort();
     run.entry.handle.agent.cancel({ kind: 'user' }, { keepInbox: true });
     await run.entry.handle.agent.whenIdle();
@@ -2484,8 +2529,38 @@ export class NativeInbox implements A2aInbox {
   async wake(contextId: string, expectedIds?: ReadonlySet<string>): Promise<string[]> {
     const run = await this.context(contextId);
     if (run.pendingRequeue) await run.pendingRequeue;
+    if (!run.active && !run.discardInput && !this.stopping) this.requeueClaimed(run);
     const agent = run.entry.handle.agent;
     const pending = this.pending(run);
+    const hasCancelingClaims = Boolean(
+      run.active &&
+        (run.active.discardInput ||
+          run.active.task.status?.state === TaskState.TASK_STATE_CANCELED) &&
+        [...run.tasks.values()].some(
+          (task) => !task.settled && !task.discardInput && task.claimedInputs?.length,
+        ),
+    );
+    if (
+      hasCancelingClaims &&
+      (!pending.length || (expectedIds && !pending.some(({ id }) => expectedIds.has(id))))
+    ) {
+      const matchesClaimed =
+        !expectedIds ||
+        [...run.tasks.values()].some(
+          (task) =>
+            !task.settled &&
+            !task.discardInput &&
+            task.claimedInputs?.some(({ id }) => expectedIds.has(id)),
+        );
+      if (matchesClaimed) {
+        run.paused = false;
+        const wakeState = run.pendingWake ?? { all: false, expectedIds: new Set<string>() };
+        if (!expectedIds) wakeState.all = true;
+        else for (const id of expectedIds) wakeState.expectedIds.add(id);
+        run.pendingWake = wakeState;
+      }
+      return [];
+    }
     if (expectedIds && !pending.some(({ id }) => expectedIds.has(id))) return [];
     run.paused = false;
     this.wakeAgent(agent);
@@ -2503,6 +2578,7 @@ export class NativeInbox implements A2aInbox {
     const run = this.contexts.get(contextId);
     if (!run) return;
     run.discardInput = true;
+    run.pendingWake = undefined;
     const taskIds = [
       ...new Set(
         [...run.tasks.values()]
