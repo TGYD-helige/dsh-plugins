@@ -125,6 +125,7 @@ function harness(
   let activity: Promise<void> | undefined;
   let aborted = false;
   const consumed: string[] = [];
+  const hooks: { beforePreStep?: (messages: UserMessage[]) => Promise<void> | void } = {};
   const agent = {
     id: 'context',
     session,
@@ -213,6 +214,7 @@ function harness(
                 ctx.emit('agent/inbox/claimed', { agent, message, turn });
             }
             try {
+              await hooks.beforePreStep?.(messages);
               await ctx.waterfall(
                 'agent/pre-step',
                 {
@@ -322,7 +324,7 @@ function harness(
     cleanups.push(() => bridge.dispose());
     return server;
   };
-  return { ctx, native, bridge, store, agent, log, consumed, send, handle, start };
+  return { ctx, native, bridge, store, agent, log, consumed, send, handle, start, hooks };
 }
 
 describe('native A2A inbox', () => {
@@ -2801,11 +2803,14 @@ describe('native A2A inbox', () => {
   });
 
   it('rejects prepare when an unconfirmed claimed task is canceled while waiting for admission confirmation', async () => {
-    const store = new MemoryTaskStore();
+    const inner = new MemoryTaskStore();
+    const store = new SanitizedTaskStore(inner);
     const f = harness([], store, false);
     let releaseFirstStep!: () => void;
     let releaseSecondFlush: (() => void) | undefined;
-    let gateNextFlush = false;
+    let releaseCancelFlush: (() => void) | undefined;
+    let gateSecondFlush = false;
+    let gateCancelFlush = false;
     const beforeStepMessageIds: string[] = [];
     f.ctx.on('a2a/before-step', async (detail) => {
       beforeStepMessageIds.push(detail.a2aMessage.messageId);
@@ -2817,10 +2822,15 @@ describe('native A2A inbox', () => {
     });
     f.ctx.provide('sessions', {
       flush: vi.fn(async () => {
-        if (gateNextFlush) {
-          gateNextFlush = false;
+        if (gateSecondFlush) {
+          gateSecondFlush = false;
           await new Promise<void>((resolve) => {
             releaseSecondFlush = resolve;
+          });
+        } else if (gateCancelFlush) {
+          gateCancelFlush = false;
+          await new Promise<void>((resolve) => {
+            releaseCancelFlush = resolve;
           });
         }
         return true;
@@ -2839,7 +2849,7 @@ describe('native A2A inbox', () => {
     });
     await vi.waitFor(() => expect(releaseFirstStep).toBeTypeOf('function'));
 
-    gateNextFlush = true;
+    gateSecondFlush = true;
     const secondReq = postRpc(port, 2, 'SendMessage', {
       tenant: '',
       configuration: { returnImmediately: true },
@@ -2860,17 +2870,29 @@ describe('native A2A inbox', () => {
     await firstReq;
     await vi.waitFor(() => expect(f.agent.inbox.nextTurn).toHaveLength(0));
 
-    // Cancel second task while prepare() is waiting for confirmAdmission, then release flush.
+    // Gate cancel's flush separately from admission flush, cancel second task, then release both.
+    gateCancelFlush = true;
     const cancelSecond = f.native.cancel(secondTaskId);
+    await vi.waitFor(() => expect(releaseCancelFlush).toBeTypeOf('function'));
+    // While cancel flush is still pending, execute()'s catch must NOT persist FAILED to inner store.
+    await flushMicrotasks();
+    const midCancelSnapshot = await inner.load(secondTaskId, new ServerCallContext());
+    expect(midCancelSnapshot?.status?.state).not.toBe(TaskState.TASK_STATE_FAILED);
+
+    releaseCancelFlush!();
     releaseSecondFlush!();
-    await Promise.all([secondReq, cancelSecond]);
+    const [secondBody] = await Promise.all([secondReq, cancelSecond]);
     await f.agent.whenIdle();
 
+    expect(secondBody.result?.task?.status?.state).toBe('TASK_STATE_CANCELED');
+    const finalSnapshot = await inner.load(secondTaskId, new ServerCallContext());
+    expect(finalSnapshot?.status?.state).toBe(TaskState.TASK_STATE_CANCELED);
     expect(beforeStepMessageIds).toEqual(['prep-run-1']);
     expect(f.consumed).toHaveLength(1);
 
-    // Also cover a successful gated flush on an unconfirmed claimed input:
-    // original claim timestamp is preserved and selected is emitted once after confirmation.
+    // Also cover a successful gated flush on an unconfirmed claimed input where admission
+    // confirmation finishes in the async gap between inbox.claim and agent/pre-step:
+    // original claim timestamp is preserved and selected is emitted once on preparation.
     const observed: Array<{ phase: string; messageId?: string; selectedAt?: number }> = [];
     const obsOff = f.ctx.on('a2a/inbox', (event) => {
       if (event.messageId === 'prep-ok-2') {
@@ -2883,6 +2905,7 @@ describe('native A2A inbox', () => {
     });
     let releaseOkFirstStep!: () => void;
     let releaseOkSecondFlush: (() => void) | undefined;
+    let releaseOkPreStep: (() => void) | undefined;
     const okStepOff = f.ctx.on('a2a/before-step', async (detail) => {
       if (detail.a2aMessage.messageId === 'prep-ok-1') {
         await new Promise<void>((resolve) => {
@@ -2890,6 +2913,19 @@ describe('native A2A inbox', () => {
         });
       }
     });
+    f.hooks.beforePreStep = async (messages) => {
+      if (
+        messages.some(
+          (m) =>
+            m.source.kind === 'a2a' &&
+            Message.fromJSON(JSON.parse(m.source.message)).messageId === 'prep-ok-2',
+        )
+      ) {
+        await new Promise<void>((resolve) => {
+          releaseOkPreStep = resolve;
+        });
+      }
+    };
     try {
       const okFirst = postRpc(port, 3, 'SendMessage', {
         tenant: '',
@@ -2902,7 +2938,7 @@ describe('native A2A inbox', () => {
       });
       await vi.waitFor(() => expect(releaseOkFirstStep).toBeTypeOf('function'));
 
-      gateNextFlush = true;
+      gateSecondFlush = true;
       releaseSecondFlush = undefined;
       const okSecond = postRpc(port, 4, 'SendMessage', {
         tenant: '',
@@ -2918,11 +2954,13 @@ describe('native A2A inbox', () => {
 
       releaseOkFirstStep();
       await okFirst;
-      await vi.waitFor(() => expect(f.agent.inbox.nextTurn).toHaveLength(0));
-      // Not selected yet before confirmation completes.
+      await vi.waitFor(() => expect(releaseOkPreStep).toBeTypeOf('function'));
+      // Admission flush completes AFTER claim but BEFORE prepare() runs.
       expect(observed.filter((e) => e.phase === 'selected')).toHaveLength(0);
-
       releaseOkSecondFlush!();
+      await flushMicrotasks();
+
+      releaseOkPreStep!();
       const okSecondBody = await okSecond;
       expect(okSecondBody.result.task.status.state).toBe('TASK_STATE_COMPLETED');
       const selectedEvents = observed.filter((e) => e.phase === 'selected');
@@ -2931,6 +2969,7 @@ describe('native A2A inbox', () => {
       expect(preparedEvents).toHaveLength(1);
       expect(selectedEvents[0]!.selectedAt).toBe(preparedEvents[0]!.selectedAt);
     } finally {
+      f.hooks.beforePreStep = undefined;
       obsOff();
       okStepOff();
     }
@@ -2940,7 +2979,7 @@ describe('native A2A inbox', () => {
     const inner = new MemoryTaskStore();
     const store1 = new SanitizedTaskStore(inner);
     const pod1 = harness([], store1, false);
-    let releaseBeforeStep!: () => void;
+    let releasePreStepGap!: () => void;
     let claimedTaskId!: string;
     let releaseCancelFlush: (() => void) | undefined;
     let gateCancelFlush = false;
@@ -2955,12 +2994,14 @@ describe('native A2A inbox', () => {
         return true;
       }),
     } as never);
-    pod1.ctx.on('a2a/before-step', async (detail) => {
-      claimedTaskId = detail.taskId;
+    // Gate in the async gap between inbox.claim and agent/pre-step (modeling systemPrompt.assemble).
+    pod1.hooks.beforePreStep = async (messages) => {
+      const a2a = messages.find((m) => m.source.kind === 'a2a');
+      if (a2a && a2a.source.kind === 'a2a') claimedTaskId = a2a.source.taskId;
       await new Promise<void>((resolve) => {
-        releaseBeforeStep = resolve;
+        releasePreStepGap = resolve;
       });
-    });
+    };
     const { port: port1 } = await pod1.start();
 
     const firstReq = postRpc(port1, 1, 'SendMessage', {
@@ -2972,7 +3013,7 @@ describe('native A2A inbox', () => {
         parts: [{ text: 'cancel-while-claimed' }],
       },
     });
-    await vi.waitFor(() => expect(releaseBeforeStep).toBeTypeOf('function'));
+    await vi.waitFor(() => expect(releasePreStepGap).toBeTypeOf('function'));
 
     // Gate cancel's flush and retry live while cancel is in flight, then again after cancel settles.
     gateCancelFlush = true;
@@ -2991,7 +3032,7 @@ describe('native A2A inbox', () => {
     expect(liveRetryDuringCancel.error?.code).toBe(-32602);
 
     releaseCancelFlush!();
-    releaseBeforeStep();
+    releasePreStepGap();
     await Promise.all([firstReq, canceling]);
     await pod1.agent.whenIdle();
 

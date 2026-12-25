@@ -207,6 +207,7 @@ interface TaskRun {
   settled: boolean;
   headers: Map<string, unknown>;
   selectedAt: Map<string, number>;
+  deferredSelected: Map<string, { selectedAt: number; turn?: number }>;
   /** Claimed input not yet committed as user/message, restored when paused. */
   claimedInputs?: UserMessage[];
   final?: AgentExecutionEvent;
@@ -330,6 +331,11 @@ export class NativeInbox implements A2aInbox {
       const task = this.owner(run, message);
       if (task && !task.settled) {
         run.claimed.add(task);
+        task.claimedInputs = task.claimedInputs
+          ? task.claimedInputs.some((item) => item.id === message.id)
+            ? task.claimedInputs
+            : [...task.claimedInputs, message]
+          : [message];
         const selectedAt = Date.now();
         if (
           run.unconfirmedAdmissions.size &&
@@ -337,6 +343,7 @@ export class NativeInbox implements A2aInbox {
           run.unconfirmedAdmissions.has(this.protocolMessage(run, task, message).messageId)
         ) {
           task.selectedAt.set(message.id, selectedAt);
+          task.deferredSelected.set(message.id, { selectedAt, turn });
           return;
         }
         if (!run.active) this.select(run, task);
@@ -1479,6 +1486,7 @@ export class NativeInbox implements A2aInbox {
     let complete!: () => void;
     let finished = false;
     const selectedAt = new Map<string, number>();
+    const deferredSelected = new Map<string, { selectedAt: number; turn?: number }>();
     const done = new Promise<void>((resolve) => {
       complete = resolve;
     });
@@ -1489,6 +1497,7 @@ export class NativeInbox implements A2aInbox {
       const run = this.contexts.get(task.contextId);
       if (phase && run) this.observe(phase, run, { taskId: task.id });
       selectedAt.clear();
+      deferredSelected.clear();
       complete();
     };
     return {
@@ -1500,6 +1509,7 @@ export class NativeInbox implements A2aInbox {
       settled: false,
       headers: new Map(),
       selectedAt,
+      deferredSelected,
       controller: new AbortController(),
       pendingRequests: 0,
       context: new ServerCallContext({ tenant: context.tenant, user: context.user }),
@@ -1841,6 +1851,11 @@ export class NativeInbox implements A2aInbox {
       if (task.bus !== bus && task.final) bus.publish(task.final);
     } catch (error) {
       if (this.stopping && this.retainPending) return;
+      if (task?.cancellation) {
+        await task.done;
+        if (task.bus !== bus && task.final) bus.publish(task.final);
+        return;
+      }
       if (durablyAdmitted && task?.settled) return;
       if (durablyAdmitted && task && !ownsTask) {
         bus.publish(AgentEvent.task(structuredClone(task.task)));
@@ -2044,7 +2059,14 @@ export class NativeInbox implements A2aInbox {
         detail.agent.inbox.prepend('next-turn', message);
         if (message.source.kind === 'a2a') {
           const task = run.tasks.get(message.source.taskId);
-          if (task) run.claimed.delete(task);
+          if (task) {
+            run.claimed.delete(task);
+            task.deferredSelected.delete(message.id);
+            if (task.claimedInputs) {
+              task.claimedInputs = task.claimedInputs.filter((item) => item.id !== message.id);
+              if (!task.claimedInputs.length) task.claimedInputs = undefined;
+            }
+          }
         }
       }
       for (let index = detail.messages.length - 1; index >= 0; index--)
@@ -2061,11 +2083,9 @@ export class NativeInbox implements A2aInbox {
         (candidate) => this.owner(run, candidate) === task,
       );
       const a2aMessage = this.protocolMessage(run, task, message);
-      let deferredSelected = false;
       if (message.source.kind === 'a2a' && run.unconfirmedAdmissions.size) {
         const unconfirmed = run.unconfirmedAdmissions.get(a2aMessage.messageId);
         if (unconfirmed) {
-          deferredSelected = true;
           await this.raceAbort(this.confirmAdmission(run, unconfirmed), detail.signal);
           if (
             task.settled ||
@@ -2077,10 +2097,12 @@ export class NativeInbox implements A2aInbox {
         }
       }
       this.select(run, task);
-      const selectedAt = task.selectedAt.get(message.id) ?? Date.now();
-      if (deferredSelected) {
-        this.observeInput('selected', run, message, { selectedAt, turn: detail.turn });
+      const deferred = task.deferredSelected.get(message.id);
+      if (deferred) {
+        task.deferredSelected.delete(message.id);
+        this.observeInput('selected', run, message, deferred);
       }
+      const selectedAt = deferred?.selectedAt ?? task.selectedAt.get(message.id) ?? Date.now();
       const timing = { selectedAt, turn: detail.turn, step: detail.step };
       try {
         await this.flush(detail.agent.session);
@@ -2155,6 +2177,10 @@ export class NativeInbox implements A2aInbox {
     }
     try {
       if (event.type === 'user/message' && event.data.source.kind === 'a2a') {
+        if (task.claimedInputs) {
+          task.claimedInputs = task.claimedInputs.filter((item) => item.id !== event.data.id);
+          if (!task.claimedInputs.length) task.claimedInputs = undefined;
+        }
         // Commit on the task bus before subsequent assistant deltas, not on admission.
         const status = {
           state: TaskState.TASK_STATE_WORKING,
@@ -2343,17 +2369,8 @@ export class NativeInbox implements A2aInbox {
     const taskId = task.task.id;
     task.discardInput = true;
     this.discard(run, taskId, true);
-    if (task.claimedInputs?.length) {
-      const committed = new Set(
-        run.entry.handle.agent.session
-          .snapshotEvents()
-          .flatMap((event) => (event.type === 'user/message' ? [event.data.id] : [])),
-      );
-      for (const message of task.claimedInputs) {
-        if (message.source.kind === 'a2a' && !committed.has(message.id)) {
-          this.recordCanceledMessage(run, message.source);
-        }
-      }
+    for (const message of this.uncommittedClaimedInputs(run, task.claimedInputs ?? [])) {
+      if (message.source.kind === 'a2a') this.recordCanceledMessage(run, message.source);
     }
     task.controller.abort();
     task.settled = true;
@@ -2374,20 +2391,29 @@ export class NativeInbox implements A2aInbox {
     }
   }
 
-  private requeueClaimed(run: ContextRun): void {
-    const claimedTasks = [...run.tasks.values()].filter((task) => task.claimedInputs?.length);
-    if (!claimedTasks.length) return;
+  private uncommittedClaimedInputs(run: ContextRun, inputs: readonly UserMessage[]): UserMessage[] {
+    if (!inputs.length) return [];
     const committed = new Set(
       run.entry.handle.agent.session
         .snapshotEvents()
         .flatMap((event) => (event.type === 'user/message' ? [event.data.id] : [])),
+    );
+    return inputs.filter((message) => message.source.kind === 'a2a' && !committed.has(message.id));
+  }
+
+  private requeueClaimed(run: ContextRun): void {
+    const claimedTasks = [...run.tasks.values()].filter((task) => task.claimedInputs?.length);
+    if (!claimedTasks.length) return;
+    const allInputs = claimedTasks.flatMap((task) => task.claimedInputs ?? []);
+    const uncommittedIds = new Set(
+      this.uncommittedClaimedInputs(run, allInputs).map((message) => message.id),
     );
     for (const task of claimedTasks) {
       const inputs = task.claimedInputs;
       task.claimedInputs = undefined;
       if (!inputs || task.settled || task.discardInput || run.discardInput) continue;
       for (const message of [...inputs].reverse()) {
-        if (message.source.kind !== 'a2a' || committed.has(message.id)) continue;
+        if (message.source.kind !== 'a2a' || !uncommittedIds.has(message.id)) continue;
         if (!this.pending(run).some((pending) => pending.id === message.id))
           run.entry.handle.agent.inbox.prepend(message.source.target, message);
       }
