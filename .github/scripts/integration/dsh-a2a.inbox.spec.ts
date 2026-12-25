@@ -4319,4 +4319,63 @@ describe('graceful retention', () => {
       .map((event) => event.data.content[0].text);
     expect(userMessages).toEqual(['parked-A', 'followup-B']);
   });
+
+  it('retries waking an initial send after wakeAgent send failure and completes once', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'a2a-wakeup-initial-retry-'));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const f = await host(root, [textResponse('done-initial')], 'cancel');
+    const agent = await f.inbox.resolve('graceful');
+
+    let failWakeOnce = true;
+    let wakeSendCalls = 0;
+    const realSend = agent.send.bind(agent);
+    agent.send = ((message, target, wakeup) => {
+      if (wakeup) {
+        wakeSendCalls++;
+        if (failWakeOnce) {
+          failWakeOnce = false;
+          throw new Error('transient initial wake send failure');
+        }
+      }
+      return realSend(message, target, wakeup);
+    }) as typeof agent.send;
+
+    const initialMessage = {
+      messageId: 'wake-retry-initial',
+      contextId: 'graceful',
+      role: 'ROLE_USER',
+      metadata: { [INBOX_EXTENSION]: { wakeup: true } },
+      parts: [{ text: 'initial-A' }],
+    };
+    const firstRes = await f.rpc('SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: initialMessage,
+    });
+    expect(firstRes.error).toBeUndefined();
+    const taskId = firstRes.result.task.id;
+    expect(firstRes.result.task.status.state).toBe('TASK_STATE_SUBMITTED');
+    await expect.poll(() => wakeSendCalls).toBe(1);
+    expect(agent.inbox.nextTurn).toHaveLength(1);
+
+    const retryRes = await f.rpc('SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: initialMessage,
+    });
+    expect(retryRes.error).toBeUndefined();
+    expect(retryRes.result.task.id).toBe(taskId);
+    expect(wakeSendCalls).toBe(2);
+
+    await expect
+      .poll(async () => (await f.rpc('GetTask', { id: taskId })).result.status.state)
+      .toBe('TASK_STATE_COMPLETED');
+    await agent.whenIdle();
+    expect(f.adapter.requests).toHaveLength(1);
+    const userMessages = agent.session
+      .snapshotEvents()
+      .filter((event) => event.type === 'user/message')
+      .map((event) => event.data.content[0].text);
+    expect(userMessages).toEqual(['initial-A']);
+  });
 });

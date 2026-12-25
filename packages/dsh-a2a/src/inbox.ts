@@ -1393,11 +1393,9 @@ export class NativeInbox implements A2aInbox {
       return;
     }
     const verify = this.flush(run.entry.handle.agent.session).then(() => {
-      if (run.canceledMessages.has(entry.a2aMessageId)) {
-        run.unconfirmedAdmissions.delete(entry.a2aMessageId);
-        throw new RequestMalformedError('Message was canceled and cannot be retried.');
-      }
       run.unconfirmedAdmissions.delete(entry.a2aMessageId);
+      if (run.canceledMessages.has(entry.a2aMessageId))
+        throw new RequestMalformedError('Message was canceled and cannot be retried.');
       const task = run.tasks.get(entry.taskId);
       if (!task || task.settled || task.discardInput || run.discardInput) return;
       accepted?.();
@@ -1956,6 +1954,7 @@ export class NativeInbox implements A2aInbox {
 
   async execute(request: RequestContext, bus: ExecutionEventBus): Promise<void> {
     const { userMessage, taskId, contextId, context } = request;
+    let run: ContextRun | undefined;
     let task: TaskRun | undefined;
     let ownsTask = false;
     let durablyAdmitted = false;
@@ -1966,7 +1965,7 @@ export class NativeInbox implements A2aInbox {
     };
     try {
       const controls = this.controls(userMessage);
-      const run = await this.context(contextId, context);
+      run = await this.context(contextId, context);
       task = run.tasks.get(taskId);
       if (!task) {
         task = this.task(
@@ -2014,6 +2013,19 @@ export class NativeInbox implements A2aInbox {
         return;
       }
       if (durablyAdmitted && task?.settled) return;
+      if (
+        durablyAdmitted &&
+        task &&
+        !task.settled &&
+        run?.unconfirmedAdmissions.has(userMessage.messageId)
+      ) {
+        if (!ownsTask) {
+          snapshotTask();
+          return;
+        }
+        await task.done;
+        return;
+      }
       if (durablyAdmitted && task && !ownsTask) {
         snapshotTask();
         return;
