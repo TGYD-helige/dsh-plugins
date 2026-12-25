@@ -4384,20 +4384,61 @@ describe('graceful retention', () => {
       expect(wakeCalls2()).toBe(2);
       expect(agent2.inbox.nextTurn).toHaveLength(1);
 
+      // Blocking retry (returnImmediately=false) must follow the restored bus directly to COMPLETED.
       const retryRes = await f2.rpc('SendMessage', {
         tenant: '',
-        configuration: { returnImmediately: true },
+        configuration: { returnImmediately: false },
         message: initialMessage,
       });
       expect(retryRes.error).toBeUndefined();
       expect(retryRes.result.task.id).toBe(taskId);
+      expect(retryRes.result.task.status.state).toBe('TASK_STATE_COMPLETED');
       expect(wakeCalls2()).toBe(3);
 
-      await expect
-        .poll(async () => (await f2.rpc('GetTask', { id: taskId })).result.status.state)
-        .toBe('TASK_STATE_COMPLETED');
       await agent2.whenIdle();
       expect(f2.adapter.requests).toHaveLength(1);
+
+      // 3. After exhausted wake recovery, retrying into a hanging model call keeps task ownership
+      //    intact so CancelTask cancels cleanly while WORKING instead of returning -32004.
+      const root3 = await mkdtemp(join(tmpdir(), 'a2a-wakeup-initial-cancel-'));
+      cleanups.push(() => rm(root3, { recursive: true, force: true }));
+      const f3 = await host(root3, ['hang'], 'cancel');
+      const agent3 = await f3.inbox.resolve('graceful');
+      const wakeCalls3 = injectWakeFailures(agent3, 2);
+
+      const cancelMsg = {
+        messageId: 'wake-retry-cancel',
+        contextId: 'graceful',
+        role: 'ROLE_USER',
+        metadata: { [INBOX_EXTENSION]: { wakeup: true } },
+        parts: [{ text: 'initial-cancel' }],
+      };
+      const firstCancelRes = await f3.rpc('SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: false },
+        message: cancelMsg,
+      });
+      expect(firstCancelRes.error).toBeUndefined();
+      const cancelTaskId = firstCancelRes.result.task.id;
+      expect(firstCancelRes.result.task.status.state).toBe('TASK_STATE_SUBMITTED');
+      expect(wakeCalls3()).toBe(2);
+
+      const workingRetry = f3.rpc('SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: false },
+        message: cancelMsg,
+      });
+      await expect.poll(() => f3.adapter.requests.length).toBe(1);
+      await expect
+        .poll(async () => (await f3.rpc('GetTask', { id: cancelTaskId })).result.status.state)
+        .toBe('TASK_STATE_WORKING');
+
+      const cancelRes = await f3.rpc('CancelTask', { id: cancelTaskId });
+      expect(cancelRes.error).toBeUndefined();
+      expect(cancelRes.result.status.state).toBe('TASK_STATE_CANCELED');
+      const workingRes = await workingRetry;
+      expect(workingRes.error).toBeUndefined();
+      expect(workingRes.result.task.status.state).toBe('TASK_STATE_CANCELED');
     } finally {
       errors.mockRestore();
     }

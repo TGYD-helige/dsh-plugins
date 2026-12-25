@@ -2017,10 +2017,10 @@ export class NativeInbox implements A2aInbox {
         snapshotTask();
         return;
       }
-      if (durablyAdmitted && task && run?.unconfirmedAdmissions.has(userMessage.messageId)) {
-        const pending = run.unconfirmedAdmissions.get(userMessage.messageId);
+      const pending = run?.unconfirmedAdmissions.get(userMessage.messageId);
+      if (durablyAdmitted && task && run && pending) {
         try {
-          if (pending) await this.confirmAdmission(run, pending);
+          await this.confirmAdmission(run, pending);
           this.settle(run, task);
           await task.done;
         } catch (retryError) {

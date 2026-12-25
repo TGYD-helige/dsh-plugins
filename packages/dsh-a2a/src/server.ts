@@ -215,9 +215,28 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
       broadcast: DefaultExecutionEventBus;
       requests: Set<DefaultExecutionEventBus>;
       replay: AgentExecutionEvent[];
+      cleanupPending?: boolean;
     }
   >();
   const ownedTasks = new Set<string>();
+  const finalizeTaskCleanup = (
+    taskId: string,
+    task:
+      | {
+          broadcast: DefaultExecutionEventBus;
+          requests: Set<DefaultExecutionEventBus>;
+          replay: AgentExecutionEvent[];
+          cleanupPending?: boolean;
+        }
+      | undefined,
+  ) => {
+    task?.broadcast.finished();
+    task?.broadcast.removeAllListeners();
+    if (!task || taskBuses.get(taskId) === task) {
+      taskBuses.delete(taskId);
+      ownedTasks.delete(taskId);
+    }
+  };
   const busManager = {
     createOrGetByTaskId(taskId: string) {
       // restoreTask also creates buses, but only message admission proves ownership.
@@ -299,16 +318,20 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
       const requestBus = new DefaultExecutionEventBus();
       task.requests.add(requestBus);
       requestBus.on('event', (event) => task.broadcast.publish(event));
-      requestBus.on('finished', () => task.requests.delete(requestBus));
+      requestBus.on('finished', () => {
+        task.requests.delete(requestBus);
+        if (task.cleanupPending && !task.requests.size) finalizeTaskCleanup(taskId, task);
+      });
       return requestBus;
     },
     getByTaskId: (taskId: string) => subscriptionBus(taskBuses.get(taskId)?.broadcast),
     cleanupByTaskId(taskId: string) {
       const task = taskBuses.get(taskId);
-      task?.broadcast.finished();
-      task?.broadcast.removeAllListeners();
-      taskBuses.delete(taskId);
-      ownedTasks.delete(taskId);
+      if (task?.requests.size) {
+        task.cleanupPending = true;
+        return;
+      }
+      finalizeTaskCleanup(taskId, task);
     },
   };
   const beforeWorkingTaskMessage = async (
@@ -356,9 +379,9 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
       message: Message | undefined,
       context: ServerCallContext,
       bypass: boolean,
-    ): Promise<{ taskId?: string; release: () => void }> {
-      if (bypass || !message || !options.inbox) return { release: () => {} };
-      let release = () => {};
+    ): Promise<{ taskId?: string; release?: () => void } | undefined> {
+      if (bypass || !message || !options.inbox) return undefined;
+      let release: (() => void) | undefined;
       const taskId = await options.inbox.retriedTask(message, context, (fn) => {
         release = fn;
       });
@@ -396,11 +419,10 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
       const release = guardApproval(args[0].message);
       const admission = await acquireAdmission(args[0].message);
       let releaseAdmission: undefined | (() => void);
-      let releaseRetryReservation: undefined | (() => void);
+      let retry: { taskId?: string; release?: () => void } | undefined;
       try {
-        const retry = await this.resolveRetry(args[0].message, args[1], Boolean(release));
-        releaseRetryReservation = retry.release;
-        const retried = retry.taskId;
+        retry = await this.resolveRetry(args[0].message, args[1], Boolean(release));
+        const retried = retry?.taskId;
         if (retried) {
           admission.release();
           const follow = !args[0].configuration?.returnImmediately;
@@ -419,7 +441,7 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
           admission.run(() => super.sendMessage(...args)),
         );
       } finally {
-        releaseRetryReservation?.();
+        retry?.release?.();
         admission.release();
         releaseAdmission?.();
         release?.();
@@ -432,11 +454,10 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
       const release = guardApproval(args[0].message);
       const admission = await acquireAdmission(args[0].message);
       let releaseAdmission: undefined | (() => void);
-      let releaseRetryReservation: undefined | (() => void);
+      let retry: { taskId?: string; release?: () => void } | undefined;
       try {
-        const retry = await this.resolveRetry(args[0].message, args[1], Boolean(release));
-        releaseRetryReservation = retry.release;
-        const retried = retry.taskId;
+        retry = await this.resolveRetry(args[0].message, args[1], Boolean(release));
+        const retried = retry?.taskId;
         if (retried) {
           admission.release();
           yield* this.followRetry(retried, args[0], args[1], true);
@@ -455,7 +476,7 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
           if (release) await stream.return(undefined);
         }
       } finally {
-        releaseRetryReservation?.();
+        retry?.release?.();
         admission.release();
         releaseAdmission?.();
         release?.();
