@@ -352,12 +352,17 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
         throw new RequestMalformedError(error instanceof Error ? error.message : String(error));
       }
     }
-    private async retriedTask(
+    private async resolveRetry(
       message: Message | undefined,
       context: ServerCallContext,
-      onReserve?: (release: () => void) => void,
-    ) {
-      return message && options.inbox?.retriedTask(message, context, onReserve);
+      bypass: boolean,
+    ): Promise<{ taskId?: string; release: () => void }> {
+      if (bypass || !message || !options.inbox) return { release: () => {} };
+      let release = () => {};
+      const taskId = await options.inbox.retriedTask(message, context, (fn) => {
+        release = fn;
+      });
+      return { taskId, release };
     }
     /** Follow a retried message's original task until it settles, as the first send did. */
     private async *followRetry(
@@ -391,11 +396,9 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
       let releaseAdmission: undefined | (() => void);
       let releaseRetryReservation: undefined | (() => void);
       try {
-        const retried = release
-          ? undefined
-          : await this.retriedTask(args[0].message, args[1], (fn) => {
-              releaseRetryReservation = fn;
-            });
+        const retry = await this.resolveRetry(args[0].message, args[1], Boolean(release));
+        releaseRetryReservation = retry.release;
+        const retried = retry.taskId;
         if (retried) {
           admission.release();
           const follow = !args[0].configuration?.returnImmediately;
@@ -429,11 +432,9 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
       let releaseAdmission: undefined | (() => void);
       let releaseRetryReservation: undefined | (() => void);
       try {
-        const retried = release
-          ? undefined
-          : await this.retriedTask(args[0].message, args[1], (fn) => {
-              releaseRetryReservation = fn;
-            });
+        const retry = await this.resolveRetry(args[0].message, args[1], Boolean(release));
+        releaseRetryReservation = retry.release;
+        const retried = retry.taskId;
         if (retried) {
           admission.release();
           yield* this.followRetry(retried, args[0], args[1], true);

@@ -56,6 +56,14 @@ describe('dsh-a2a plugin', () => {
     }
   });
 
+  it('defaults stream update coalescing off and validates the configured interval', () => {
+    expect(Config({}).streamUpdateIntervalMs).toBe(0);
+    expect(Config({ streamUpdateIntervalMs: 3000 }).streamUpdateIntervalMs).toBe(3000);
+    for (const intervalMs of [-1, 1.5, Infinity, 2_147_483_648]) {
+      expect(() => Config({ streamUpdateIntervalMs: intervalMs })).toThrow();
+    }
+  });
+
   it('requires explicit pending retention on host shutdown', () => {
     expect(Config({}).inbox).toEqual({ enabled: false, notifications: false, shutdown: 'cancel' });
     expect(Config({ inbox: { enabled: true, shutdown: 'retain-pending' } }).inbox.shutdown).toBe(
