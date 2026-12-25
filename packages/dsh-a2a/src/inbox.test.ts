@@ -3841,14 +3841,13 @@ describe('native A2A inbox', () => {
     }
   });
 
-  it('prevents disposed binding resurrection, retained consumption, and stale snapshot publication', async () => {
-    // 1. Disposing during store.list neither populates the disposed agent nor consumes the retained snapshot.
-    const { inner: inner1, scoped } = await parkScopedRetained(
+  it('prevents disposed binding resurrection and retained consumption during store.list', async () => {
+    const { inner, scoped } = await parkScopedRetained(
       51,
       'scoped-disposed-1',
       'preserve-across-dispose',
     );
-    const store1 = new SanitizedTaskStore(inner1);
+    const store1 = new SanitizedTaskStore(inner);
     const f1 = harness([], store1, true);
     await f1.start();
     let releaseList!: () => void;
@@ -3870,7 +3869,7 @@ describe('native A2A inbox', () => {
       gateSpy.mockRestore();
     }
 
-    const f2 = harness([], new SanitizedTaskStore(inner1), true);
+    const f2 = harness([], new SanitizedTaskStore(inner), true);
     await f2.start();
     const recovered = await f2.native.resolve('context', scoped);
     expect(recovered.inbox.nextTurn).toHaveLength(1);
@@ -3878,19 +3877,20 @@ describe('native A2A inbox', () => {
       type: 'text',
       text: 'preserve-across-dispose',
     });
+  });
 
-    // 2. Disposing during the post-recovery context flush must not run restoreTask or overwrite CANCELED.
-    const { inner: inner2, taskId } = await parkScopedRetained(
-      52,
-      'scoped-disposed-flush',
-      'preserve-canceled',
-    );
-    const store2 = new SanitizedTaskStore(inner2);
-    const f3 = harness([], store2, true);
-    await f3.start();
+  it('prevents stale snapshot publication when disposed during post-recovery flush or retained checkpoint loop', async () => {
+    const {
+      inner: inner1,
+      scoped: scoped1,
+      taskId: taskId1,
+    } = await parkScopedRetained(52, 'scoped-disposed-flush', 'preserve-canceled');
+    const store1 = new SanitizedTaskStore(inner1);
+    const f1 = harness([], store1, true);
+    await f1.start();
     let flushCalls = 0;
     let releaseSecondFlush!: () => void;
-    f3.ctx.on('session/flush', async () => {
+    f1.ctx.on('session/flush', async () => {
       flushCalls++;
       if (flushCalls === 2) {
         await new Promise<void>((resolve) => {
@@ -3898,14 +3898,14 @@ describe('native A2A inbox', () => {
         });
       }
     });
-    const restoreSpy = vi.spyOn(f3.native.server!, 'restoreTask');
+    const restoreSpy = vi.spyOn(f1.native.server!, 'restoreTask');
     try {
-      const resolving = f3.native.resolve('context', scoped);
+      const resolving = f1.native.resolve('context', scoped1);
       await vi.waitFor(() => expect(releaseSecondFlush).toBeTypeOf('function'));
-      f3.ctx.emit('session/disposed', f3.agent.session);
-      const current = await store2.load(taskId, scoped);
+      f1.ctx.emit('session/disposed', f1.agent.session);
+      const current = await store1.load(taskId1, scoped1);
       expect(current).toBeDefined();
-      await store2.save(
+      await store1.save(
         {
           ...current!,
           status: {
@@ -3914,16 +3914,172 @@ describe('native A2A inbox', () => {
             timestamp: new Date().toISOString(),
           },
         },
-        scoped,
+        scoped1,
       );
       releaseSecondFlush();
       await expect(resolving).rejects.toThrow(/disposed/i);
       expect(restoreSpy).not.toHaveBeenCalled();
-      expect((await store2.load(taskId, scoped))?.status?.state).toBe(
+      expect((await store1.load(taskId1, scoped1))?.status?.state).toBe(
         TaskState.TASK_STATE_CANCELED,
       );
     } finally {
       restoreSpy.mockRestore();
+    }
+
+    // Disposing between retained snapshot checkpoints must not overwrite the second task's CANCELED state.
+    const inner2 = new MemoryTaskStore();
+    const scoped2 = new ServerCallContext({ tenant: 'tenant-a' });
+    const setup = harness([], new SanitizedTaskStore(inner2), true);
+    const { port: setupPort } = await setup.start();
+    const r1 = await postRpc(setupPort, 53, 'SendMessage', {
+      tenant: 'tenant-a',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'retained-loop-1',
+        contextId: 'context',
+        role: 'ROLE_USER',
+        parts: [{ text: 'first-retained' }],
+        metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+      },
+    });
+    const r2 = await postRpc(setupPort, 54, 'SendMessage', {
+      tenant: 'tenant-a',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'retained-loop-2',
+        contextId: 'context',
+        role: 'ROLE_USER',
+        parts: [{ text: 'second-retained' }],
+        metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+      },
+    });
+    const firstTaskId = r1.result.task.id as string;
+    const secondTaskId = r2.result.task.id as string;
+    expect(firstTaskId).not.toBe(secondTaskId);
+    await setup.native.shutdown();
+
+    const store2 = new SanitizedTaskStore(inner2);
+    const f2 = harness([], store2, true);
+    await f2.start();
+    let pausedTaskId = '';
+    let releaseFirstCheckpoint!: () => void;
+    const realCheckpoint = store2.checkpoint.bind(store2);
+    const cpSpy = vi.spyOn(store2, 'checkpoint').mockImplementationOnce(async (task, ctx) => {
+      pausedTaskId = task.id;
+      await new Promise<void>((resolve) => {
+        releaseFirstCheckpoint = resolve;
+      });
+      return realCheckpoint(task, ctx);
+    });
+    try {
+      const resolving = f2.native.resolve('context', scoped2);
+      await vi.waitFor(() => expect(releaseFirstCheckpoint).toBeTypeOf('function'));
+      const otherTaskId = pausedTaskId === firstTaskId ? secondTaskId : firstTaskId;
+      f2.ctx.emit('session/disposed', f2.agent.session);
+      const otherStore = new SanitizedTaskStore(inner2);
+      const other = await otherStore.load(otherTaskId, scoped2);
+      expect(other).toBeDefined();
+      await otherStore.save(
+        {
+          ...other!,
+          status: {
+            state: TaskState.TASK_STATE_CANCELED,
+            message: undefined,
+            timestamp: new Date().toISOString(),
+          },
+        },
+        scoped2,
+      );
+      releaseFirstCheckpoint();
+      await expect(resolving).rejects.toThrow(/disposed/i);
+      expect((await otherStore.load(otherTaskId, scoped2))?.status?.state).toBe(
+        TaskState.TASK_STATE_CANCELED,
+      );
+    } finally {
+      cpSpy.mockRestore();
+    }
+  });
+
+  it('prevents host enqueue from hijacking an in-flight HTTP reservation', async () => {
+    const store = new SanitizedTaskStore(new MemoryTaskStore());
+    const f = harness([], store);
+    const { port } = await f.start();
+    const parked = await postRpc(port, 55, 'SendMessage', {
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'seed-host-task',
+        contextId: 'context',
+        role: 'ROLE_USER',
+        parts: [{ text: 'seed' }],
+        metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+      },
+    });
+    const hostTaskId = parked.result.task.id as string;
+
+    let releaseBeforeMessage!: () => void;
+    const realBeforeMessage = f.native.beforeMessage.bind(f.native);
+    const bmSpy = vi.spyOn(f.native, 'beforeMessage').mockImplementationOnce(async (msg, ctx) => {
+      await new Promise<void>((resolve) => {
+        releaseBeforeMessage = resolve;
+      });
+      return realBeforeMessage(msg, ctx);
+    });
+    try {
+      const firstHttp = postRpc(port, 56, 'SendMessage', {
+        configuration: { returnImmediately: true },
+        message: {
+          messageId: 'shared-reserved-id',
+          contextId: 'context',
+          role: 'ROLE_USER',
+          parts: [{ text: 'payload-a' }],
+          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+        },
+      });
+      await vi.waitFor(() => expect(releaseBeforeMessage).toBeTypeOf('function'));
+
+      const retryHttp = postRpc(port, 57, 'SendMessage', {
+        configuration: { returnImmediately: true },
+        message: {
+          messageId: 'shared-reserved-id',
+          contextId: 'context',
+          role: 'ROLE_USER',
+          parts: [{ text: 'payload-a' }],
+          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+        },
+      });
+
+      await expect(
+        f.native.enqueue(
+          hostTaskId,
+          Message.fromJSON({
+            messageId: 'shared-reserved-id',
+            role: 'ROLE_USER',
+            parts: [{ text: 'payload-b' }],
+          }),
+          { wakeup: false },
+        ),
+      ).rejects.toThrow(/already used by a different message/i);
+
+      await expect(
+        f.native.enqueue(
+          hostTaskId,
+          Message.fromJSON({
+            messageId: 'shared-reserved-id',
+            role: 'ROLE_USER',
+            parts: [{ text: 'payload-a' }],
+          }),
+          { wakeup: false },
+        ),
+      ).rejects.toThrow(/already queued/i);
+
+      releaseBeforeMessage();
+      const [r1, r2] = await Promise.all([firstHttp, retryHttp]);
+      expect(r1.error).toBeUndefined();
+      expect(r2.error).toBeUndefined();
+      expect(r2.result.task.id).toBe(r1.result.task.id);
+      expect(r1.result.task.id).not.toBe(hostTaskId);
+    } finally {
+      bmSpy.mockRestore();
     }
   });
 });

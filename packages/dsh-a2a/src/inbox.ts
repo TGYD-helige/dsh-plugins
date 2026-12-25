@@ -232,6 +232,7 @@ interface UnconfirmedAdmission {
 }
 interface InFlightAdmission {
   taskId?: string;
+  context?: ServerCallContext;
   message: Message;
   done: Promise<string | undefined>;
   attach?: (taskId: string, commit: Promise<void>) => void;
@@ -1134,8 +1135,8 @@ export class NativeInbox implements A2aInbox {
     }
     if (!snapshots.length) return;
     await this.flush(agent.session);
-    this.assertLiveEntry(run);
     for (const task of snapshots) {
+      this.assertLiveEntry(run);
       clearRetainedSnapshot(task);
       await this.checkpoint(task, context);
     }
@@ -1465,9 +1466,8 @@ export class NativeInbox implements A2aInbox {
     const contextId = message.contextId || initialTask?.contextId;
     if (!message.messageId || !contextId) return undefined;
     const run = await this.context(contextId, context);
-    const parts = (item: Message) => JSON.stringify(item.parts.map((part) => Part.toJSON(part)));
     const assertMatchingParts = (existing: Message) => {
-      if (parts(existing) !== parts(message))
+      if (this.messagePartsKey(existing) !== this.messagePartsKey(message))
         throw new RequestMalformedError(
           'messageId is already used by a different message in this context.',
         );
@@ -1546,6 +1546,7 @@ export class NativeInbox implements A2aInbox {
         let resolveDone!: (value: Promise<string | undefined> | string | undefined) => void;
         let finalized = false;
         const entry: InFlightAdmission = {
+          context,
           message,
           done: new Promise<string | undefined>((resolve) => {
             resolveDone = resolve;
@@ -1574,6 +1575,10 @@ export class NativeInbox implements A2aInbox {
     const unconfirmed = run.unconfirmedAdmissions.get(message.messageId);
     if (unconfirmed) await this.confirmAdmission(run, unconfirmed);
     return owner.taskId;
+  }
+
+  private messagePartsKey(item: Message): string {
+    return JSON.stringify(item.parts.map((part) => Part.toJSON(part)));
   }
 
   private liveMessageOwner(
@@ -1753,7 +1758,26 @@ export class NativeInbox implements A2aInbox {
     if (target === 'next-step' && run.active !== task)
       throw new Error('Steering must address an active task.');
     const duplicate = () => Boolean(this.liveMessageOwner(run, a2aMessage.messageId));
-    if (duplicate()) throw new Error('This message is already queued.');
+    const existingOwner = this.liveMessageOwner(run, a2aMessage.messageId);
+    if (existingOwner) {
+      if (this.messagePartsKey(existingOwner.message) !== this.messagePartsKey(a2aMessage))
+        throw new RequestMalformedError(
+          'messageId is already used by a different message in this context.',
+        );
+      throw new Error('This message is already queued.');
+    }
+    const existingInFlight = run.inFlightAdmissions.get(a2aMessage.messageId);
+    const ownedReservation =
+      existingInFlight?.attach && existingInFlight.context === context
+        ? existingInFlight
+        : undefined;
+    if (existingInFlight && !ownedReservation) {
+      if (this.messagePartsKey(existingInFlight.message) !== this.messagePartsKey(a2aMessage))
+        throw new RequestMalformedError(
+          'messageId is already used by a different message in this context.',
+        );
+      throw new Error('This message is already queued.');
+    }
     const abort = new AbortController();
     run.admissions.add(abort);
     const onTaskAbort = () => abort.abort();
@@ -1935,15 +1959,15 @@ export class NativeInbox implements A2aInbox {
       throw error;
     });
     run.commits.add(commit);
-    const existingInFlight = run.inFlightAdmissions.get(a2aMessage.messageId);
     let inFlight: InFlightAdmission | undefined;
-    if (existingInFlight?.attach) {
-      inFlight = existingInFlight;
-      existingInFlight.attach(task.task.id, commit);
-      existingInFlight.attach = undefined;
-    } else if (!existingInFlight) {
+    if (ownedReservation?.attach) {
+      inFlight = ownedReservation;
+      ownedReservation.attach(task.task.id, commit);
+      ownedReservation.attach = undefined;
+    } else if (!run.inFlightAdmissions.has(a2aMessage.messageId)) {
       inFlight = {
         taskId: task.task.id,
+        context,
         message: a2aMessage,
         done: commit.then(() => task.task.id),
       };
