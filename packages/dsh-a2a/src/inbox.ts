@@ -251,6 +251,7 @@ interface ContextRun {
   rolledBack: Set<string>;
   unconfirmedAdmissions: Map<string, UnconfirmedAdmission>;
   canceledMessages: Set<string>;
+  pendingRequeue?: Promise<void>;
   retained: Record<InboxTarget, UserMessage[]>;
 }
 
@@ -1279,6 +1280,8 @@ export class NativeInbox implements A2aInbox {
   }
 
   private async flush(session: Session): Promise<void> {
+    const run = this.contexts.get(session.id);
+    if (run?.pendingRequeue) await run.pendingRequeue;
     // Core teardown closes handles concurrently; the service-wide barrier drains only live writers.
     if (this.stopping && this.persistence) return this.persistence.flush();
     const sessions = this.ctx.get('sessions');
@@ -1434,8 +1437,15 @@ export class NativeInbox implements A2aInbox {
       resolvedFailed = Boolean(owner);
     }
     if (!owner && message.taskId && message.taskId !== checkedSpliceTaskId) {
-      owner = await resolveTerminalOwner(message.taskId);
-      resolvedFailed = Boolean(owner);
+      const skipFreshNonterminal =
+        !checkedSpliceTaskId &&
+        initialTask?.id === message.taskId &&
+        !isTerminalTask(initialTask) &&
+        !initialTask.history.some((item) => item.messageId === message.messageId);
+      if (!skipFreshNonterminal) {
+        owner = await resolveTerminalOwner(message.taskId);
+        resolvedFailed = Boolean(owner);
+      }
     }
     if (!resolvedFailed && run.canceledMessages.has(message.messageId))
       throw new RequestMalformedError('Message was canceled and cannot be retried.');
@@ -2073,6 +2083,18 @@ export class NativeInbox implements A2aInbox {
           detail.agent.inbox.prepend('next-turn', message);
       }
     }
+    const claimedByTask = new Map<TaskRun, UserMessage[]>();
+    for (const message of detail.messages) {
+      const task = this.owner(run, message);
+      if (!task) continue;
+      let group = claimedByTask.get(task);
+      if (!group) {
+        group = [];
+        claimedByTask.set(task, group);
+      }
+      group.push(message);
+    }
+    for (const [task, inputs] of claimedByTask) task.claimedInputs = inputs;
     for (const message of detail.messages) {
       const task = this.owner(run, message);
       if (!task && message.source.kind !== 'a2a') continue;
@@ -2080,9 +2102,6 @@ export class NativeInbox implements A2aInbox {
         throw new Error('Queued input has no live A2A task; restore it before waking.');
       if (run.active && run.active !== task)
         throw new Error('A model step cannot consume inputs from different A2A tasks.');
-      task.claimedInputs = detail.messages.filter(
-        (candidate) => this.owner(run, candidate) === task,
-      );
       const a2aMessage = this.protocolMessage(run, task, message);
       if (message.source.kind === 'a2a' && run.unconfirmedAdmissions.size) {
         const unconfirmed = run.unconfirmedAdmissions.get(a2aMessage.messageId);
@@ -2149,16 +2168,17 @@ export class NativeInbox implements A2aInbox {
     const task = run.active;
     if (event.type === 'turn/end' && run.paused) {
       // Paused turns must never discard retained input, including a driver
-      // started accidentally before wake(). Requeue before any failure cleanup.
-      this.requeueClaimed(run);
+      // started accidentally before wake(). Defer requeue until publication exits.
+      this.scheduleRequeue(run);
       return true;
     }
     if (event.type === 'turn/end') {
       const canceledOwner =
         event.data.reason.kind === 'aborted' &&
         Boolean(task?.discardInput || task?.task.status?.state === TaskState.TASK_STATE_CANCELED);
-      if (canceledOwner) this.requeueClaimed(run);
+      if (canceledOwner) this.scheduleRequeue(run);
       for (const owner of run.claimed) {
+        if (canceledOwner && owner !== task && !owner.settled) continue;
         owner.claimedInputs = undefined;
         if (
           !canceledOwner &&
@@ -2409,8 +2429,31 @@ export class NativeInbox implements A2aInbox {
     return committed;
   }
 
+  private scheduleRequeue(run: ContextRun): void {
+    if (run.pendingRequeue) return;
+    const scheduled = new Promise<void>((resolve) => {
+      queueMicrotask(() => {
+        try {
+          if (this.contexts.get(run.entry.sessionId) === run && !this.stopping && !run.discardInput)
+            this.requeueClaimed(run);
+        } catch (error) {
+          console.error('[dsh-a2a] failed to requeue claimed inputs:', error);
+        } finally {
+          if (run.pendingRequeue === scheduled) run.pendingRequeue = undefined;
+          resolve();
+        }
+      });
+    });
+    run.pendingRequeue = scheduled;
+  }
+
   private requeueClaimed(run: ContextRun): void {
     const claimedTasks = [...run.tasks.values()].filter((task) => task.claimedInputs?.length);
+    const discardTasks = [...run.tasks.values()].filter((task) => task.discardInput);
+    if (!claimedTasks.length && !discardTasks.length) return;
+    for (const task of discardTasks) {
+      this.discard(run, task.task.id, task.task.status?.state === TaskState.TASK_STATE_CANCELED);
+    }
     if (!claimedTasks.length) return;
     const committed = this.committedMessageIds(run);
     const queuedIds = new Set<string>(this.pending(run).map((pending) => pending.id));
@@ -2434,11 +2477,13 @@ export class NativeInbox implements A2aInbox {
     for (const admission of run.admissions) admission.abort();
     run.entry.handle.agent.cancel({ kind: 'user' }, { keepInbox: true });
     await run.entry.handle.agent.whenIdle();
+    if (run.pendingRequeue) await run.pendingRequeue;
     this.requeueClaimed(run);
   }
 
   async wake(contextId: string, expectedIds?: ReadonlySet<string>): Promise<string[]> {
     const run = await this.context(contextId);
+    if (run.pendingRequeue) await run.pendingRequeue;
     const agent = run.entry.handle.agent;
     const pending = this.pending(run);
     if (expectedIds && !pending.some(({ id }) => expectedIds.has(id))) return [];

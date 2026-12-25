@@ -3810,4 +3810,64 @@ describe('graceful retention', () => {
     expect([...empty.inbox.nextStep, ...empty.inbox.nextTurn]).toEqual([]);
     expect(fourth.adapter.requests).toHaveLength(0);
   });
+
+  it.each(['active', 'deferred'] as const)(
+    'canceling either task in a mixed claim during systemPrompt.assemble completes the surviving task once (%s)',
+    async (cancelTarget) => {
+      const root = await mkdtemp(join(tmpdir(), `a2a-mixed-cancel-${cancelTarget}-`));
+      cleanups.push(() => rm(root, { recursive: true, force: true }));
+      const f = await host(root, [textResponse('done')], 'cancel');
+      const taskA = await f.send('steer-A', { wakeup: false });
+      const taskB = await f.send('turn-B', { wakeup: false });
+      const agent = await f.inbox.resolve('graceful');
+      await expect.poll(() => agent.inbox.nextTurn.length).toBe(2);
+
+      // Move A to next-step so DSH claims both A (next-step) and B (next-turn) in one batch.
+      const [msgA] = agent.inbox.nextTurn;
+      agent.inbox.remove(msgA.id);
+      agent.inbox.append('next-step', msgA);
+
+      let releaseAssemble!: () => void;
+      const assemble = f.ctx.systemPrompt.assemble.bind(f.ctx.systemPrompt);
+      let gated = true;
+      f.ctx.systemPrompt.assemble = async (...args) => {
+        if (gated) {
+          gated = false;
+          await new Promise<void>((resolve) => {
+            releaseAssemble = resolve;
+          });
+        }
+        return assemble(...args);
+      };
+
+      await f.inbox.wake('graceful');
+      await expect.poll(() => typeof releaseAssemble).toBe('function');
+
+      const cancelId = cancelTarget === 'active' ? taskA.id : taskB.id;
+      const survivorId = cancelTarget === 'active' ? taskB.id : taskA.id;
+      const canceling = f.rpc('CancelTask', { id: cancelId });
+      releaseAssemble();
+      expect((await canceling).result.status.state).toBe('TASK_STATE_CANCELED');
+
+      if (cancelTarget === 'active') {
+        await expect.poll(() => agent.inbox.nextTurn.length).toBe(1);
+        await f.inbox.wake('graceful');
+      }
+
+      await expect
+        .poll(async () => (await f.rpc('GetTask', { id: survivorId })).result.status.state)
+        .toBe('TASK_STATE_COMPLETED');
+      expect((await f.rpc('GetTask', { id: cancelId })).result.status.state).toBe(
+        'TASK_STATE_CANCELED',
+      );
+      expect(f.adapter.requests).toHaveLength(1);
+      const userMessages = agent.session
+        .snapshotEvents()
+        .filter((event) => event.type === 'user/message');
+      expect(userMessages).toHaveLength(1);
+      expect(userMessages[0].data.content[0].text).toBe(
+        cancelTarget === 'active' ? 'turn-B' : 'steer-A',
+      );
+    },
+  );
 });

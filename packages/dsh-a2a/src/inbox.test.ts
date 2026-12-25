@@ -90,6 +90,7 @@ function harness(
   const log = structuredClone(seed);
   const nextTurn: UserMessage[] = [];
   const nextStep: UserMessage[] = [];
+  let publishing = false;
   const session = {
     id: 'context',
     get seq() {
@@ -97,6 +98,8 @@ function harness(
     },
     snapshotEvents: () => log.slice(),
     append(type: string, data: unknown) {
+      if (publishing)
+        throw new Error('session append cannot reenter while another append is being published');
       const event = {
         type,
         data: JSON.parse(JSON.stringify(data)),
@@ -109,7 +112,12 @@ function harness(
         const items = splice.target === 'next-turn' ? nextTurn : nextStep;
         items.splice(splice.start, splice.removedCount ?? 0, ...splice.inserted);
       }
-      ctx.emit('session/event', session as never, event as never);
+      publishing = true;
+      try {
+        ctx.emit('session/event', session as never, event as never);
+      } finally {
+        publishing = false;
+      }
       return event;
     },
   } as unknown as Session;
