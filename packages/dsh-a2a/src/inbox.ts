@@ -1397,11 +1397,9 @@ export class NativeInbox implements A2aInbox {
         run.unconfirmedAdmissions.delete(entry.a2aMessageId);
         throw new RequestMalformedError('Message was canceled and cannot be retried.');
       }
+      run.unconfirmedAdmissions.delete(entry.a2aMessageId);
       const task = run.tasks.get(entry.taskId);
-      if (!task || task.settled || task.discardInput || run.discardInput) {
-        run.unconfirmedAdmissions.delete(entry.a2aMessageId);
-        return;
-      }
+      if (!task || task.settled || task.discardInput || run.discardInput) return;
       accepted?.();
       if (
         entry.wakeup &&
@@ -1409,9 +1407,13 @@ export class NativeInbox implements A2aInbox {
         !this.stopping &&
         this.pending(run).some((pending) => pending.id === entry.dshMessageId)
       ) {
-        this.wakeAgent(run.entry.handle.agent, entry.target);
+        try {
+          this.wakeAgent(run.entry.handle.agent, entry.target);
+        } catch (error) {
+          run.unconfirmedAdmissions.set(entry.a2aMessageId, entry);
+          throw error;
+        }
       }
-      run.unconfirmedAdmissions.delete(entry.a2aMessageId);
       this.emitMessageAdmitted(
         run,
         entry.taskId,
@@ -1519,13 +1521,13 @@ export class NativeInbox implements A2aInbox {
         resolvedFailed = Boolean(owner);
       }
     }
-    if (!resolvedFailed && run.canceledMessages.has(message.messageId))
-      throw new RequestMalformedError('Message was canceled and cannot be retried.');
     if (!owner) {
       const raced = run.inFlightAdmissions.get(message.messageId);
       if (raced) return awaitInFlight(raced);
       if (yielded) owner = this.liveMessageOwner(run, message.messageId);
     }
+    if (!resolvedFailed && isCanceledOwner(owner?.taskId))
+      throw new RequestMalformedError('Message was canceled and cannot be retried.');
     if (!owner) {
       if (onReserve) {
         let resolveDone!: (value: Promise<string | undefined> | string | undefined) => void;
@@ -1555,8 +1557,6 @@ export class NativeInbox implements A2aInbox {
       }
       return undefined;
     }
-    if (!resolvedFailed && isCanceledOwner(owner.taskId))
-      throw new RequestMalformedError('Message was canceled and cannot be retried.');
     assertMatchingParts(owner.message);
     const unconfirmed = run.unconfirmedAdmissions.get(message.messageId);
     if (unconfirmed) await this.confirmAdmission(run, unconfirmed);
@@ -1739,10 +1739,7 @@ export class NativeInbox implements A2aInbox {
       throw new Error('Message was canceled and cannot be retried.');
     if (target === 'next-step' && run.active !== task)
       throw new Error('Steering must address an active task.');
-    const duplicate = () =>
-      [...run.tasks.values()].some((owned) =>
-        owned.task.history.some((message) => message.messageId === a2aMessage.messageId),
-      );
+    const duplicate = () => Boolean(this.liveMessageOwner(run, a2aMessage.messageId));
     if (duplicate()) throw new Error('This message is already queued.');
     const abort = new AbortController();
     run.admissions.add(abort);
