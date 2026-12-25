@@ -342,7 +342,6 @@ export class NativeInbox implements A2aInbox {
           message.source.kind === 'a2a' &&
           run.unconfirmedAdmissions.has(this.protocolMessage(run, task, message).messageId)
         ) {
-          task.selectedAt.set(message.id, selectedAt);
           task.deferredSelected.set(message.id, { selectedAt, turn });
           return;
         }
@@ -2056,7 +2055,6 @@ export class NativeInbox implements A2aInbox {
         (message) => message.source.kind === 'a2a' && message.source.taskId !== taskId,
       );
       for (const message of deferred.slice().reverse()) {
-        detail.agent.inbox.prepend('next-turn', message);
         if (message.source.kind === 'a2a') {
           const task = run.tasks.get(message.source.taskId);
           if (task) {
@@ -2067,7 +2065,9 @@ export class NativeInbox implements A2aInbox {
               if (!task.claimedInputs.length) task.claimedInputs = undefined;
             }
           }
+          if (!task || task.settled || task.discardInput || run.discardInput) continue;
         }
+        detail.agent.inbox.prepend('next-turn', message);
       }
       for (let index = detail.messages.length - 1; index >= 0; index--)
         if (deferred.includes(detail.messages[index]!)) detail.messages.splice(index, 1);
@@ -2369,8 +2369,12 @@ export class NativeInbox implements A2aInbox {
     const taskId = task.task.id;
     task.discardInput = true;
     this.discard(run, taskId, true);
-    for (const message of this.uncommittedClaimedInputs(run, task.claimedInputs ?? [])) {
-      if (message.source.kind === 'a2a') this.recordCanceledMessage(run, message.source);
+    if (task.claimedInputs?.length) {
+      const committed = this.committedMessageIds(run);
+      for (const message of task.claimedInputs) {
+        if (message.source.kind === 'a2a' && !committed.has(message.id))
+          this.recordCanceledMessage(run, message.source);
+      }
     }
     task.controller.abort();
     task.settled = true;
@@ -2391,31 +2395,28 @@ export class NativeInbox implements A2aInbox {
     }
   }
 
-  private uncommittedClaimedInputs(run: ContextRun, inputs: readonly UserMessage[]): UserMessage[] {
-    if (!inputs.length) return [];
-    const committed = new Set(
-      run.entry.handle.agent.session
-        .snapshotEvents()
-        .flatMap((event) => (event.type === 'user/message' ? [event.data.id] : [])),
-    );
-    return inputs.filter((message) => message.source.kind === 'a2a' && !committed.has(message.id));
+  private committedMessageIds(run: ContextRun): Set<string> {
+    const committed = new Set<string>();
+    for (const event of run.entry.handle.agent.session.snapshotEvents()) {
+      if (event.type === 'user/message') committed.add(event.data.id);
+    }
+    return committed;
   }
 
   private requeueClaimed(run: ContextRun): void {
     const claimedTasks = [...run.tasks.values()].filter((task) => task.claimedInputs?.length);
     if (!claimedTasks.length) return;
-    const allInputs = claimedTasks.flatMap((task) => task.claimedInputs ?? []);
-    const uncommittedIds = new Set(
-      this.uncommittedClaimedInputs(run, allInputs).map((message) => message.id),
-    );
+    const committed = this.committedMessageIds(run);
+    const queuedIds = new Set<string>(this.pending(run).map((pending) => pending.id));
     for (const task of claimedTasks) {
       const inputs = task.claimedInputs;
       task.claimedInputs = undefined;
       if (!inputs || task.settled || task.discardInput || run.discardInput) continue;
       for (const message of [...inputs].reverse()) {
-        if (message.source.kind !== 'a2a' || !uncommittedIds.has(message.id)) continue;
-        if (!this.pending(run).some((pending) => pending.id === message.id))
-          run.entry.handle.agent.inbox.prepend(message.source.target, message);
+        if (message.source.kind !== 'a2a' || committed.has(message.id) || queuedIds.has(message.id))
+          continue;
+        run.entry.handle.agent.inbox.prepend(message.source.target, message);
+        queuedIds.add(message.id);
       }
     }
   }

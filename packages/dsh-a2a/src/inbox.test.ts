@@ -3080,4 +3080,79 @@ describe('native A2A inbox', () => {
     );
     expect(listed.tasks.map((t) => t.id)).toEqual([claimedTaskId]);
   });
+
+  it('does not prepend a canceled deferred task back into next-turn when claimed alongside another task', async () => {
+    const store = new MemoryTaskStore();
+    const f = harness([], store, false);
+    let releasePreStep!: () => void;
+    f.hooks.beforePreStep = async (messages) => {
+      if (messages.length === 2) {
+        await new Promise<void>((resolve) => {
+          releasePreStep = resolve;
+        });
+      }
+    };
+    const { port } = await f.start();
+
+    // Queue A (will be moved into next-step) and B (next-turn) as two separate parked tasks.
+    const taskA = (
+      await postRpc(port, 1, 'SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: true },
+        message: {
+          messageId: 'defer-A',
+          contextId: 'context',
+          role: 'ROLE_USER',
+          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+          parts: [{ text: 'task-A' }],
+        },
+      })
+    ).result.task;
+    const taskB = (
+      await postRpc(port, 2, 'SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: true },
+        message: {
+          messageId: 'defer-B',
+          contextId: 'context',
+          role: 'ROLE_USER',
+          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+          parts: [{ text: 'task-B' }],
+        },
+      })
+    ).result.task;
+    const taskBId = taskB.id;
+
+    // Move A into next-step so the driver claims both A (next-step) and B (next-turn) in one batch.
+    const msgA = f.agent.inbox.nextTurn[0]!;
+    f.agent.session.append('agent/inbox/spliced', {
+      target: 'next-turn',
+      start: 0,
+      removedCount: 1,
+      inserted: [],
+    } as never);
+    f.agent.inbox.append('next-step', msgA);
+
+    await f.native.wake('context');
+    await vi.waitFor(() => expect(releasePreStep).toBeTypeOf('function'));
+
+    // Cancel B while both A and B are in the pre-step gap, then release prepare().
+    await f.native.cancel(taskBId);
+    releasePreStep();
+    await f.agent.whenIdle();
+
+    const turnEnds = f.log.filter((e) => e.type === 'turn/end');
+    expect(turnEnds).toHaveLength(1);
+    expect((turnEnds[0]!.data as any).reason.kind).toBe('completed');
+    expect(f.consumed).toEqual([msgA.id]);
+    expect(f.agent.inbox.nextTurn).toHaveLength(0);
+    await vi.waitFor(async () => {
+      expect((await store.load(taskA.id, new ServerCallContext()))?.status?.state).toBe(
+        TaskState.TASK_STATE_COMPLETED,
+      );
+    });
+    expect((await store.load(taskBId, new ServerCallContext()))?.status?.state).toBe(
+      TaskState.TASK_STATE_CANCELED,
+    );
+  });
 });
