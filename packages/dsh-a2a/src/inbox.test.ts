@@ -3801,4 +3801,63 @@ describe('native A2A inbox', () => {
       loadSpy.mockRestore();
     }
   });
+
+  it('rejects unscoped retry after failed scoped init and prevents disposed binding resurrection', async () => {
+    const inner = new MemoryTaskStore();
+    const store1 = new SanitizedTaskStore(inner);
+    const f1 = harness([], store1, true);
+    const { port: port1 } = await f1.start();
+    const scoped = new ServerCallContext({ tenant: 'tenant-a' });
+    const created = await postRpc(port1, 50, 'SendMessage', {
+      tenant: 'tenant-a',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'scoped-parked-1',
+        contextId: 'context',
+        role: 'ROLE_USER',
+        metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+        parts: [{ text: 'scoped-work' }],
+      },
+    });
+    expect(created.error).toBeUndefined();
+    await f1.native.shutdown();
+
+    // 1. Reject first store.list on scoped resolve; unscoped get() must be rejected (not cache empty inbox).
+    const store2 = new SanitizedTaskStore(inner);
+    const f2 = harness([], store2, true);
+    await f2.start();
+    const listSpy = vi.spyOn(store2, 'list').mockRejectedValueOnce(new Error('transient list'));
+    try {
+      await expect(f2.native.resolve('context', scoped)).rejects.toThrow('transient list');
+      await expect(f2.native.get('context')).rejects.toThrow(/different tenant or owner scope/i);
+      const agent = await f2.native.resolve('context', scoped);
+      expect(agent.inbox.nextTurn).toHaveLength(1);
+      // Once loaded, unscoped controls work normally on the loaded run.
+      expect((await f2.native.get('context')).nextTurn).toHaveLength(1);
+    } finally {
+      listSpy.mockRestore();
+    }
+
+    // 2. Disposing the session during gated store.list must not resurrect the disposed agent into contexts.
+    const store3 = new SanitizedTaskStore(inner);
+    const f3 = harness([], store3, true);
+    await f3.start();
+    let releaseList!: () => void;
+    const realList = store3.list.bind(store3);
+    const gateSpy = vi.spyOn(store3, 'list').mockImplementationOnce(async (params, ctx) => {
+      await new Promise<void>((resolve) => {
+        releaseList = resolve;
+      });
+      return realList(params, ctx);
+    });
+    try {
+      const resolving = f3.native.resolve('context', scoped);
+      await vi.waitFor(() => expect(releaseList).toBeTypeOf('function'));
+      f3.ctx.emit('session/disposed', f3.agent.session);
+      releaseList();
+      await expect(resolving).rejects.toThrow(/disposed/i);
+    } finally {
+      gateSpy.mockRestore();
+    }
+  });
 });

@@ -270,7 +270,6 @@ export class NativeInbox implements A2aInbox {
   readonly changes: InboxChanges;
   private readonly contexts = new Map<string, ContextRun>();
   private readonly resolving = new Map<string, Promise<ContextRun>>();
-  private readonly failedBindings = new Map<string, { taskId: string; scope: string }>();
   private stopping = false;
   private shutdownPromise?: Promise<void>;
   private readonly pendingReservations = new Set<Promise<void>>();
@@ -1149,18 +1148,12 @@ export class NativeInbox implements A2aInbox {
     };
     const existing = this.contexts.get(contextId);
     if (existing) return Promise.resolve(existing).then(checkScope);
-    const failedBinding = this.failedBindings.get(contextId);
-    if (failedBinding && context && failedBinding.scope !== taskScopeKey(context))
-      return Promise.reject(
-        new Error('Context is already loaded in a different tenant or owner scope.'),
-      );
     let creating = this.resolving.get(contextId);
     if (!creating) {
       creating = (async () => {
         const call = context ?? new ServerCallContext();
-        const scope = failedBinding?.scope ?? taskScopeKey(call);
-        const bindingId = failedBinding?.taskId ?? randomUUID();
-        const { entry } = await this.bridge.ensureTask(bindingId, contextId);
+        const scope = taskScopeKey(call);
+        const entry = await this.bridge.ensureInboxContext(contextId, scope);
         const run: ContextRun = {
           entry,
           scope,
@@ -1217,17 +1210,17 @@ export class NativeInbox implements A2aInbox {
               committed.get(snapshot.id) ?? [],
               pendingByTask.get(snapshot.id)?.ids ?? new Set(),
             );
+          if (!this.bridge.isInboxEntryLive(contextId, entry))
+            throw new Error('Context was disposed during initialization.');
           run.retained = structuredClone({
             'next-step': [...entry.handle.agent.inbox.nextStep],
             'next-turn': [...entry.handle.agent.inbox.nextTurn],
           });
-          this.failedBindings.delete(contextId);
           this.contexts.set(contextId, run);
           this.observe('resolved', run);
           for (const message of this.pending(run)) this.observeInput('restored', run, message);
           return run;
         } catch (error) {
-          this.failedBindings.set(contextId, { taskId: bindingId, scope });
           for (const task of run.tasks.values()) {
             task.controller.abort();
             task.finish();
@@ -2738,7 +2731,6 @@ export class NativeInbox implements A2aInbox {
 
   async clear(contextId: string) {
     await this.resolving.get(contextId);
-    this.failedBindings.delete(contextId);
     const run = this.contexts.get(contextId);
     if (!run) return;
     run.discardInput = true;
@@ -2778,7 +2770,6 @@ export class NativeInbox implements A2aInbox {
   }
 
   onDisposed(session: Session): void {
-    this.failedBindings.delete(session.id);
     const run = this.contexts.get(session.id);
     if (!run || (this.retainPending && this.stopping)) return;
     for (const admission of run.admissions) admission.abort();
