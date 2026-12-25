@@ -3923,4 +3923,143 @@ describe('graceful retention', () => {
     expect(userMessages).toHaveLength(1);
     expect(userMessages[0].data.content[0].text).toBe('turn-B');
   });
+
+  it('preserves and retries the deferred owner when mixed-owner split prepend fails once', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'a2a-mixed-split-prepend-fail-'));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const f = await host(root, [textResponse('done-B')], 'cancel');
+    const taskA = await f.send('steer-A', { wakeup: false });
+    const taskB = await f.send('turn-B', { wakeup: false });
+    const agent = await f.inbox.resolve('graceful');
+    await expect.poll(() => agent.inbox.nextTurn.length).toBe(2);
+
+    const [msgA] = agent.inbox.nextTurn;
+    agent.inbox.remove(msgA.id);
+    agent.inbox.append('next-step', msgA);
+
+    let failOnce = true;
+    const realPrepend = agent.inbox.prepend.bind(agent.inbox);
+    agent.inbox.prepend = ((target, message) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error('transient split prepend failure');
+      }
+      return realPrepend(target, message);
+    }) as typeof agent.inbox.prepend;
+
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await f.inbox.wake('graceful');
+      await expect
+        .poll(async () => (await f.rpc('GetTask', { id: taskA.id })).result.status.state)
+        .toBe('TASK_STATE_FAILED');
+      await agent.whenIdle();
+
+      expect((await f.rpc('GetTask', { id: taskB.id })).result.status.state).toBe(
+        'TASK_STATE_SUBMITTED',
+      );
+      await f.inbox.wake('graceful');
+      await expect
+        .poll(async () => (await f.rpc('GetTask', { id: taskB.id })).result.status.state)
+        .toBe('TASK_STATE_COMPLETED');
+      expect(f.adapter.requests).toHaveLength(1);
+      const userMessages = agent.session
+        .snapshotEvents()
+        .filter((event) => event.type === 'user/message');
+      expect(userMessages).toHaveLength(1);
+      expect(userMessages[0].data.content[0].text).toBe('turn-B');
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  it('does not leak a deferred wake from a failed requeue into a later mixed-claim batch', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'a2a-mixed-cancel-two-batch-wake-'));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const f = await host(root, [textResponse('done-B'), textResponse('done-D')], 'cancel');
+    const agent = await f.inbox.resolve('graceful');
+
+    let releaseAssemble: (() => void) | undefined;
+    const assemble = f.ctx.systemPrompt.assemble.bind(f.ctx.systemPrompt);
+    let gateNext = false;
+    f.ctx.systemPrompt.assemble = async (...args) => {
+      if (gateNext) {
+        gateNext = false;
+        await new Promise<void>((resolve) => {
+          releaseAssemble = resolve;
+        });
+      }
+      return assemble(...args);
+    };
+
+    // Batch 1: A (next-step) + B (next-turn), cancel A, request unfiltered wake, fail B's first prepend once.
+    const taskA = await f.send('steer-A', { wakeup: false });
+    const taskB = await f.send('turn-B', { wakeup: false });
+    await expect.poll(() => agent.inbox.nextTurn.length).toBe(2);
+    const [msgA] = agent.inbox.nextTurn;
+    agent.inbox.remove(msgA.id);
+    agent.inbox.append('next-step', msgA);
+
+    gateNext = true;
+    await f.inbox.wake('graceful');
+    await expect.poll(() => typeof releaseAssemble).toBe('function');
+
+    expect((await f.rpc('CancelTask', { id: taskA.id })).result.status.state).toBe(
+      'TASK_STATE_CANCELED',
+    );
+    expect(await f.inbox.wake('graceful')).toEqual([]);
+
+    // Force returnClaims + first requeue prepend to fail once so deferred wake does not run on batch 1.
+    let failPrepend = true;
+    const realPrepend = agent.inbox.prepend.bind(agent.inbox);
+    agent.inbox.prepend = ((target, message) => {
+      if (failPrepend) {
+        failPrepend = false;
+        throw new Error('transient batch-1 prepend failure');
+      }
+      return realPrepend(target, message);
+    }) as typeof agent.inbox.prepend;
+
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      releaseAssemble!();
+      releaseAssemble = undefined;
+      await agent.whenIdle();
+
+      // Explicitly wake B to completion if batch-1 deferred wake was interrupted.
+      if ((await f.rpc('GetTask', { id: taskB.id })).result.status.state !== 'TASK_STATE_COMPLETED')
+        await f.inbox.wake('graceful');
+      await expect
+        .poll(async () => (await f.rpc('GetTask', { id: taskB.id })).result.status.state)
+        .toBe('TASK_STATE_COMPLETED');
+      await agent.whenIdle();
+
+      // Batch 2: C (next-step) + D (next-turn), cancel C during assembly with NO wake issued.
+      const taskC = await f.send('steer-C', { wakeup: false });
+      const taskD = await f.send('turn-D', { wakeup: false });
+      await expect.poll(() => agent.inbox.nextTurn.length).toBe(2);
+      const [msgC] = agent.inbox.nextTurn;
+      agent.inbox.remove(msgC.id);
+      agent.inbox.append('next-step', msgC);
+
+      gateNext = true;
+      await f.inbox.wake('graceful');
+      await expect.poll(() => typeof releaseAssemble).toBe('function');
+      expect((await f.rpc('CancelTask', { id: taskC.id })).result.status.state).toBe(
+        'TASK_STATE_CANCELED',
+      );
+      releaseAssemble!();
+      releaseAssemble = undefined;
+      await agent.whenIdle();
+      await expect.poll(() => agent.inbox.nextTurn.length).toBe(1);
+
+      // D must remain SUBMITTED (not auto-woken by batch 1's old deferred wake).
+      expect((await f.rpc('GetTask', { id: taskD.id })).result.status.state).toBe(
+        'TASK_STATE_SUBMITTED',
+      );
+      expect(f.adapter.requests).toHaveLength(1);
+    } finally {
+      errors.mockRestore();
+    }
+  });
 });

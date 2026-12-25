@@ -3300,13 +3300,10 @@ describe('native A2A inbox', () => {
     await f.native.wake('context');
     await vi.waitFor(() => expect(releaseGap).toBeTypeOf('function'));
 
-    let remainingFailures = 2;
+    let failPrepend = true;
     const realPrepend = f.agent.inbox.prepend.bind(f.agent.inbox);
     f.agent.inbox.prepend = ((target, message) => {
-      if (remainingFailures > 0) {
-        remainingFailures--;
-        throw new Error('transient prepend failure');
-      }
+      if (failPrepend) throw new Error('transient prepend failure');
       return realPrepend(target, message);
     }) as typeof f.agent.inbox.prepend;
 
@@ -3324,12 +3321,13 @@ describe('native A2A inbox', () => {
       expect(f.agent.inbox.nextTurn).toEqual([]);
       expect(f.consumed).toEqual([]);
 
-      // Second prepend failure surfaces to the caller and still preserves B's uncommitted claim.
+      // Repeat prepend failure surfaces to the caller and still preserves B's uncommitted claim.
       f.hooks.beforePreStep = undefined;
       await expect(f.native.wake('context')).rejects.toThrow('transient prepend failure');
       expect(f.agent.inbox.nextTurn).toEqual([]);
 
-      // Next wake succeeds in requeuing B and completes it once.
+      // Next wake succeeds once prepend recovers and completes B once.
+      failPrepend = false;
       await f.native.wake('context');
       await f.agent.whenIdle();
       expect(f.consumed).toEqual([msgB.id]);
