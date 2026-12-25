@@ -2269,6 +2269,94 @@ describe('native A2A inbox', () => {
     });
     expect(retryCanceledRpc.error).toBeDefined();
     expect(podC2.agent.inbox.nextTurn).toHaveLength(1);
+
+    // Second cold recovery (podC3) using the same canceledLog and the TaskStore already
+    // checkpointed by podC2 (so cancel-B is no longer an orphan in task.history):
+    // explicit cancellation must still survive and reject retries.
+    const podC3 = harness(canceledLog, cancelStore, false);
+    const { port: portC3 } = await podC3.start();
+    await podC3.native.resolve('context');
+    await expect(podC3.native.retriedTask(retryCanceledB, new ServerCallContext())).rejects.toThrow(
+      /canceled/i,
+    );
+    const retryCanceledRpc3 = await postRpc(portC3, 13, 'SendMessage', {
+      tenant: '',
+      message: {
+        messageId: 'cancel-B',
+        contextId: 'context',
+        taskId: taskC.id,
+        role: 'ROLE_USER',
+        parts: [{ text: 'remove-B' }],
+      },
+    });
+    expect(retryCanceledRpc3.error).toBeDefined();
+    expect(podC3.agent.inbox.nextTurn).toHaveLength(1);
+
+    // Part 3: Interrupted claim (spliced out WITHOUT outcome: 'canceled' and without
+    // committing user/message) is NOT treated as an explicit cancellation: podI2 prunes
+    // the orphaned pending entry and allows a retry to safely re-admit and execute it.
+    const claimStore = new MemoryTaskStore();
+    const podI1 = harness([], claimStore, false);
+    const { port: portI1 } = await podI1.start();
+    const taskI = (
+      await postRpc(portI1, 20, 'SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: true },
+        message: {
+          messageId: 'claim-A',
+          contextId: 'context',
+          role: 'ROLE_USER',
+          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+          parts: [{ text: 'keep-claim-A' }],
+        },
+      })
+    ).result.task;
+    await postRpc(portI1, 21, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'claim-B',
+        contextId: 'context',
+        taskId: taskI.id,
+        role: 'ROLE_USER',
+        metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+        parts: [{ text: 'interrupted-claim-B' }],
+      },
+    });
+    // Simulate driver claiming claim-B (splice without outcome: 'canceled') and crashing before user/message.
+    podI1.agent.session.append('agent/inbox/spliced', {
+      target: 'next-turn',
+      start: 1,
+      removedCount: 1,
+      inserted: [],
+    } as never);
+    const interruptedClaimLog = structuredClone(podI1.log);
+
+    const podI2 = harness(interruptedClaimLog, claimStore, false);
+    const { port: portI2 } = await podI2.start();
+    await podI2.native.resolve('context');
+    const retryClaimB = Message.fromJSON({
+      messageId: 'claim-B',
+      contextId: 'context',
+      taskId: taskI.id,
+      role: 'ROLE_USER',
+      parts: [{ text: 'interrupted-claim-B' }],
+    });
+    expect(await podI2.native.retriedTask(retryClaimB, new ServerCallContext())).toBeUndefined();
+    const retriedClaimB = await postRpc(portI2, 22, 'SendMessage', {
+      tenant: '',
+      message: {
+        messageId: 'claim-B',
+        contextId: 'context',
+        taskId: taskI.id,
+        role: 'ROLE_USER',
+        parts: [{ text: 'interrupted-claim-B' }],
+      },
+    });
+    expect(retriedClaimB.error).toBeUndefined();
+    expect(retriedClaimB.result.task.id).toBe(taskI.id);
+    expect(retriedClaimB.result.task.status.state).toBe('TASK_STATE_COMPLETED');
+    expect(podI2.consumed).toHaveLength(2);
   });
 
   it('delegates SanitizedTaskStore.checkpoint to injected inner.checkpoint and gates ACK on delayed or rejected checkpoints', async () => {

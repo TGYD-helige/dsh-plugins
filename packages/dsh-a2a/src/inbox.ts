@@ -1155,9 +1155,11 @@ export class NativeInbox implements A2aInbox {
           else snapshots.set(snapshot.id, snapshot);
         }
         await this.flush(entry.handle.agent.session);
+        const events = entry.handle.agent.session.snapshotEvents();
         const committed = snapshots.size
-          ? this.committedInputs(run, new Set(snapshots.keys()))
+          ? this.committedInputs(run, new Set(snapshots.keys()), events)
           : new Map<string, Message[]>();
+        run.canceledMessages = this.canceledMessageIds(events);
         for (const snapshot of snapshots.values())
           await this.restoreTask(run, snapshot, call, committed.get(snapshot.id) ?? []);
         run.retained = structuredClone({
@@ -1795,9 +1797,13 @@ export class NativeInbox implements A2aInbox {
     }
   }
 
-  private committedInputs(run: ContextRun, taskIds: ReadonlySet<string>): Map<string, Message[]> {
+  private committedInputs(
+    run: ContextRun,
+    taskIds: ReadonlySet<string>,
+    events = run.entry.handle.agent.session.snapshotEvents(),
+  ): Map<string, Message[]> {
     const inputs = new Map<string, Message[]>();
-    for (const event of run.entry.handle.agent.session.snapshotEvents()) {
+    for (const event of events) {
       if (event.type !== 'user/message' || event.data.source.kind !== 'a2a') continue;
       const source = event.data.source;
       if (!taskIds.has(source.taskId)) continue;
@@ -1806,6 +1812,30 @@ export class NativeInbox implements A2aInbox {
       inputs.set(source.taskId, messages);
     }
     return inputs;
+  }
+
+  private canceledMessageIds(events: readonly SessionEvent[]): Set<string> {
+    const lists: Record<InboxTarget, UserMessage[]> = { 'next-step': [], 'next-turn': [] };
+    const canceled = new Set<string>();
+    for (const event of events) {
+      if (event.type !== 'agent/inbox/spliced') continue;
+      const { target, start, removedCount = 0, inserted, outcome } = event.data;
+      const removed = lists[target].splice(start, removedCount, ...inserted);
+      const insertedIds = new Set<string>();
+      for (const item of inserted) {
+        if (item.source.kind !== 'a2a') continue;
+        const messageId = Message.fromJSON(JSON.parse(item.source.message)).messageId;
+        insertedIds.add(messageId);
+        canceled.delete(messageId);
+      }
+      if (outcome !== 'canceled' || !removed.length) continue;
+      for (const item of removed) {
+        if (item.source.kind !== 'a2a') continue;
+        const messageId = Message.fromJSON(JSON.parse(item.source.message)).messageId;
+        if (!insertedIds.has(messageId)) canceled.add(messageId);
+      }
+    }
+    return canceled;
   }
 
   private async restoreTask(
@@ -1821,29 +1851,11 @@ export class NativeInbox implements A2aInbox {
         pendingIds.add(Message.fromJSON(JSON.parse(item.source.message)).messageId);
       }
     }
-    const orphaned = snapshot.history.filter(
-      (item) => isInboxInputPending(item) && !pendingIds.has(item.messageId),
+    const before = snapshot.history.length;
+    snapshot.history = snapshot.history.filter(
+      (item) => !isInboxInputPending(item) || pendingIds.has(item.messageId),
     );
-    if (orphaned.length) {
-      const splicedIds = new Set<string>();
-      for (const event of run.entry.handle.agent.session.snapshotEvents()) {
-        if (event.type !== 'agent/inbox/spliced') continue;
-        for (const inserted of event.data.inserted) {
-          if (inserted.source.kind === 'a2a' && inserted.source.taskId === snapshot.id) {
-            splicedIds.add(Message.fromJSON(JSON.parse(inserted.source.message)).messageId);
-          }
-        }
-      }
-      const orphanedIds = new Set<string>();
-      for (const item of orphaned) {
-        orphanedIds.add(item.messageId);
-        // Present in the session splice log but neither pending nor committed:
-        // explicitly removed/canceled before TaskStore checkpoint completed.
-        if (splicedIds.has(item.messageId)) run.canceledMessages.add(item.messageId);
-      }
-      snapshot.history = snapshot.history.filter(
-        (item) => !(isInboxInputPending(item) && orphanedIds.has(item.messageId)),
-      );
+    if (snapshot.history.length !== before) {
       await this.checkpoint(structuredClone(snapshot), context);
     }
 
