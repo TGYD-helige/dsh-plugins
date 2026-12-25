@@ -572,14 +572,17 @@ export class NativeInbox implements A2aInbox {
     }
     const removed = new Map<TaskRun, Set<string>>();
     for (const message of messages) {
+      if (message.source.kind !== 'a2a') continue;
+      const a2aMessageId = Message.fromJSON(JSON.parse(message.source.message)).messageId;
+      run.canceledMessages.add(a2aMessageId);
       const task = this.owner(run, message);
-      if (!task || message.source.kind !== 'a2a') continue;
+      if (!task) continue;
       let ids = removed.get(task);
       if (!ids) {
         ids = new Set();
         removed.set(task, ids);
       }
-      ids.add(Message.fromJSON(JSON.parse(message.source.message)).messageId);
+      ids.add(a2aMessageId);
     }
     // One queue durability barrier precedes all terminal task publications.
     await this.flush(run.entry.handle.agent.session);
@@ -1159,9 +1162,27 @@ export class NativeInbox implements A2aInbox {
         const committed = snapshots.size
           ? this.committedInputs(run, new Set(snapshots.keys()), events)
           : new Map<string, Message[]>();
+        const pendingByTask = new Map<string, Set<string>>();
+        if (snapshots.size) {
+          for (const message of this.pending(run)) {
+            if (message.source.kind !== 'a2a') continue;
+            let ids = pendingByTask.get(message.source.taskId);
+            if (!ids) {
+              ids = new Set();
+              pendingByTask.set(message.source.taskId, ids);
+            }
+            ids.add(Message.fromJSON(JSON.parse(message.source.message)).messageId);
+          }
+        }
         run.canceledMessages = this.canceledMessageIds(events);
         for (const snapshot of snapshots.values())
-          await this.restoreTask(run, snapshot, call, committed.get(snapshot.id) ?? []);
+          await this.restoreTask(
+            run,
+            snapshot,
+            call,
+            committed.get(snapshot.id) ?? [],
+            pendingByTask.get(snapshot.id) ?? new Set(),
+          );
         run.retained = structuredClone({
           'next-step': [...entry.handle.agent.inbox.nextStep],
           'next-turn': [...entry.handle.agent.inbox.nextTurn],
@@ -1843,17 +1864,22 @@ export class NativeInbox implements A2aInbox {
     snapshot: Task,
     context: ServerCallContext,
     committed = this.committedInputs(run, new Set([snapshot.id])).get(snapshot.id) ?? [],
+    pendingIds?: ReadonlySet<string>,
   ): Promise<TaskRun> {
     for (const message of committed) commitInboxInput(snapshot.history, message);
-    const pendingIds = new Set<string>();
-    for (const item of this.pending(run)) {
-      if (item.source.kind === 'a2a' && item.source.taskId === snapshot.id) {
-        pendingIds.add(Message.fromJSON(JSON.parse(item.source.message)).messageId);
+    let taskPendingIds = pendingIds;
+    if (!taskPendingIds) {
+      const localPending = new Set<string>();
+      for (const item of this.pending(run)) {
+        if (item.source.kind === 'a2a' && item.source.taskId === snapshot.id) {
+          localPending.add(Message.fromJSON(JSON.parse(item.source.message)).messageId);
+        }
       }
+      taskPendingIds = localPending;
     }
     const before = snapshot.history.length;
     snapshot.history = snapshot.history.filter(
-      (item) => !isInboxInputPending(item) || pendingIds.has(item.messageId),
+      (item) => !isInboxInputPending(item) || taskPendingIds.has(item.messageId),
     );
     if (snapshot.history.length !== before) {
       await this.checkpoint(structuredClone(snapshot), context);
@@ -1865,12 +1891,7 @@ export class NativeInbox implements A2aInbox {
     run.tasks.set(snapshot.id, restored);
     void restored.done.finally(() => bus.finished());
     bus.publish(AgentEvent.task(snapshot));
-    if (
-      snapshot.status?.state !== TaskState.TASK_STATE_INPUT_REQUIRED &&
-      !this.pending(run).some(
-        (message) => message.source.kind === 'a2a' && message.source.taskId === snapshot.id,
-      )
-    )
+    if (snapshot.status?.state !== TaskState.TASK_STATE_INPUT_REQUIRED && !taskPendingIds.size)
       this.fail(
         restored,
         snapshot.contextId,

@@ -2425,4 +2425,100 @@ describe('native A2A inbox', () => {
     expect(rejectedBody.result.task.status.state).toBe('TASK_STATE_FAILED');
     expect(customInner.checkpoint).toHaveBeenCalledTimes(2);
   });
+
+  it('rejects retries after live remove and clearPending without restarting while keeping reordered inputs retryable', async () => {
+    const store = new MemoryTaskStore();
+    const f = harness([], store, false);
+    const { port } = await f.start();
+
+    const task = (
+      await postRpc(port, 1, 'SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: true },
+        message: {
+          messageId: 'live-A',
+          contextId: 'context',
+          role: 'ROLE_USER',
+          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+          parts: [{ text: 'keep-A' }],
+        },
+      })
+    ).result.task;
+    await postRpc(port, 2, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'live-B',
+        contextId: 'context',
+        taskId: task.id,
+        role: 'ROLE_USER',
+        metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+        parts: [{ text: 'remove-B' }],
+      },
+    });
+    await postRpc(port, 3, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'live-C',
+        contextId: 'context',
+        taskId: task.id,
+        role: 'ROLE_USER',
+        metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+        parts: [{ text: 'clear-C' }],
+      },
+    });
+
+    // Reorder live-C ahead of live-B: reordered input remains retryable.
+    const nativeCId = f.agent.inbox.nextTurn[2]!.id;
+    await f.native.move('context', nativeCId, 1);
+    const retryMovedC = await postRpc(port, 4, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'live-C',
+        contextId: 'context',
+        taskId: task.id,
+        role: 'ROLE_USER',
+        metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+        parts: [{ text: 'clear-C' }],
+      },
+    });
+    expect(retryMovedC.error).toBeUndefined();
+    expect(retryMovedC.result.task.id).toBe(task.id);
+    expect(f.agent.inbox.nextTurn).toHaveLength(3);
+
+    // Live remove of live-B immediately rejects retry on the same process.
+    const nativeBId = f.agent.inbox.nextTurn[2]!.id;
+    await f.native.remove('context', nativeBId);
+    const retryRemovedB = await postRpc(port, 5, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'live-B',
+        contextId: 'context',
+        taskId: task.id,
+        role: 'ROLE_USER',
+        parts: [{ text: 'remove-B' }],
+      },
+    });
+    expect(retryRemovedB.error).toBeDefined();
+    expect(f.agent.inbox.nextTurn).toHaveLength(2);
+
+    // Live clearPending immediately rejects retries of all cleared inputs on the same process.
+    await f.native.clearPending('context');
+    const retryClearedC = await postRpc(port, 6, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'live-C',
+        contextId: 'context',
+        taskId: task.id,
+        role: 'ROLE_USER',
+        parts: [{ text: 'clear-C' }],
+      },
+    });
+    expect(retryClearedC.error).toBeDefined();
+    expect(f.agent.inbox.nextTurn).toHaveLength(0);
+  });
 });
