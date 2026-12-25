@@ -3845,9 +3845,13 @@ describe('graceful retention', () => {
 
       const cancelId = cancelTarget === 'active' ? taskA.id : taskB.id;
       const survivorId = cancelTarget === 'active' ? taskB.id : taskA.id;
-      const canceling = f.rpc('CancelTask', { id: cancelId });
-      releaseAssemble();
-      expect((await canceling).result.status.state).toBe('TASK_STATE_CANCELED');
+      try {
+        expect((await f.rpc('CancelTask', { id: cancelId })).result.status.state).toBe(
+          'TASK_STATE_CANCELED',
+        );
+      } finally {
+        releaseAssemble();
+      }
 
       if (cancelTarget === 'active') {
         await expect.poll(() => agent.inbox.nextTurn.length).toBe(1);
@@ -4255,5 +4259,64 @@ describe('graceful retention', () => {
       .filter((event) => event.type === 'user/message')
       .map((event) => event.data.content[0].text);
     expect(userMessages).toEqual(['a2a-A', 'native-B']);
+  });
+
+  it('retries waking a follow-up after an initial wakeAgent send failure and consumes each input once', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'a2a-wakeup-followup-retry-'));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const f = await host(root, [textResponse('done-1'), textResponse('done-2')], 'cancel');
+    const taskA = await f.send('parked-A', { wakeup: false });
+    const agent = await f.inbox.resolve('graceful');
+    await expect.poll(() => agent.inbox.nextTurn.length).toBe(1);
+
+    let failWakeOnce = true;
+    let wakeSendCalls = 0;
+    const realSend = agent.send.bind(agent);
+    agent.send = ((message, target, wakeup) => {
+      if (wakeup) {
+        wakeSendCalls++;
+        if (failWakeOnce) {
+          failWakeOnce = false;
+          throw new Error('transient wake send failure');
+        }
+      }
+      return realSend(message, target, wakeup);
+    }) as typeof agent.send;
+
+    // First waking follow-up fails during wakeAgent; retry with same messageId must wake and consume both once.
+    const followupMessage = {
+      messageId: 'wake-retry-followup',
+      contextId: 'graceful',
+      taskId: taskA.id,
+      role: 'ROLE_USER',
+      metadata: { [INBOX_EXTENSION]: { wakeup: true } },
+      parts: [{ text: 'followup-B' }],
+    };
+    const firstRes = await f.rpc('SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: followupMessage,
+    });
+    expect(firstRes.error?.code).toBe(-32602);
+    expect(wakeSendCalls).toBe(1);
+
+    const retryRes = await f.rpc('SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: followupMessage,
+    });
+    expect(retryRes.error).toBeUndefined();
+    expect(retryRes.result.task.id).toBe(taskA.id);
+    expect(wakeSendCalls).toBe(2);
+
+    await expect
+      .poll(async () => (await f.rpc('GetTask', { id: taskA.id })).result.status.state)
+      .toBe('TASK_STATE_COMPLETED');
+    await agent.whenIdle();
+    const userMessages = agent.session
+      .snapshotEvents()
+      .filter((event) => event.type === 'user/message')
+      .map((event) => event.data.content[0].text);
+    expect(userMessages).toEqual(['parked-A', 'followup-B']);
   });
 });

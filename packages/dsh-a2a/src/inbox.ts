@@ -1397,9 +1397,11 @@ export class NativeInbox implements A2aInbox {
         run.unconfirmedAdmissions.delete(entry.a2aMessageId);
         throw new RequestMalformedError('Message was canceled and cannot be retried.');
       }
-      run.unconfirmedAdmissions.delete(entry.a2aMessageId);
       const task = run.tasks.get(entry.taskId);
-      if (!task || task.settled || task.discardInput || run.discardInput) return;
+      if (!task || task.settled || task.discardInput || run.discardInput) {
+        run.unconfirmedAdmissions.delete(entry.a2aMessageId);
+        return;
+      }
       accepted?.();
       if (
         entry.wakeup &&
@@ -1409,6 +1411,7 @@ export class NativeInbox implements A2aInbox {
       ) {
         this.wakeAgent(run.entry.handle.agent, entry.target);
       }
+      run.unconfirmedAdmissions.delete(entry.a2aMessageId);
       this.emitMessageAdmitted(
         run,
         entry.taskId,
@@ -1521,16 +1524,9 @@ export class NativeInbox implements A2aInbox {
     if (!owner) {
       const raced = run.inFlightAdmissions.get(message.messageId);
       if (raced) return awaitInFlight(raced);
-      if (yielded) {
-        for (const owned of run.tasks.values()) {
-          const entry = owned.task.history.find((item) => item.messageId === message.messageId);
-          if (!entry) continue;
-          assertMatchingParts(entry);
-          const unconfirmed = run.unconfirmedAdmissions.get(message.messageId);
-          if (unconfirmed) await this.confirmAdmission(run, unconfirmed);
-          return owned.task.id;
-        }
-      }
+      if (yielded) owner = this.liveMessageOwner(run, message.messageId);
+    }
+    if (!owner) {
       if (onReserve) {
         let resolveDone!: (value: Promise<string | undefined> | string | undefined) => void;
         let finalized = false;
@@ -1559,20 +1555,31 @@ export class NativeInbox implements A2aInbox {
       }
       return undefined;
     }
+    if (!resolvedFailed && isCanceledOwner(owner.taskId))
+      throw new RequestMalformedError('Message was canceled and cannot be retried.');
     assertMatchingParts(owner.message);
     const unconfirmed = run.unconfirmedAdmissions.get(message.messageId);
     if (unconfirmed) await this.confirmAdmission(run, unconfirmed);
     return owner.taskId;
   }
 
-  private messageOwner(
+  private liveMessageOwner(
     run: ContextRun,
     messageId: string,
-  ): { taskId: string; message: Message; fromSplice?: boolean } | undefined {
+  ): { taskId: string; message: Message } | undefined {
     for (const owned of run.tasks.values()) {
       const message = owned.task.history.find((item) => item.messageId === messageId);
       if (message) return { taskId: owned.task.id, message };
     }
+    return undefined;
+  }
+
+  private messageOwner(
+    run: ContextRun,
+    messageId: string,
+  ): { taskId: string; message: Message; fromSplice?: boolean } | undefined {
+    const live = this.liveMessageOwner(run, messageId);
+    if (live) return live;
     // Settled tasks are not resident after a restart; their input persists in the session.
     const encoded = JSON.stringify(messageId);
     const matchSource = (source: UserMessage['source'] | undefined) => {
@@ -2002,6 +2009,10 @@ export class NativeInbox implements A2aInbox {
       if (this.stopping && this.retainPending) return;
       if (task?.cancellation) {
         await task.done;
+        if (task.bus !== bus && task.final) bus.publish(task.final);
+        return;
+      }
+      if (task?.settled && task.task.status?.state === TaskState.TASK_STATE_CANCELED) {
         if (task.bus !== bus && task.final) bus.publish(task.final);
         return;
       }
@@ -2744,6 +2755,7 @@ export class NativeInbox implements A2aInbox {
     for (const task of run.tasks.values()) {
       if (!task.settled) {
         const final = terminalStatusUpdate(task.task.id, session.id, 'canceled', 'Agent disposed.');
+        task.final = final;
         if (final.kind === 'statusUpdate') task.task.status = final.data.status;
         task.bus.publish(final);
       }
