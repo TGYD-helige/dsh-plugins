@@ -3340,4 +3340,104 @@ describe('native A2A inbox', () => {
       errors.mockRestore();
     }
   });
+
+  it('shares the in-flight admission result for retries arriving during TaskStore checkpoint while rejecting changed parts', async () => {
+    const inner = new MemoryTaskStore();
+    let releaseCheckpoint!: () => void;
+    let gateCheckpoint = false;
+    const store = new SanitizedTaskStore({
+      load: (id, ctx) => inner.load(id, ctx),
+      save: (task, ctx) => inner.save(task, ctx),
+      delete: (id, ctx) => inner.delete(id, ctx),
+      list: (params, ctx) => inner.list(params, ctx),
+      checkpoint: async (task, ctx) => {
+        if (gateCheckpoint) {
+          gateCheckpoint = false;
+          await new Promise<void>((resolve) => {
+            releaseCheckpoint = resolve;
+          });
+        }
+        await inner.save(task, ctx);
+      },
+    });
+    const f = harness([], store, false);
+    const { port } = await f.start();
+
+    // Park task A first, then gate the checkpoint of a follow-up on task A.
+    const taskA = (
+      await postRpc(port, 30, 'SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: true },
+        message: {
+          messageId: 'cp-retry-A',
+          contextId: 'context',
+          role: 'ROLE_USER',
+          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+          parts: [{ text: 'first' }],
+        },
+      })
+    ).result.task;
+
+    gateCheckpoint = true;
+    const originalReq = postRpc(port, 31, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'cp-retry-B',
+        contextId: 'context',
+        taskId: taskA.id,
+        role: 'ROLE_USER',
+        metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+        parts: [{ text: 'follow-up' }],
+      },
+    });
+    await vi.waitFor(() => expect(releaseCheckpoint).toBeTypeOf('function'));
+
+    // Retry with changed parts during checkpoint must be rejected immediately.
+    const mutatedRetry = await postRpc(port, 32, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'cp-retry-B',
+        contextId: 'context',
+        role: 'ROLE_USER',
+        metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+        parts: [{ text: 'mutated-follow-up' }],
+      },
+    });
+    expect(mutatedRetry.error?.code).toBe(-32602);
+
+    // Retry with same contextId, messageId and parts WITHOUT taskId during checkpoint must share task A.
+    const sameRetryReq = postRpc(port, 33, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'cp-retry-B',
+        contextId: 'context',
+        role: 'ROLE_USER',
+        metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+        parts: [{ text: 'follow-up' }],
+      },
+    });
+    releaseCheckpoint();
+
+    const [originalRes, retryRes] = await Promise.all([originalReq, sameRetryReq]);
+    expect(originalRes.result.task.id).toBe(taskA.id);
+    expect(originalRes.result.task.status.state).toBe('TASK_STATE_SUBMITTED');
+    expect(retryRes.result.task.id).toBe(taskA.id);
+    expect(retryRes.result.task.status.state).toBe('TASK_STATE_SUBMITTED');
+
+    const listed = await inner.list(
+      {
+        tenant: '',
+        contextId: 'context',
+        pageSize: 10,
+        pageToken: '',
+        status: TaskState.TASK_STATE_UNSPECIFIED,
+        statusTimestampAfter: undefined,
+      },
+      new ServerCallContext(),
+    );
+    expect(listed.tasks.map((t) => t.id)).toEqual([taskA.id]);
+  });
 });

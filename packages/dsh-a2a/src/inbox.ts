@@ -250,9 +250,11 @@ interface ContextRun {
   promotions: Map<string, Promise<void>>;
   rolledBack: Set<string>;
   unconfirmedAdmissions: Map<string, UnconfirmedAdmission>;
+  inFlightAdmissions: Map<string, { taskId: string; message: Message; done: Promise<void> }>;
   canceledMessages: Set<string>;
   pendingRequeue?: Promise<void>;
   pendingWakeIds?: Set<string>;
+  requeueOnTurnEnd?: boolean;
   retained: Record<InboxTarget, UserMessage[]>;
 }
 
@@ -1155,6 +1157,7 @@ export class NativeInbox implements A2aInbox {
           promotions: new Map(),
           rolledBack: new Set(),
           unconfirmedAdmissions: new Map(),
+          inFlightAdmissions: new Map(),
           canceledMessages: new Set(),
           retained: { 'next-step': [], 'next-turn': [] },
         };
@@ -1300,13 +1303,9 @@ export class NativeInbox implements A2aInbox {
     const items = target === 'next-turn' ? agent.inbox.nextTurn : agent.inbox.nextStep;
     const input = items.at(-1);
     if (!input) return;
-    // Agent.send is the public wake seam; reinsert only the tail, without canceling it.
-    agent.session.append('agent/inbox/spliced', {
-      target,
-      start: items.length - 1,
-      removedCount: 1,
-      inserted: [],
-    });
+    // Agent.send is the public wake seam; remove via inbox.remove so DSH does not
+    // record a synthetic claim in state.claim.pending before reinserting the tail.
+    if (!agent.inbox.remove(input.id)) return;
     agent.send(input, target, true);
   }
 
@@ -1408,6 +1407,18 @@ export class NativeInbox implements A2aInbox {
     } catch {
       return undefined; // execute reports the same failure on the request's own task
     }
+    const parts = (item: Message) => JSON.stringify(item.parts.map((part) => Part.toJSON(part)));
+    const inFlight = run.inFlightAdmissions.get(message.messageId);
+    if (inFlight) {
+      if (parts(inFlight.message) !== parts(message))
+        throw new RequestMalformedError(
+          'messageId is already used by a different message in this context.',
+        );
+      await inFlight.done;
+      if (run.canceledMessages.has(message.messageId))
+        throw new RequestMalformedError('Message was canceled and cannot be retried.');
+      return inFlight.taskId;
+    }
     const resolveTerminalOwner = async (taskId: string) => {
       const snapshot =
         initialTask && initialTask.id === taskId && isTerminalTask(initialTask)
@@ -1443,7 +1454,6 @@ export class NativeInbox implements A2aInbox {
     if (!resolvedFailed && run.canceledMessages.has(message.messageId))
       throw new RequestMalformedError('Message was canceled and cannot be retried.');
     if (!owner) return undefined;
-    const parts = (item: Message) => JSON.stringify(item.parts.map((part) => Part.toJSON(part)));
     if (parts(owner.message) !== parts(message))
       throw new RequestMalformedError(
         'messageId is already used by a different message in this context.',
@@ -1803,9 +1813,15 @@ export class NativeInbox implements A2aInbox {
     run.commits.add(commit);
     void commit.finally(() => run.commits.delete(commit)).catch(() => {});
     run.admissionTail = admitted.catch(() => {});
+    const inFlight = !run.inFlightAdmissions.has(a2aMessage.messageId)
+      ? { taskId: task.task.id, message: a2aMessage, done: admitted }
+      : undefined;
+    if (inFlight) run.inFlightAdmissions.set(a2aMessage.messageId, inFlight);
     try {
       await admitted;
     } finally {
+      if (inFlight && run.inFlightAdmissions.get(a2aMessage.messageId) === inFlight)
+        run.inFlightAdmissions.delete(a2aMessage.messageId);
       abort.signal.removeEventListener('abort', onAbort);
       run.admissions.delete(abort);
       task.controller.signal.removeEventListener('abort', onTaskAbort);
@@ -1914,18 +1930,16 @@ export class NativeInbox implements A2aInbox {
       if (event.type !== 'agent/inbox/spliced') continue;
       const { target, start, removedCount = 0, inserted, outcome } = event.data;
       const removed = lists[target].splice(start, removedCount, ...inserted);
-      const insertedIds = new Set<string>();
+      if (outcome === 'canceled') {
+        for (const item of removed) {
+          if (item.source.kind !== 'a2a') continue;
+          canceled.add(Message.fromJSON(JSON.parse(item.source.message)).messageId);
+        }
+      }
+      if (!canceled.size) continue;
       for (const item of inserted) {
         if (item.source.kind !== 'a2a') continue;
-        const messageId = Message.fromJSON(JSON.parse(item.source.message)).messageId;
-        insertedIds.add(messageId);
-        canceled.delete(messageId);
-      }
-      if (outcome !== 'canceled' || !removed.length) continue;
-      for (const item of removed) {
-        if (item.source.kind !== 'a2a') continue;
-        const messageId = Message.fromJSON(JSON.parse(item.source.message)).messageId;
-        if (!insertedIds.has(messageId)) canceled.add(messageId);
+        canceled.delete(Message.fromJSON(JSON.parse(item.source.message)).messageId);
       }
     }
     return canceled;
@@ -2070,7 +2084,12 @@ export class NativeInbox implements A2aInbox {
         if (task && !task.settled && !task.discardInput && !run.discardInput) {
           // Keep the claimed record until prepend succeeds so a failed split stays recoverable.
           task.claimedInputs.set(message.id, message);
-          detail.agent.inbox.prepend('next-turn', message);
+          try {
+            detail.agent.inbox.prepend('next-turn', message);
+          } catch (error) {
+            run.requeueOnTurnEnd = true;
+            throw error;
+          }
         }
         task?.claimedInputs.delete(message.id);
       }
@@ -2178,18 +2197,9 @@ export class NativeInbox implements A2aInbox {
           );
       }
       run.claimed.clear();
-      if (
-        canceledOwner ||
-        [...run.tasks.values()].some(
-          (candidate) =>
-            candidate !== task &&
-            !candidate.settled &&
-            !candidate.discardInput &&
-            candidate.claimedInputs.size > 0,
-        )
-      ) {
-        this.scheduleRequeue(run);
-      }
+      const needsRequeue = canceledOwner || Boolean(run.requeueOnTurnEnd);
+      run.requeueOnTurnEnd = false;
+      if (needsRequeue) this.scheduleRequeue(run);
     }
     if (!task) return true;
     if (event.type === 'turn/end') task.claimedInputs.clear();
@@ -2577,6 +2587,7 @@ export class NativeInbox implements A2aInbox {
     ];
     for (const admission of run.admissions) admission.abort();
     run.unconfirmedAdmissions.clear();
+    run.inFlightAdmissions.clear();
     run.canceledMessages.clear();
     run.retained = { 'next-step': [], 'next-turn': [] };
     run.entry.handle.agent.inbox.clear();

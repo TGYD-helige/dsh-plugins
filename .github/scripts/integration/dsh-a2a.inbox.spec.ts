@@ -4133,4 +4133,43 @@ describe('graceful retention', () => {
       flushSpy.mockRestore();
     }
   });
+
+  it('restores a waking message interrupted during systemPrompt.assemble without duplicate claim error', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'a2a-interrupted-wake-src-'));
+    const copyRoot = await mkdtemp(join(tmpdir(), 'a2a-interrupted-wake-copy-'));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    cleanups.push(() => rm(copyRoot, { recursive: true, force: true }));
+    const first = await host(root, [textResponse('done')], 'cancel');
+    const agent = await first.inbox.resolve('graceful');
+
+    let releaseAssemble!: () => void;
+    const assemble = first.ctx.systemPrompt.assemble.bind(first.ctx.systemPrompt);
+    let gated = true;
+    first.ctx.systemPrompt.assemble = async (...args) => {
+      if (gated) {
+        gated = false;
+        await new Promise<void>((resolve) => {
+          releaseAssemble = resolve;
+        });
+      }
+      return assemble(...args);
+    };
+
+    try {
+      await first.send('wake-me');
+      await expect.poll(() => typeof releaseAssemble).toBe('function');
+      await first.ctx.parallel('session/flush', agent.session);
+      await cp(root, copyRoot, { recursive: true });
+    } finally {
+      releaseAssemble?.();
+    }
+
+    // Fresh host opens the copied interrupted store; restoreInterrupted must not throw
+    // "message ... is already pending" and must restore exactly one pending item.
+    const second = await host(copyRoot, [textResponse('recovered')], 'cancel');
+    const restored = await second.inbox.resolve('graceful');
+    expect(restored.inbox.nextTurn).toHaveLength(1);
+    expect(restored.inbox.nextStep).toEqual([]);
+    expect(restored.inbox.nextTurn[0].content[0].text).toBe('wake-me');
+  });
 });
