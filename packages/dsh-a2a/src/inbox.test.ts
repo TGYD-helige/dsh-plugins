@@ -1833,6 +1833,24 @@ describe('native A2A inbox', () => {
     expect(coldTruncRetry.error).toBeUndefined();
     expect(coldTruncRetry.result.task.status.state).toBe('TASK_STATE_FAILED');
 
+    // Also cover an empty session log (first flush failed before persisting even the insertion):
+    // retrying with the original taskId still resolves the durable FAILED snapshot.
+    const coldEmpty = harness([], store, false);
+    const { port: coldEmptyPort } = await coldEmpty.start();
+    const coldEmptyRetry = await postRpc(coldEmptyPort, 32, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'm-fail-json',
+        contextId: 'context',
+        taskId: failedJson.result.task.id,
+        role: 'ROLE_USER',
+        parts: [{ text: 'first' }],
+      },
+    });
+    expect(coldEmptyRetry.error).toBeUndefined();
+    expect(coldEmptyRetry.result.task.status.state).toBe('TASK_STATE_FAILED');
+
     // 2. Concurrent retry genuinely overlapping entry.inFlight (different AdmissionGate keys:
     //    follow-up with taskId vs retry with contextId only) + late retry recovery.
     const baseTask = await sendRpc(4, {
@@ -2846,5 +2864,67 @@ describe('native A2A inbox', () => {
 
     expect(beforeStepMessageIds).toEqual(['prep-run-1']);
     expect(f.consumed).toHaveLength(1);
+  });
+
+  it('rejects retrying a claimed input whose task was canceled before user/message across restart', async () => {
+    const inner = new MemoryTaskStore();
+    const store1 = new SanitizedTaskStore(inner);
+    const pod1 = harness([], store1 as unknown as MemoryTaskStore, false);
+    let releaseBeforeStep!: () => void;
+    let claimedTaskId!: string;
+    pod1.ctx.on('a2a/before-step', async (detail) => {
+      claimedTaskId = detail.taskId;
+      await new Promise<void>((resolve) => {
+        releaseBeforeStep = resolve;
+      });
+    });
+    const { port: port1 } = await pod1.start();
+
+    const firstReq = postRpc(port1, 1, 'SendMessage', {
+      tenant: '',
+      message: {
+        messageId: 'claimed-cancel-1',
+        contextId: 'context',
+        role: 'ROLE_USER',
+        parts: [{ text: 'cancel-while-claimed' }],
+      },
+    });
+    await vi.waitFor(() => expect(releaseBeforeStep).toBeTypeOf('function'));
+    const canceling = pod1.native.cancel(claimedTaskId);
+    releaseBeforeStep();
+    await Promise.all([firstReq, canceling]);
+    await pod1.agent.whenIdle();
+
+    const saved = await inner.load(claimedTaskId, new ServerCallContext());
+    expect(saved?.status?.state).toBe(TaskState.TASK_STATE_CANCELED);
+    expect(pod1.consumed).toHaveLength(0);
+
+    // Restart with the same log and store, then resend same contextId + messageId WITHOUT taskId.
+    const store2 = new SanitizedTaskStore(inner);
+    const pod2 = harness(structuredClone(pod1.log), store2 as unknown as MemoryTaskStore, false);
+    const { port: port2 } = await pod2.start();
+    const retryAfterRestart = await postRpc(port2, 2, 'SendMessage', {
+      tenant: '',
+      message: {
+        messageId: 'claimed-cancel-1',
+        contextId: 'context',
+        role: 'ROLE_USER',
+        parts: [{ text: 'cancel-while-claimed' }],
+      },
+    });
+    expect(retryAfterRestart.error?.code).toBe(-32602);
+    expect(pod2.consumed).toHaveLength(0);
+    const listed = await inner.list(
+      {
+        tenant: '',
+        contextId: 'context',
+        pageSize: 10,
+        pageToken: '',
+        status: TaskState.TASK_STATE_UNSPECIFIED,
+        statusTimestampAfter: undefined,
+      },
+      new ServerCallContext(),
+    );
+    expect(listed.tasks.map((t) => t.id)).toEqual([claimedTaskId]);
   });
 });

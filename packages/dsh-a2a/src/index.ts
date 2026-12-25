@@ -302,9 +302,9 @@ function startPlugin(
           config.inbox.notifications,
         )
       : undefined;
-    await store.init?.();
     let server: Awaited<ReturnType<typeof startA2aServer>>;
     try {
+      await store.init?.();
       if (inbox) ctx.provide('a2aInbox', inbox);
 
       ctx.provide('a2aTasks', {

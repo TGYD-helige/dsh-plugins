@@ -1405,11 +1405,23 @@ export class NativeInbox implements A2aInbox {
     let owner = this.messageOwner(run, message.messageId);
     if (owner?.fromSplice) {
       const snapshot = await this.store.load(owner.taskId, context);
-      if (
-        snapshot?.status?.state !== TaskState.TASK_STATE_FAILED ||
-        !snapshot.history.some((item) => item.messageId === message.messageId)
-      ) {
+      const inHistory = Boolean(
+        snapshot?.history.some((item) => item.messageId === message.messageId),
+      );
+      if (snapshot?.status?.state === TaskState.TASK_STATE_CANCELED && inHistory)
+        throw new RequestMalformedError('Message was canceled and cannot be retried.');
+      if (snapshot?.status?.state !== TaskState.TASK_STATE_FAILED || !inHistory) {
         owner = undefined;
+      }
+    }
+    if (!owner && message.taskId) {
+      const snapshot = await this.store.load(message.taskId, context);
+      if (snapshot && snapshot.contextId === contextId) {
+        const entry = snapshot.history.find((item) => item.messageId === message.messageId);
+        if (entry && snapshot.status?.state === TaskState.TASK_STATE_CANCELED)
+          throw new RequestMalformedError('Message was canceled and cannot be retried.');
+        if (entry && snapshot.status?.state === TaskState.TASK_STATE_FAILED)
+          owner = { taskId: snapshot.id, message: entry };
       }
     }
     if (!owner?.fromSplice && run.canceledMessages.has(message.messageId))

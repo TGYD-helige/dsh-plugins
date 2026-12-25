@@ -382,5 +382,23 @@ describe('dsh-a2a plugin', () => {
       await ctx2.fiber.dispose();
     }
     expect(close).toHaveBeenCalledTimes(2);
+
+    // Rejecting init() on an injected store still invokes close() and preserves the original error.
+    const ctx3 = new Context();
+    const failingClose = vi.fn(async () => {});
+    const initError = new Error('injected store init boom');
+    ctx3.provide('a2aTaskStore', {
+      init: vi.fn(async () => {
+        throw initError;
+      }),
+      close: failingClose,
+      save: vi.fn(async () => {}),
+      load: vi.fn(async () => undefined),
+      list: vi.fn(async () => ({ tasks: [], nextPageToken: '', pageSize: 0, totalSize: 0 })),
+      delete: vi.fn(async () => {}),
+    });
+    await expect(apply(ctx3, config())).rejects.toBe(initError);
+    expect(failingClose).toHaveBeenCalledTimes(1);
+    await ctx3.fiber.dispose().catch(() => {});
   });
 });
