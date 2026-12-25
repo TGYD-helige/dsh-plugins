@@ -1767,6 +1767,19 @@ describe('native A2A inbox', () => {
       })
     ).json()) as any;
 
+  const parkedSend = (port: number, id: number, messageId: string, text: string) =>
+    postRpc(port, id, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId,
+        contextId: 'context',
+        role: 'ROLE_USER',
+        metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+        parts: [{ text }],
+      },
+    });
+
   const flushMicrotasks = async () => {
     for (let i = 0; i < 6; i++) await Promise.resolve();
   };
@@ -2150,58 +2163,10 @@ describe('native A2A inbox', () => {
     const pod1 = harness([], durableStore, false);
     const { port: port1 } = await pod1.start();
 
-    const t1 = (
-      await postRpc(port1, 1, 'SendMessage', {
-        tenant: '',
-        configuration: { returnImmediately: true },
-        message: {
-          messageId: 'sigkill-1',
-          contextId: 'context',
-          role: 'ROLE_USER',
-          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
-          parts: [{ text: 'keep-me' }],
-        },
-      })
-    ).result.task;
-    const t2 = (
-      await postRpc(port1, 2, 'SendMessage', {
-        tenant: '',
-        configuration: { returnImmediately: true },
-        message: {
-          messageId: 'sigkill-2',
-          contextId: 'context',
-          role: 'ROLE_USER',
-          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
-          parts: [{ text: 'cancel-before-crash' }],
-        },
-      })
-    ).result.task;
-    const t3 = (
-      await postRpc(port1, 3, 'SendMessage', {
-        tenant: '',
-        configuration: { returnImmediately: true },
-        message: {
-          messageId: 'sigkill-3',
-          contextId: 'context',
-          role: 'ROLE_USER',
-          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
-          parts: [{ text: 'cancel-after-crash' }],
-        },
-      })
-    ).result.task;
-    const t4 = (
-      await postRpc(port1, 4, 'SendMessage', {
-        tenant: '',
-        configuration: { returnImmediately: true },
-        message: {
-          messageId: 'sigkill-4',
-          contextId: 'context',
-          role: 'ROLE_USER',
-          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
-          parts: [{ text: 'cold-followup-target' }],
-        },
-      })
-    ).result.task;
+    const t1 = (await parkedSend(port1, 1, 'sigkill-1', 'keep-me')).result.task;
+    const t2 = (await parkedSend(port1, 2, 'sigkill-2', 'cancel-before-crash')).result.task;
+    const t3 = (await parkedSend(port1, 3, 'sigkill-3', 'cancel-after-crash')).result.task;
+    const t4 = (await parkedSend(port1, 4, 'sigkill-4', 'cold-followup-target')).result.task;
 
     // Explicit cancel of t2 before crash.
     const cancelT2 = await postRpc(port1, 5, 'CancelTask', { tenant: '', id: t2.id });
@@ -2277,45 +2242,9 @@ describe('native A2A inbox', () => {
     const pod1 = harness([], durableStore, true);
     const { port: port1 } = await pod1.start();
 
-    const t1 = (
-      await postRpc(port1, 1, 'SendMessage', {
-        tenant: '',
-        configuration: { returnImmediately: true },
-        message: {
-          messageId: 'retain-1',
-          contextId: 'context',
-          role: 'ROLE_USER',
-          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
-          parts: [{ text: 'retained-one' }],
-        },
-      })
-    ).result.task;
-    const t2 = (
-      await postRpc(port1, 2, 'SendMessage', {
-        tenant: '',
-        configuration: { returnImmediately: true },
-        message: {
-          messageId: 'retain-2',
-          contextId: 'context',
-          role: 'ROLE_USER',
-          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
-          parts: [{ text: 'canceled-one' }],
-        },
-      })
-    ).result.task;
-    const t3 = (
-      await postRpc(port1, 3, 'SendMessage', {
-        tenant: '',
-        configuration: { returnImmediately: true },
-        message: {
-          messageId: 'retain-3',
-          contextId: 'context',
-          role: 'ROLE_USER',
-          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
-          parts: [{ text: 'cancel-on-pod2' }],
-        },
-      })
-    ).result.task;
+    const t1 = (await parkedSend(port1, 1, 'retain-1', 'retained-one')).result.task;
+    const t2 = (await parkedSend(port1, 2, 'retain-2', 'canceled-one')).result.task;
+    const t3 = (await parkedSend(port1, 3, 'retain-3', 'cancel-on-pod2')).result.task;
 
     // Cancel t2 before graceful shutdown.
     const cancelT2 = await postRpc(port1, 4, 'CancelTask', { tenant: '', id: t2.id });
@@ -2368,19 +2297,7 @@ describe('native A2A inbox', () => {
     const pod1 = harness([], durableStore, false);
     const { port: port1 } = await pod1.start();
 
-    const taskA = (
-      await postRpc(port1, 1, 'SendMessage', {
-        tenant: '',
-        configuration: { returnImmediately: true },
-        message: {
-          messageId: 'split-A',
-          contextId: 'context',
-          role: 'ROLE_USER',
-          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
-          parts: [{ text: 'msg-A' }],
-        },
-      })
-    ).result.task;
+    const taskA = (await parkedSend(port1, 1, 'split-A', 'msg-A')).result.task;
     // Capture archive snapshot containing ONLY A before follow-up B is flushed.
     const archivedLogOnlyA = structuredClone(pod1.log);
 
@@ -2443,19 +2360,7 @@ describe('native A2A inbox', () => {
     const cancelStore = new MemoryTaskStore();
     const podC1 = harness([], cancelStore, false);
     const { port: portC1 } = await podC1.start();
-    const taskC = (
-      await postRpc(portC1, 10, 'SendMessage', {
-        tenant: '',
-        configuration: { returnImmediately: true },
-        message: {
-          messageId: 'cancel-A',
-          contextId: 'context',
-          role: 'ROLE_USER',
-          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
-          parts: [{ text: 'keep-A' }],
-        },
-      })
-    ).result.task;
+    const taskC = (await parkedSend(portC1, 10, 'cancel-A', 'keep-A')).result.task;
     await postRpc(portC1, 11, 'SendMessage', {
       tenant: '',
       configuration: { returnImmediately: true },
@@ -2530,19 +2435,7 @@ describe('native A2A inbox', () => {
     const claimStore = new MemoryTaskStore();
     const podI1 = harness([], claimStore, false);
     const { port: portI1 } = await podI1.start();
-    const taskI = (
-      await postRpc(portI1, 20, 'SendMessage', {
-        tenant: '',
-        configuration: { returnImmediately: true },
-        message: {
-          messageId: 'claim-A',
-          contextId: 'context',
-          role: 'ROLE_USER',
-          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
-          parts: [{ text: 'keep-claim-A' }],
-        },
-      })
-    ).result.task;
+    const taskI = (await parkedSend(portI1, 20, 'claim-A', 'keep-claim-A')).result.task;
     await postRpc(portI1, 21, 'SendMessage', {
       tenant: '',
       configuration: { returnImmediately: true },
@@ -2618,17 +2511,7 @@ describe('native A2A inbox', () => {
 
     // 1. Delayed injected checkpoint holds non-blocking ACK until inner.checkpoint resolves.
     let acked = false;
-    const delayedReq = postRpc(port, 1, 'SendMessage', {
-      tenant: '',
-      configuration: { returnImmediately: true },
-      message: {
-        messageId: 'cp-delayed',
-        contextId: 'context',
-        role: 'ROLE_USER',
-        metadata: { [INBOX_EXTENSION]: { wakeup: false } },
-        parts: [{ text: 'hello' }],
-      },
-    }).then((body) => {
+    const delayedReq = parkedSend(port, 1, 'cp-delayed', 'hello').then((body) => {
       acked = true;
       return body;
     });
@@ -2643,17 +2526,7 @@ describe('native A2A inbox', () => {
 
     // 2. Rejected injected checkpoint fails admission without emitting submitted ACK.
     rejectCheckpoint = true;
-    const rejectedBody = await postRpc(port, 2, 'SendMessage', {
-      tenant: '',
-      configuration: { returnImmediately: true },
-      message: {
-        messageId: 'cp-rejected',
-        contextId: 'context',
-        role: 'ROLE_USER',
-        metadata: { [INBOX_EXTENSION]: { wakeup: false } },
-        parts: [{ text: 'fail-me' }],
-      },
-    });
+    const rejectedBody = await parkedSend(port, 2, 'cp-rejected', 'fail-me');
     expect(rejectedBody.result.task.status.state).toBe('TASK_STATE_FAILED');
     expect(customInner.checkpoint).toHaveBeenCalledTimes(2);
   });
@@ -2663,19 +2536,7 @@ describe('native A2A inbox', () => {
     const f = harness([], store, false);
     const { port } = await f.start();
 
-    const task = (
-      await postRpc(port, 1, 'SendMessage', {
-        tenant: '',
-        configuration: { returnImmediately: true },
-        message: {
-          messageId: 'live-A',
-          contextId: 'context',
-          role: 'ROLE_USER',
-          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
-          parts: [{ text: 'keep-A' }],
-        },
-      })
-    ).result.task;
+    const task = (await parkedSend(port, 1, 'live-A', 'keep-A')).result.task;
     await postRpc(port, 2, 'SendMessage', {
       tenant: '',
       configuration: { returnImmediately: true },
@@ -2777,19 +2638,7 @@ describe('native A2A inbox', () => {
     } as never);
     const { port } = await f.start();
 
-    const task = (
-      await postRpc(port, 1, 'SendMessage', {
-        tenant: '',
-        configuration: { returnImmediately: true },
-        message: {
-          messageId: 'gated-A',
-          contextId: 'context',
-          role: 'ROLE_USER',
-          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
-          parts: [{ text: 'keep-A' }],
-        },
-      })
-    ).result.task;
+    const task = (await parkedSend(port, 1, 'gated-A', 'keep-A')).result.task;
 
     mode = 'fail';
     const failB = await postRpc(port, 2, 'SendMessage', {
@@ -2836,19 +2685,7 @@ describe('native A2A inbox', () => {
     const pod1 = harness([], store, false);
     const { port: port1 } = await pod1.start();
 
-    const task = (
-      await postRpc(port1, 1, 'SendMessage', {
-        tenant: '',
-        configuration: { returnImmediately: true },
-        message: {
-          messageId: 'explicit-cancel-A',
-          contextId: 'context',
-          role: 'ROLE_USER',
-          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
-          parts: [{ text: 'cancel-me' }],
-        },
-      })
-    ).result.task;
+    const task = (await parkedSend(port1, 1, 'explicit-cancel-A', 'cancel-me')).result.task;
     await pod1.native.cancel(task.id);
 
     const liveRetry = await postRpc(port1, 2, 'SendMessage', {
@@ -2903,19 +2740,7 @@ describe('native A2A inbox', () => {
     const podG1 = harness([], wrappedStore, false);
     const { port: portG1 } = await podG1.start();
 
-    const taskG = (
-      await postRpc(portG1, 10, 'SendMessage', {
-        tenant: '',
-        configuration: { returnImmediately: true },
-        message: {
-          messageId: 'cp-cancel-A',
-          contextId: 'context',
-          role: 'ROLE_USER',
-          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
-          parts: [{ text: 'park-A' }],
-        },
-      })
-    ).result.task;
+    const taskG = (await parkedSend(portG1, 10, 'cp-cancel-A', 'park-A')).result.task;
 
     gateNextCp = true;
     const sendB = postRpc(portG1, 11, 'SendMessage', {
@@ -3256,32 +3081,8 @@ describe('native A2A inbox', () => {
     const { port } = await f.start();
 
     // Queue A (will be moved into next-step) and B (next-turn) as two separate parked tasks.
-    const taskA = (
-      await postRpc(port, 1, 'SendMessage', {
-        tenant: '',
-        configuration: { returnImmediately: true },
-        message: {
-          messageId: 'defer-A',
-          contextId: 'context',
-          role: 'ROLE_USER',
-          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
-          parts: [{ text: 'task-A' }],
-        },
-      })
-    ).result.task;
-    const taskB = (
-      await postRpc(port, 2, 'SendMessage', {
-        tenant: '',
-        configuration: { returnImmediately: true },
-        message: {
-          messageId: 'defer-B',
-          contextId: 'context',
-          role: 'ROLE_USER',
-          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
-          parts: [{ text: 'task-B' }],
-        },
-      })
-    ).result.task;
+    const taskA = (await parkedSend(port, 1, 'defer-A', 'task-A')).result.task;
+    const taskB = (await parkedSend(port, 2, 'defer-B', 'task-B')).result.task;
     const taskBId = taskB.id;
 
     // Move A into next-step so the driver claims both A (next-step) and B (next-turn) in one batch.
@@ -3331,32 +3132,8 @@ describe('native A2A inbox', () => {
       }
     };
     const { port: port2 } = await f2.start();
-    const taskA2 = (
-      await postRpc(port2, 10, 'SendMessage', {
-        tenant: '',
-        configuration: { returnImmediately: true },
-        message: {
-          messageId: 'cancel-active-A',
-          contextId: 'context',
-          role: 'ROLE_USER',
-          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
-          parts: [{ text: 'active-A' }],
-        },
-      })
-    ).result.task;
-    const taskB2 = (
-      await postRpc(port2, 11, 'SendMessage', {
-        tenant: '',
-        configuration: { returnImmediately: true },
-        message: {
-          messageId: 'keep-other-B',
-          contextId: 'context',
-          role: 'ROLE_USER',
-          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
-          parts: [{ text: 'other-B' }],
-        },
-      })
-    ).result.task;
+    const taskA2 = (await parkedSend(port2, 10, 'cancel-active-A', 'active-A')).result.task;
+    const taskB2 = (await parkedSend(port2, 11, 'keep-other-B', 'other-B')).result.task;
 
     const msgA2 = f2.agent.inbox.nextTurn[0]!;
     const msgB2 = f2.agent.inbox.nextTurn[1]!;
@@ -3413,32 +3190,8 @@ describe('native A2A inbox', () => {
       }
     };
     const { port } = await f.start();
-    const taskA = (
-      await postRpc(port, 20, 'SendMessage', {
-        tenant: '',
-        configuration: { returnImmediately: true },
-        message: {
-          messageId: 'retry-prepend-A',
-          contextId: 'context',
-          role: 'ROLE_USER',
-          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
-          parts: [{ text: 'active-A' }],
-        },
-      })
-    ).result.task;
-    const taskB = (
-      await postRpc(port, 21, 'SendMessage', {
-        tenant: '',
-        configuration: { returnImmediately: true },
-        message: {
-          messageId: 'retry-prepend-B',
-          contextId: 'context',
-          role: 'ROLE_USER',
-          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
-          parts: [{ text: 'survivor-B' }],
-        },
-      })
-    ).result.task;
+    const taskA = (await parkedSend(port, 20, 'retry-prepend-A', 'active-A')).result.task;
+    const taskB = (await parkedSend(port, 21, 'retry-prepend-B', 'survivor-B')).result.task;
 
     const msgA = f.agent.inbox.nextTurn[0]!;
     const msgB = f.agent.inbox.nextTurn[1]!;
@@ -3517,19 +3270,7 @@ describe('native A2A inbox', () => {
     const { port } = await f.start();
 
     // Park task A first, then gate the checkpoint of a follow-up on task A.
-    const taskA = (
-      await postRpc(port, 30, 'SendMessage', {
-        tenant: '',
-        configuration: { returnImmediately: true },
-        message: {
-          messageId: 'cp-retry-A',
-          contextId: 'context',
-          role: 'ROLE_USER',
-          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
-          parts: [{ text: 'first' }],
-        },
-      })
-    ).result.task;
+    const taskA = (await parkedSend(port, 30, 'cp-retry-A', 'first')).result.task;
 
     gateCheckpoint = true;
     const originalReq = postRpc(port, 31, 'SendMessage', {
@@ -3547,17 +3288,7 @@ describe('native A2A inbox', () => {
     await vi.waitFor(() => expect(releaseCheckpoint).toBeTypeOf('function'));
 
     // Retry with changed parts during checkpoint must be rejected immediately.
-    const mutatedRetry = await postRpc(port, 32, 'SendMessage', {
-      tenant: '',
-      configuration: { returnImmediately: true },
-      message: {
-        messageId: 'cp-retry-B',
-        contextId: 'context',
-        role: 'ROLE_USER',
-        metadata: { [INBOX_EXTENSION]: { wakeup: false } },
-        parts: [{ text: 'mutated-follow-up' }],
-      },
-    });
+    const mutatedRetry = await parkedSend(port, 32, 'cp-retry-B', 'mutated-follow-up');
     expect(mutatedRetry.error?.code).toBe(-32602);
 
     // Retry with same contextId, messageId and parts WITHOUT taskId during checkpoint must share task A.
@@ -3570,17 +3301,7 @@ describe('native A2A inbox', () => {
     });
     try {
       let sameRetrySettled = false;
-      const sameRetryReq = postRpc(port, 33, 'SendMessage', {
-        tenant: '',
-        configuration: { returnImmediately: true },
-        message: {
-          messageId: 'cp-retry-B',
-          contextId: 'context',
-          role: 'ROLE_USER',
-          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
-          parts: [{ text: 'follow-up' }],
-        },
-      }).finally(() => {
+      const sameRetryReq = parkedSend(port, 33, 'cp-retry-B', 'follow-up').finally(() => {
         sameRetrySettled = true;
       });
       await vi.waitFor(() => expect(retryEntered).toBe(true));
@@ -3614,19 +3335,11 @@ describe('native A2A inbox', () => {
 
       const canceling = f.native.cancel(taskA.id);
       let canceledRetrySettled = false;
-      const canceledRetryReq = postRpc(port, 35, 'SendMessage', {
-        tenant: '',
-        configuration: { returnImmediately: true },
-        message: {
-          messageId: 'cp-cancel-B',
-          contextId: 'context',
-          role: 'ROLE_USER',
-          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
-          parts: [{ text: 'cancel-follow-up' }],
+      const canceledRetryReq = parkedSend(port, 35, 'cp-cancel-B', 'cancel-follow-up').finally(
+        () => {
+          canceledRetrySettled = true;
         },
-      }).finally(() => {
-        canceledRetrySettled = true;
-      });
+      );
       await vi.waitFor(() => expect(retryEntered).toBe(true));
       expect(canceledRetrySettled).toBe(false);
       releaseCheckpoint();
@@ -3662,19 +3375,7 @@ describe('native A2A inbox', () => {
     const f = harness([], store, false);
     const { port } = await f.start();
 
-    const taskA = (
-      await postRpc(port, 40, 'SendMessage', {
-        tenant: '',
-        configuration: { returnImmediately: true },
-        message: {
-          messageId: 'race-base-A',
-          contextId: 'context',
-          role: 'ROLE_USER',
-          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
-          parts: [{ text: 'base' }],
-        },
-      })
-    ).result.task;
+    const taskA = (await parkedSend(port, 40, 'race-base-A', 'base')).result.task;
 
     // Gate both concurrent requests inside beforeMessage (after retriedTask returned) or
     // right as both enter retriedTask together with and without taskId.
@@ -3705,17 +3406,7 @@ describe('native A2A inbox', () => {
           parts: [{ text: 'same-payload' }],
         },
       });
-      const withoutTaskId = postRpc(port, 42, 'SendMessage', {
-        tenant: '',
-        configuration: { returnImmediately: true },
-        message: {
-          messageId: 'race-dup-B',
-          contextId: 'context',
-          role: 'ROLE_USER',
-          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
-          parts: [{ text: 'same-payload' }],
-        },
-      });
+      const withoutTaskId = parkedSend(port, 42, 'race-dup-B', 'same-payload');
       const [res1, res2] = await Promise.all([withTaskId, withoutTaskId]);
       expect(res1.error).toBeUndefined();
       expect(res2.error).toBeUndefined();
@@ -3772,17 +3463,7 @@ describe('native A2A inbox', () => {
       });
       await vi.waitFor(() => expect(releaseLoad).toBeTypeOf('function'));
 
-      const contextOnlyRes = await postRpc(port, 44, 'SendMessage', {
-        tenant: '',
-        configuration: { returnImmediately: true },
-        message: {
-          messageId: 'race-delayed-load-B',
-          contextId: 'context',
-          role: 'ROLE_USER',
-          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
-          parts: [{ text: 'delayed-payload' }],
-        },
-      });
+      const contextOnlyRes = await parkedSend(port, 44, 'race-delayed-load-B', 'delayed-payload');
       expect(contextOnlyRes.error).toBeUndefined();
       expect(contextOnlyRes.result.task.status.state).toBe('TASK_STATE_SUBMITTED');
 

@@ -1466,12 +1466,6 @@ export class NativeInbox implements A2aInbox {
     const contextId = message.contextId || initialTask?.contextId;
     if (!message.messageId || !contextId) return undefined;
     const run = await this.context(contextId, context);
-    const assertMatchingParts = (existing: Message) => {
-      if (this.messagePartsKey(existing) !== this.messagePartsKey(message))
-        throw new RequestMalformedError(
-          'messageId is already used by a different message in this context.',
-        );
-    };
     const isCanceledOwner = (taskId: string | undefined) => {
       const owned = taskId ? run.tasks.get(taskId) : undefined;
       return (
@@ -1481,7 +1475,7 @@ export class NativeInbox implements A2aInbox {
       );
     };
     const awaitInFlight = async (entry: InFlightAdmission): Promise<string | undefined> => {
-      assertMatchingParts(entry.message);
+      this.assertMatchingParts(entry.message, message);
       let resolvedTaskId: string | undefined;
       try {
         resolvedTaskId = await entry.done;
@@ -1571,14 +1565,18 @@ export class NativeInbox implements A2aInbox {
       }
       return undefined;
     }
-    assertMatchingParts(owner.message);
+    this.assertMatchingParts(owner.message, message);
     const unconfirmed = run.unconfirmedAdmissions.get(message.messageId);
     if (unconfirmed) await this.confirmAdmission(run, unconfirmed);
     return owner.taskId;
   }
 
-  private messagePartsKey(item: Message): string {
-    return JSON.stringify(item.parts.map((part) => Part.toJSON(part)));
+  private assertMatchingParts(existing: Message, incoming: Message): void {
+    const key = (item: Message) => JSON.stringify(item.parts.map((part) => Part.toJSON(part)));
+    if (key(existing) !== key(incoming))
+      throw new RequestMalformedError(
+        'messageId is already used by a different message in this context.',
+      );
   }
 
   private liveMessageOwner(
@@ -1758,24 +1756,16 @@ export class NativeInbox implements A2aInbox {
     if (target === 'next-step' && run.active !== task)
       throw new Error('Steering must address an active task.');
     const duplicate = () => Boolean(this.liveMessageOwner(run, a2aMessage.messageId));
-    const existingOwner = this.liveMessageOwner(run, a2aMessage.messageId);
-    if (existingOwner) {
-      if (this.messagePartsKey(existingOwner.message) !== this.messagePartsKey(a2aMessage))
-        throw new RequestMalformedError(
-          'messageId is already used by a different message in this context.',
-        );
-      throw new Error('This message is already queued.');
-    }
     const existingInFlight = run.inFlightAdmissions.get(a2aMessage.messageId);
     const ownedReservation =
       existingInFlight?.attach && existingInFlight.context === context
         ? existingInFlight
         : undefined;
-    if (existingInFlight && !ownedReservation) {
-      if (this.messagePartsKey(existingInFlight.message) !== this.messagePartsKey(a2aMessage))
-        throw new RequestMalformedError(
-          'messageId is already used by a different message in this context.',
-        );
+    const conflict =
+      this.liveMessageOwner(run, a2aMessage.messageId) ??
+      (ownedReservation ? undefined : existingInFlight);
+    if (conflict) {
+      this.assertMatchingParts(conflict.message, a2aMessage);
       throw new Error('This message is already queued.');
     }
     const abort = new AbortController();
