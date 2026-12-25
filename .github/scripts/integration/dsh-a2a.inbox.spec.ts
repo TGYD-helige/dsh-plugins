@@ -4155,11 +4155,13 @@ describe('graceful retention', () => {
       return assemble(...args);
     };
 
+    let taskId!: string;
     try {
-      await first.send('wake-me');
+      const task = await first.send('wake-me');
+      taskId = task.id;
       await expect.poll(() => typeof releaseAssemble).toBe('function');
       await first.ctx.parallel('session/flush', agent.session);
-      await cp(root, copyRoot, { recursive: true });
+      await cp(root, copyRoot, { recursive: true, filter: (src) => !src.endsWith('.tmp') });
     } finally {
       releaseAssemble?.();
     }
@@ -4171,5 +4173,42 @@ describe('graceful retention', () => {
     expect(restored.inbox.nextTurn).toHaveLength(1);
     expect(restored.inbox.nextStep).toEqual([]);
     expect(restored.inbox.nextTurn[0].content[0].text).toBe('wake-me');
+    expect((await second.rpc('GetTask', { id: taskId })).result.id).toBe(taskId);
+  });
+
+  it('wakes a mixed A2A and native queue without emitting agent/inbox/discarded for the native message', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'a2a-mixed-source-wake-'));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const f = await host(root, [textResponse('done-A'), textResponse('done-B')], 'cancel');
+    const taskA = await f.send('a2a-A', { wakeup: false });
+    const agent = await f.inbox.resolve('graceful');
+    await expect.poll(() => agent.inbox.nextTurn.length).toBe(1);
+    const [msgA] = agent.inbox.nextTurn;
+
+    const nativeB = createUserMessage({
+      content: [{ type: 'text', text: 'native-B' }],
+      source: { kind: 'user' },
+    });
+    agent.inbox.append('next-turn', nativeB);
+    expect(agent.inbox.nextTurn.map((m) => m.id)).toEqual([msgA.id, nativeB.id]);
+
+    const discardedIds: string[] = [];
+    f.ctx.on('agent/inbox/discarded', ({ message }) => {
+      discardedIds.push(message.id);
+    });
+
+    await f.inbox.wake('graceful', new Set([msgA.id]));
+    await expect
+      .poll(async () => (await f.rpc('GetTask', { id: taskA.id })).result.status.state)
+      .toBe('TASK_STATE_COMPLETED');
+    await agent.whenIdle();
+
+    expect(discardedIds).not.toContain(nativeB.id);
+    expect(f.adapter.requests).toHaveLength(2);
+    const userMessages = agent.session
+      .snapshotEvents()
+      .filter((event) => event.type === 'user/message')
+      .map((event) => event.data.content[0].text);
+    expect(userMessages).toEqual(['a2a-A', 'native-B']);
   });
 });

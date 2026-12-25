@@ -1294,6 +1294,11 @@ export class NativeInbox implements A2aInbox {
   }
 
   private wakeAgent(agent: Agent, preferred?: InboxTarget): void {
+    const nativeWake = (agent as { wake?: () => void }).wake;
+    if (typeof nativeWake === 'function') {
+      nativeWake.call(agent);
+      return;
+    }
     const target: InboxTarget =
       preferred && (preferred === 'next-turn' ? agent.inbox.nextTurn : agent.inbox.nextStep).length
         ? preferred
@@ -1303,9 +1308,16 @@ export class NativeInbox implements A2aInbox {
     const items = target === 'next-turn' ? agent.inbox.nextTurn : agent.inbox.nextStep;
     const input = items.at(-1);
     if (!input) return;
-    // Agent.send is the public wake seam; remove via inbox.remove so DSH does not
-    // record a synthetic claim in state.claim.pending before reinserting the tail.
-    if (!agent.inbox.remove(input.id)) return;
+    // Agent.send is the public wake seam on DSH 0.3.x; record outcome:'canceled' directly
+    // on the session splice so DSH neither records a synthetic claim in state.claim.pending
+    // nor emits agent/inbox/discarded for an unrelated native tail before reinserting it.
+    agent.session.append('agent/inbox/spliced', {
+      target,
+      start: items.length - 1,
+      removedCount: 1,
+      inserted: [],
+      outcome: 'canceled',
+    });
     agent.send(input, target, true);
   }
 
@@ -1408,14 +1420,31 @@ export class NativeInbox implements A2aInbox {
       return undefined; // execute reports the same failure on the request's own task
     }
     const parts = (item: Message) => JSON.stringify(item.parts.map((part) => Part.toJSON(part)));
-    const inFlight = run.inFlightAdmissions.get(message.messageId);
-    if (inFlight) {
-      if (parts(inFlight.message) !== parts(message))
+    const assertMatchingParts = (existing: Message) => {
+      if (parts(existing) !== parts(message))
         throw new RequestMalformedError(
           'messageId is already used by a different message in this context.',
         );
-      await inFlight.done;
-      if (run.canceledMessages.has(message.messageId))
+    };
+    const isCanceledOwner = (taskId: string) => {
+      const owned = run.tasks.get(taskId);
+      return (
+        run.canceledMessages.has(message.messageId) ||
+        Boolean(owned?.discardInput) ||
+        owned?.task.status?.state === TaskState.TASK_STATE_CANCELED
+      );
+    };
+    const inFlight = run.inFlightAdmissions.get(message.messageId);
+    if (inFlight) {
+      assertMatchingParts(inFlight.message);
+      try {
+        await inFlight.done;
+      } catch (error) {
+        if (isCanceledOwner(inFlight.taskId))
+          throw new RequestMalformedError('Message was canceled and cannot be retried.');
+        throw error;
+      }
+      if (isCanceledOwner(inFlight.taskId))
         throw new RequestMalformedError('Message was canceled and cannot be retried.');
       return inFlight.taskId;
     }
@@ -1454,10 +1483,7 @@ export class NativeInbox implements A2aInbox {
     if (!resolvedFailed && run.canceledMessages.has(message.messageId))
       throw new RequestMalformedError('Message was canceled and cannot be retried.');
     if (!owner) return undefined;
-    if (parts(owner.message) !== parts(message))
-      throw new RequestMalformedError(
-        'messageId is already used by a different message in this context.',
-      );
+    assertMatchingParts(owner.message);
     const unconfirmed = run.unconfirmedAdmissions.get(message.messageId);
     if (unconfirmed) await this.confirmAdmission(run, unconfirmed);
     return owner.taskId;
@@ -1811,17 +1837,21 @@ export class NativeInbox implements A2aInbox {
       throw error;
     });
     run.commits.add(commit);
-    void commit.finally(() => run.commits.delete(commit)).catch(() => {});
-    run.admissionTail = admitted.catch(() => {});
     const inFlight = !run.inFlightAdmissions.has(a2aMessage.messageId)
-      ? { taskId: task.task.id, message: a2aMessage, done: admitted }
+      ? { taskId: task.task.id, message: a2aMessage, done: commit }
       : undefined;
     if (inFlight) run.inFlightAdmissions.set(a2aMessage.messageId, inFlight);
+    void commit
+      .finally(() => {
+        run.commits.delete(commit);
+        if (inFlight && run.inFlightAdmissions.get(a2aMessage.messageId) === inFlight)
+          run.inFlightAdmissions.delete(a2aMessage.messageId);
+      })
+      .catch(() => {});
+    run.admissionTail = admitted.catch(() => {});
     try {
       await admitted;
     } finally {
-      if (inFlight && run.inFlightAdmissions.get(a2aMessage.messageId) === inFlight)
-        run.inFlightAdmissions.delete(a2aMessage.messageId);
       abort.signal.removeEventListener('abort', onAbort);
       run.admissions.delete(abort);
       task.controller.signal.removeEventListener('abort', onTaskAbort);

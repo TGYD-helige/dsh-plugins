@@ -3408,36 +3408,97 @@ describe('native A2A inbox', () => {
     expect(mutatedRetry.error?.code).toBe(-32602);
 
     // Retry with same contextId, messageId and parts WITHOUT taskId during checkpoint must share task A.
-    const sameRetryReq = postRpc(port, 33, 'SendMessage', {
-      tenant: '',
-      configuration: { returnImmediately: true },
-      message: {
-        messageId: 'cp-retry-B',
-        contextId: 'context',
-        role: 'ROLE_USER',
-        metadata: { [INBOX_EXTENSION]: { wakeup: false } },
-        parts: [{ text: 'follow-up' }],
-      },
+    let retryEntered = false;
+    const realRetriedTask = f.native.retriedTask.bind(f.native);
+    const retriedSpy = vi.spyOn(f.native, 'retriedTask').mockImplementation((msg, ctx) => {
+      if (msg.messageId === 'cp-retry-B' || msg.messageId === 'cp-cancel-B') retryEntered = true;
+      return realRetriedTask(msg, ctx);
     });
-    releaseCheckpoint();
-
-    const [originalRes, retryRes] = await Promise.all([originalReq, sameRetryReq]);
-    expect(originalRes.result.task.id).toBe(taskA.id);
-    expect(originalRes.result.task.status.state).toBe('TASK_STATE_SUBMITTED');
-    expect(retryRes.result.task.id).toBe(taskA.id);
-    expect(retryRes.result.task.status.state).toBe('TASK_STATE_SUBMITTED');
-
-    const listed = await inner.list(
-      {
+    try {
+      let sameRetrySettled = false;
+      const sameRetryReq = postRpc(port, 33, 'SendMessage', {
         tenant: '',
-        contextId: 'context',
-        pageSize: 10,
-        pageToken: '',
-        status: TaskState.TASK_STATE_UNSPECIFIED,
-        statusTimestampAfter: undefined,
-      },
-      new ServerCallContext(),
-    );
-    expect(listed.tasks.map((t) => t.id)).toEqual([taskA.id]);
+        configuration: { returnImmediately: true },
+        message: {
+          messageId: 'cp-retry-B',
+          contextId: 'context',
+          role: 'ROLE_USER',
+          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+          parts: [{ text: 'follow-up' }],
+        },
+      }).finally(() => {
+        sameRetrySettled = true;
+      });
+      await vi.waitFor(() => expect(retryEntered).toBe(true));
+      expect(sameRetrySettled).toBe(false);
+      releaseCheckpoint();
+
+      const [originalRes, retryRes] = await Promise.all([originalReq, sameRetryReq]);
+      expect(originalRes.result.task.id).toBe(taskA.id);
+      expect(originalRes.result.task.status.state).toBe('TASK_STATE_SUBMITTED');
+      expect(retryRes.result.task.id).toBe(taskA.id);
+      expect(retryRes.result.task.status.state).toBe('TASK_STATE_SUBMITTED');
+
+      // Canceling task A during a gated follow-up checkpoint must keep the in-flight reservation
+      // until commit finishes and reject concurrent retries with -32602 without creating a new task.
+      releaseCheckpoint = undefined as never;
+      gateCheckpoint = true;
+      retryEntered = false;
+      const cancelFollowupReq = postRpc(port, 34, 'SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: true },
+        message: {
+          messageId: 'cp-cancel-B',
+          contextId: 'context',
+          taskId: taskA.id,
+          role: 'ROLE_USER',
+          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+          parts: [{ text: 'cancel-follow-up' }],
+        },
+      });
+      await vi.waitFor(() => expect(releaseCheckpoint).toBeTypeOf('function'));
+
+      const canceling = f.native.cancel(taskA.id);
+      let canceledRetrySettled = false;
+      const canceledRetryReq = postRpc(port, 35, 'SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: true },
+        message: {
+          messageId: 'cp-cancel-B',
+          contextId: 'context',
+          role: 'ROLE_USER',
+          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+          parts: [{ text: 'cancel-follow-up' }],
+        },
+      }).finally(() => {
+        canceledRetrySettled = true;
+      });
+      await vi.waitFor(() => expect(retryEntered).toBe(true));
+      expect(canceledRetrySettled).toBe(false);
+      releaseCheckpoint();
+
+      const [, , canceledRetryRes] = await Promise.all([
+        cancelFollowupReq,
+        canceling,
+        canceledRetryReq,
+      ]);
+      expect(canceledRetryRes.error?.code).toBe(-32602);
+      expect(f.agent.inbox.nextTurn).toEqual([]);
+
+      const listed = await inner.list(
+        {
+          tenant: '',
+          contextId: 'context',
+          pageSize: 10,
+          pageToken: '',
+          status: TaskState.TASK_STATE_UNSPECIFIED,
+          statusTimestampAfter: undefined,
+        },
+        new ServerCallContext(),
+      );
+      expect(listed.tasks.map((t) => t.id)).toEqual([taskA.id]);
+    } finally {
+      retriedSpy.mockRestore();
+    }
   });
 });
