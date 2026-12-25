@@ -1400,9 +1400,11 @@ export class NativeInbox implements A2aInbox {
    * retry follows that task instead of creating a duplicate failed task.
    */
   async retriedTask(message: Message, context: ServerCallContext): Promise<string | undefined> {
-    const contextId =
-      message.contextId ||
-      (message.taskId ? (await this.store.load(message.taskId, context))?.contextId : undefined);
+    const initialTask =
+      !message.contextId && message.taskId
+        ? await this.store.load(message.taskId, context)
+        : undefined;
+    const contextId = message.contextId || initialTask?.contextId;
     if (!message.messageId || !contextId) return undefined;
     let run: ContextRun;
     try {
@@ -1411,7 +1413,10 @@ export class NativeInbox implements A2aInbox {
       return undefined; // execute reports the same failure on the request's own task
     }
     const resolveTerminalOwner = async (taskId: string) => {
-      const snapshot = await this.store.load(taskId, context);
+      const snapshot =
+        initialTask && initialTask.id === taskId && isTerminalTask(initialTask)
+          ? initialTask
+          : await this.store.load(taskId, context);
       if (!snapshot || snapshot.contextId !== contextId) return undefined;
       const entry = snapshot.history.find((item) => item.messageId === message.messageId);
       if (!entry) return undefined;
@@ -2051,26 +2056,22 @@ export class NativeInbox implements A2aInbox {
     const owner = detail.messages.find((message) => message.source.kind === 'a2a');
     if (owner?.source.kind === 'a2a') {
       const taskId = owner.source.taskId;
-      const deferred = detail.messages.filter(
-        (message) => message.source.kind === 'a2a' && message.source.taskId !== taskId,
-      );
-      for (const message of deferred.slice().reverse()) {
-        if (message.source.kind === 'a2a') {
-          const task = run.tasks.get(message.source.taskId);
-          if (task) {
-            run.claimed.delete(task);
-            task.deferredSelected.delete(message.id);
-            if (task.claimedInputs) {
-              task.claimedInputs = task.claimedInputs.filter((item) => item.id !== message.id);
-              if (!task.claimedInputs.length) task.claimedInputs = undefined;
-            }
+      for (let index = detail.messages.length - 1; index >= 0; index--) {
+        const message = detail.messages[index]!;
+        if (message.source.kind !== 'a2a' || message.source.taskId === taskId) continue;
+        detail.messages.splice(index, 1);
+        const task = run.tasks.get(message.source.taskId);
+        if (task) {
+          run.claimed.delete(task);
+          task.deferredSelected.delete(message.id);
+          if (task.claimedInputs) {
+            task.claimedInputs = task.claimedInputs.filter((item) => item.id !== message.id);
+            if (!task.claimedInputs.length) task.claimedInputs = undefined;
           }
-          if (!task || task.settled || task.discardInput || run.discardInput) continue;
         }
-        detail.agent.inbox.prepend('next-turn', message);
+        if (task && !task.settled && !task.discardInput && !run.discardInput)
+          detail.agent.inbox.prepend('next-turn', message);
       }
-      for (let index = detail.messages.length - 1; index >= 0; index--)
-        if (deferred.includes(detail.messages[index]!)) detail.messages.splice(index, 1);
     }
     for (const message of detail.messages) {
       const task = this.owner(run, message);
@@ -2153,9 +2154,14 @@ export class NativeInbox implements A2aInbox {
       return true;
     }
     if (event.type === 'turn/end') {
+      const canceledOwner =
+        event.data.reason.kind === 'aborted' &&
+        Boolean(task?.discardInput || task?.task.status?.state === TaskState.TASK_STATE_CANCELED);
+      if (canceledOwner) this.requeueClaimed(run);
       for (const owner of run.claimed) {
         owner.claimedInputs = undefined;
         if (
+          !canceledOwner &&
           !this.stopping &&
           ['error', 'blocked', 'aborted'].includes(event.data.reason.kind) &&
           owner !== task &&

@@ -3154,5 +3154,87 @@ describe('native A2A inbox', () => {
     expect((await store.load(taskBId, new ServerCallContext()))?.status?.state).toBe(
       TaskState.TASK_STATE_CANCELED,
     );
+
+    // Conversely, canceling the active owner (A) while B was claimed in the same batch must
+    // preserve and requeue B so B can complete once on wake instead of failing.
+    const inner2 = new MemoryTaskStore();
+    const store2 = new SanitizedTaskStore(inner2);
+    const f2 = harness([], store2, false);
+    let releaseGap2!: () => void;
+    f2.hooks.beforePreStep = async (messages) => {
+      if (messages.length === 2) {
+        await new Promise<void>((resolve) => {
+          releaseGap2 = resolve;
+        });
+        throw new Error('aborted during systemPrompt.assemble');
+      }
+    };
+    const { port: port2 } = await f2.start();
+    const taskA2 = (
+      await postRpc(port2, 10, 'SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: true },
+        message: {
+          messageId: 'cancel-active-A',
+          contextId: 'context',
+          role: 'ROLE_USER',
+          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+          parts: [{ text: 'active-A' }],
+        },
+      })
+    ).result.task;
+    const taskB2 = (
+      await postRpc(port2, 11, 'SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: true },
+        message: {
+          messageId: 'keep-other-B',
+          contextId: 'context',
+          role: 'ROLE_USER',
+          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+          parts: [{ text: 'other-B' }],
+        },
+      })
+    ).result.task;
+
+    const msgA2 = f2.agent.inbox.nextTurn[0]!;
+    const msgB2 = f2.agent.inbox.nextTurn[1]!;
+    f2.agent.session.append('agent/inbox/spliced', {
+      target: 'next-turn',
+      start: 0,
+      removedCount: 1,
+      inserted: [],
+    } as never);
+    f2.agent.inbox.append('next-step', msgA2);
+
+    await f2.native.wake('context');
+    await vi.waitFor(() => expect(releaseGap2).toBeTypeOf('function'));
+
+    // Cancel active owner A, emit aborted turn/end as native DSH does on cancel, and release gap.
+    const cancelA2 = f2.native.cancel(taskA2.id);
+    f2.agent.session.append('turn/end', { turn: 1, reason: { kind: 'aborted' } } as never);
+    releaseGap2();
+    await cancelA2;
+    await f2.agent.whenIdle();
+
+    expect((await inner2.load(taskA2.id, new ServerCallContext()))?.status?.state).toBe(
+      TaskState.TASK_STATE_CANCELED,
+    );
+    expect((await inner2.load(taskB2.id, new ServerCallContext()))?.status?.state).toBe(
+      TaskState.TASK_STATE_SUBMITTED,
+    );
+    expect(f2.agent.inbox.nextTurn.map((m) => m.id)).toEqual([msgB2.id]);
+    expect(f2.consumed).toEqual([]);
+
+    // Waking the context consumes and completes B exactly once.
+    f2.hooks.beforePreStep = undefined;
+    await f2.native.wake('context');
+    await f2.agent.whenIdle();
+    expect(f2.consumed).toEqual([msgB2.id]);
+    await vi.waitFor(async () => {
+      expect((await inner2.load(taskB2.id, new ServerCallContext()))?.status?.state).toBe(
+        TaskState.TASK_STATE_COMPLETED,
+      );
+    });
   });
 });
