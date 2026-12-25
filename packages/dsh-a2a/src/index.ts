@@ -29,7 +29,13 @@ import { type CardSkill, startA2aServer } from './server.js';
 import { FilesystemTaskStore } from './stores/filesystem.js';
 import { GcsTaskStore } from './stores/gcs.js';
 import { RedisTaskStore } from './stores/redis.js';
-import { MemoryTaskStore, SanitizedTaskStore } from './task-store.js';
+import {
+  listShells,
+  type ManagedTaskStore,
+  MemoryTaskStore,
+  SanitizedTaskStore,
+  taskScopeKey,
+} from './task-store.js';
 
 export type { ExtendedAgentCardProvider } from '@a2a-js/sdk/server';
 export type { A2aApproval, A2aApprovalCodec, A2aApprovalReply } from './approval.js';
@@ -47,6 +53,7 @@ export type {
 export { INBOX_EXTENSION } from './inbox.js';
 export type { InboxChange } from './inbox-changes.js';
 export type { SubagentToolSource } from './translator.js';
+export { listShells, type ManagedTaskStore, taskScopeKey };
 
 /** Event emitted when one A2A user message enters the dsh inbox. */
 export const A2A_MESSAGE_ADMITTED_EVENT = 'a2a/message-admitted' as const;
@@ -287,7 +294,12 @@ function startPlugin(
       subagentTools: config.subagentTools,
     });
 
-    const store = createTaskStore(config);
+    const injectedStore = ctx.get('a2aTaskStore') as ManagedTaskStore | undefined;
+    const store = injectedStore
+      ? injectedStore instanceof SanitizedTaskStore
+        ? injectedStore
+        : new SanitizedTaskStore(injectedStore)
+      : createTaskStore(config);
     const inbox = config.inbox?.enabled
       ? new NativeInbox(
           ctx,
@@ -298,83 +310,90 @@ function startPlugin(
           config.streamUpdateIntervalMs ?? 0,
         )
       : undefined;
-    await store.init?.();
-    if (inbox) ctx.provide('a2aInbox', inbox);
+    let server: Awaited<ReturnType<typeof startA2aServer>>;
+    try {
+      await store.init?.();
+      if (inbox) ctx.provide('a2aInbox', inbox);
 
-    ctx.provide('a2aTasks', {
-      async getContextId(taskId: string, tenant = '') {
-        const task = await store.load(taskId, new ServerCallContext({ tenant }));
-        return task?.contextId;
-      },
-      async clearContext(contextId: string, tenant = ''): Promise<string[]> {
-        const call = new ServerCallContext({ tenant });
-        return bridge.clearContext(contextId, async (liveIds) => {
-          const ids = new Set(liveIds);
-          let pageToken = '';
-          do {
-            const page = await store.list(
+      ctx.provide('a2aTasks', {
+        async getContextId(taskId: string, tenant = '') {
+          const task = await store.load(taskId, new ServerCallContext({ tenant }));
+          return task?.contextId;
+        },
+        async clearContext(contextId: string, tenant = ''): Promise<string[]> {
+          const call = new ServerCallContext({ tenant });
+          return bridge.clearContext(contextId, async (liveIds) => {
+            const ids = new Set(liveIds);
+            let pageToken = '';
+            do {
+              const page = await store.list(
+                {
+                  tenant: '',
+                  contextId,
+                  pageSize: 100,
+                  pageToken,
+                  status: TaskState.TASK_STATE_UNSPECIFIED,
+                  statusTimestampAfter: undefined,
+                },
+                call,
+              );
+              for (const task of page.tasks) ids.add(task.id);
+              pageToken = page.nextPageToken;
+            } while (pageToken);
+            for (const id of ids) await store.delete(id, call);
+            return [...ids];
+          });
+        },
+      } satisfies A2aTasks);
+
+      const executor = new DshAgentExecutor(
+        bridge,
+        (taskId) => store.suppress(taskId),
+        config.streamUpdateIntervalMs ?? 0,
+      );
+      server = await startA2aServer({
+        router,
+        inbox,
+        extensions: inbox
+          ? [
               {
-                tenant: '',
-                contextId,
-                pageSize: 100,
-                pageToken,
-                status: TaskState.TASK_STATE_UNSPECIFIED,
-                statusTimestampAfter: undefined,
+                uri: INBOX_EXTENSION,
+                description: 'Native inbox management, steering and checkpointed invalidation',
+                required: false,
+                params: undefined,
               },
-              call,
-            );
-            for (const task of page.tasks) ids.add(task.id);
-            pageToken = page.nextPageToken;
-          } while (pageToken);
-          for (const id of ids) await store.delete(id, call);
-          return [...ids];
-        });
-      },
-    } satisfies A2aTasks);
-
-    const executor = new DshAgentExecutor(
-      bridge,
-      (taskId) => store.suppress(taskId),
-      config.streamUpdateIntervalMs ?? 0,
-    );
-    const server = await startA2aServer({
-      router,
-      inbox,
-      extensions: inbox
-        ? [
-            {
-              uri: INBOX_EXTENSION,
-              description: 'Native inbox management, steering and checkpointed invalidation',
-              required: false,
-              params: undefined,
-            },
-          ]
-        : [],
-      host: config.host,
-      port: config.port,
-      basePath: config.basePath,
-      rest: config.rest,
-      grpc: config.grpc,
-      extendedAgentCard: ctx.get('a2aExtendedCard') as ExtendedAgentCardProvider | undefined,
-      heartbeat: config.heartbeat,
-      pushNotifications: config.pushNotifications,
-      card: {
-        name: config.card.name,
-        description: config.card.description,
-        version: config.card.version,
-        publicUrl: config.card.publicUrl || undefined,
-        skills: config.card.skills,
-      },
-      executor,
-      taskStore: store,
-      beforeMessage: inbox
-        ? (message, context) => inbox.beforeMessage(message, context)
-        : undefined,
-      beforeTask: inbox ? (taskId, context) => inbox.beforeTask(taskId, context) : undefined,
-      approvalGuard: (message) => bridge.reserveApprovalMessage(message),
-      beforeWorkingTaskMessage: (message, headers) =>
-        bridge.beforeWorkingTaskMessage(message, headers),
-    });
+            ]
+          : [],
+        host: config.host,
+        port: config.port,
+        basePath: config.basePath,
+        rest: config.rest,
+        grpc: config.grpc,
+        extendedAgentCard: ctx.get('a2aExtendedCard') as ExtendedAgentCardProvider | undefined,
+        heartbeat: config.heartbeat,
+        pushNotifications: config.pushNotifications,
+        card: {
+          name: config.card.name,
+          description: config.card.description,
+          version: config.card.version,
+          publicUrl: config.card.publicUrl || undefined,
+          skills: config.card.skills,
+        },
+        executor,
+        taskStore: store,
+        beforeMessage: inbox
+          ? (message, context) => inbox.beforeMessage(message, context)
+          : undefined,
+        beforeTask: inbox ? (taskId, context) => inbox.beforeTask(taskId, context) : undefined,
+        approvalGuard: (message) => bridge.reserveApprovalMessage(message),
+        beforeWorkingTaskMessage: (message, headers) =>
+          bridge.beforeWorkingTaskMessage(message, headers),
+      });
+    } catch (error) {
+      await bridge.dispose().catch(() => {});
+      await store.close?.().catch(() => {});
+      throw error;
+    }
     serverPort = server.port;
     grpcPort = server.grpcPort;
     if (inbox) inbox.server = server;

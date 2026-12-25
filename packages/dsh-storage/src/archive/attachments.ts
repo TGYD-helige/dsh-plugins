@@ -127,6 +127,14 @@ export function extractAttachmentRefsFromEvent(event: any): TypedAttachmentRef[]
   if (event.type === 'assistant/message' || event.type === 'tool/result') {
     return extractAttachmentRefsFromContent(data.message?.content);
   }
+  if (event.type === 'agent/inbox/spliced' && Array.isArray(data.inserted)) {
+    const blocks: unknown[] = [];
+    for (const item of data.inserted) {
+      if (!Array.isArray(item?.content)) continue;
+      for (const block of item.content) blocks.push(block);
+    }
+    return extractAttachmentRefsFromContent(blocks);
+  }
   return [];
 }
 

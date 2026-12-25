@@ -92,6 +92,7 @@ function harness(
   const log = structuredClone(seed);
   const nextTurn: UserMessage[] = [];
   const nextStep: UserMessage[] = [];
+  let publishing = false;
   const session = {
     id: 'context',
     get seq() {
@@ -99,6 +100,8 @@ function harness(
     },
     snapshotEvents: () => log.slice(),
     append(type: string, data: unknown) {
+      if (publishing)
+        throw new Error('session append cannot reenter while another append is being published');
       const event = {
         type,
         data: JSON.parse(JSON.stringify(data)),
@@ -111,7 +114,12 @@ function harness(
         const items = splice.target === 'next-turn' ? nextTurn : nextStep;
         items.splice(splice.start, splice.removedCount ?? 0, ...splice.inserted);
       }
-      ctx.emit('session/event', session as never, event as never);
+      publishing = true;
+      try {
+        ctx.emit('session/event', session as never, event as never);
+      } finally {
+        publishing = false;
+      }
       return event;
     },
   } as unknown as Session;
@@ -127,6 +135,7 @@ function harness(
   let activity: Promise<void> | undefined;
   let aborted = false;
   const consumed: string[] = [];
+  const hooks: { beforePreStep?: (messages: UserMessage[]) => Promise<void> | void } = {};
   const agent = {
     id: 'context',
     session,
@@ -215,6 +224,7 @@ function harness(
                 ctx.emit('agent/inbox/claimed', { agent, message, turn });
             }
             try {
+              await hooks.beforePreStep?.(messages);
               await ctx.waterfall(
                 'agent/pre-step',
                 {
@@ -309,6 +319,7 @@ function harness(
   };
   const start = async () => {
     const server = await startA2aServer({
+      inbox: native,
       host: '127.0.0.1',
       port: 0,
       basePath: '/a2a',
@@ -317,13 +328,14 @@ function harness(
       taskStore: store,
       extensions: [{ uri: INBOX_EXTENSION, description: '', required: false, params: undefined }],
       beforeMessage: (message, context) => native.beforeMessage(message, context),
+      beforeTask: (taskId, context) => native.beforeTask(taskId, context),
     });
     native.server = server;
     cleanups.push(() => server.close());
     cleanups.push(() => bridge.dispose());
     return server;
   };
-  return { ctx, native, bridge, store, agent, log, consumed, send, handle, start };
+  return { ctx, native, bridge, store, agent, log, consumed, send, handle, start, hooks };
 }
 
 describe('native A2A inbox', () => {
@@ -1739,5 +1751,2016 @@ describe('native A2A inbox', () => {
     expect(sendSpy.mock.calls[0]?.[0].id).toBe(laterId);
     expect(sendSpy.mock.calls[0]?.[2]).toBe(true);
     expect(f.consumed).toEqual([recoveredId, laterId]);
+  });
+
+  const postRpc = async (
+    port: number,
+    id: number,
+    method: string,
+    params: Record<string, unknown>,
+  ) =>
+    (await (
+      await fetch(`http://127.0.0.1:${port}/a2a/`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'A2A-Version': '1.0' },
+        body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
+      })
+    ).json()) as any;
+
+  const parkedSend = (port: number, id: number, messageId: string, text: string) =>
+    postRpc(port, id, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId,
+        contextId: 'context',
+        role: 'ROLE_USER',
+        metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+        parts: [{ text }],
+      },
+    });
+
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+  };
+
+  it('delays positive ACK and agent wakeup until session flush completes across non-blocking JSON and SSE', async () => {
+    const store = new MemoryTaskStore();
+    const f = harness([], store);
+    let releaseFlush!: () => void;
+    let flushCalls = 0;
+    f.ctx.provide('sessions', {
+      flush: vi.fn(async () => {
+        flushCalls++;
+        if (flushCalls === 2) {
+          // 1st flush is during context() initial resolve; 2nd is during admit().
+          await new Promise<void>((resolve) => {
+            releaseFlush = resolve;
+          });
+        }
+        return true;
+      }),
+    } as never);
+    const { port } = await f.start();
+    const base = `http://127.0.0.1:${port}/a2a/`;
+
+    // Non-blocking JSON SendMessage (returnImmediately: true)
+    let acked = false;
+    const req = postRpc(port, 1, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'm-delayed-json',
+        contextId: 'context',
+        role: 'ROLE_USER',
+        parts: [{ text: 'hello' }],
+      },
+    }).then((body) => {
+      acked = true;
+      return body;
+    });
+
+    await vi.waitFor(() => expect(flushCalls).toBe(2));
+    await flushMicrotasks();
+    expect(acked).toBe(false);
+    expect(f.agent.drive).not.toHaveBeenCalled();
+
+    releaseFlush();
+    const body = await req;
+    expect(body.result.task.status.state).toBe('TASK_STATE_SUBMITTED');
+    await vi.waitFor(() => expect(f.consumed).toHaveLength(1));
+
+    // SSE SendStreamingMessage with delayed flush
+    let releaseSseFlush!: () => void;
+    const prevCalls = flushCalls;
+    (f.ctx.get('sessions') as any).flush = vi.fn(async () => {
+      flushCalls++;
+      if (flushCalls === prevCalls + 1) {
+        await new Promise<void>((resolve) => {
+          releaseSseFlush = resolve;
+        });
+      }
+      return true;
+    });
+    let sseResolved = false;
+    const ssePromise = fetch(base, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'text/event-stream',
+        'A2A-Version': '1.0',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'SendStreamingMessage',
+        params: {
+          tenant: '',
+          message: {
+            messageId: 'm-delayed-sse',
+            contextId: 'context',
+            role: 'ROLE_USER',
+            parts: [{ text: 'stream-hello' }],
+          },
+        },
+      }),
+    }).then((res) => {
+      sseResolved = true;
+      return res;
+    });
+    await vi.waitFor(() => expect(releaseSseFlush).toBeTypeOf('function'));
+    await flushMicrotasks();
+    expect(sseResolved).toBe(false);
+    expect(f.consumed).toHaveLength(1);
+    releaseSseFlush();
+    const sseRes = await ssePromise;
+    expect(sseRes.status).toBe(200);
+    const sseText = await sseRes.text();
+    expect(sseText).toContain('TASK_STATE_SUBMITTED');
+    expect(sseText).toContain('TASK_STATE_COMPLETED');
+    await vi.waitFor(() => expect(f.consumed).toHaveLength(2));
+  });
+
+  it('surfaces flush failures across JSON, SSE, concurrent in-flight retries, active-driver prepare, and late retries', async () => {
+    const store = new MemoryTaskStore();
+    const f = harness([], store);
+    let failFlush = false;
+    let releaseGate: (() => void) | undefined;
+    let blockNextFlush = false;
+    let flushAttempts = 0;
+    const admittedEvents: unknown[] = [];
+    f.ctx.on('a2a/message-admitted', (detail) => {
+      admittedEvents.push(detail);
+    });
+    f.ctx.provide('sessions', {
+      flush: vi.fn(async () => {
+        flushAttempts++;
+        if (blockNextFlush) {
+          blockNextFlush = false;
+          await new Promise<void>((resolve) => {
+            releaseGate = resolve;
+          });
+        }
+        if (failFlush) throw new Error('archive flush failed');
+        return true;
+      }),
+    } as never);
+    const { port } = await f.start();
+    const base = `http://127.0.0.1:${port}/a2a/`;
+    const sendRpc = (id: number, message: Record<string, unknown>, returnImmediately = true) =>
+      postRpc(port, id, 'SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately },
+        message,
+      });
+
+    // 1. Failing flush on a new task (non-blocking JSON & SSE): never returns submitted/working/completed.
+    await f.native.resolve('context');
+    failFlush = true;
+
+    const failedJson = await sendRpc(1, {
+      messageId: 'm-fail-json',
+      contextId: 'context',
+      role: 'ROLE_USER',
+      parts: [{ text: 'first' }],
+    });
+    expect(failedJson.result.task.status.state).toBe('TASK_STATE_FAILED');
+    expect(f.consumed).toHaveLength(0);
+
+    const failedSseRes = await fetch(base, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'text/event-stream',
+        'A2A-Version': '1.0',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'SendStreamingMessage',
+        params: {
+          tenant: '',
+          message: {
+            messageId: 'm-fail-sse',
+            contextId: 'context',
+            role: 'ROLE_USER',
+            parts: [{ text: 'sse-fail' }],
+          },
+        },
+      }),
+    });
+    const failedSseText = await failedSseRes.text();
+    expect(failedSseText).toContain('TASK_STATE_FAILED');
+    expect(failedSseText).not.toContain('TASK_STATE_SUBMITTED');
+    expect(failedSseText).not.toContain('TASK_STATE_COMPLETED');
+
+    // After flush recovers, late retry for the failed/discarded task returns TASK_STATE_FAILED
+    // and does NOT emit a spurious a2a/message-admitted event — both live and after restart.
+    failFlush = false;
+    const lateFailedTask = await sendRpc(3, {
+      messageId: 'm-fail-json',
+      contextId: 'context',
+      role: 'ROLE_USER',
+      parts: [{ text: 'first' }],
+    });
+    expect(lateFailedTask.result.task.status.state).toBe('TASK_STATE_FAILED');
+    expect(admittedEvents).toHaveLength(0);
+
+    // Cold restart with the failure-cleanup log and same TaskStore must preserve TASK_STATE_FAILED
+    // rather than replaying failure cleanup as an explicit user cancellation (-32602).
+    const coldAfterFail = harness(structuredClone(f.log), store, false);
+    const { port: coldFailPort } = await coldAfterFail.start();
+    const coldFailedRetry = await postRpc(coldFailPort, 30, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'm-fail-json',
+        contextId: 'context',
+        role: 'ROLE_USER',
+        parts: [{ text: 'first' }],
+      },
+    });
+    expect(coldFailedRetry.error).toBeUndefined();
+    expect(coldFailedRetry.result.task.status.state).toBe('TASK_STATE_FAILED');
+
+    // Also cover split state where the archive was truncated immediately before the failure
+    // cleanup splice (so recovery itself calls inbox.remove for the FAILED snapshot):
+    // retrying m-fail-json must still return TASK_STATE_FAILED, not -32602.
+    const truncatedBeforeCleanup = structuredClone(
+      f.log.slice(
+        0,
+        f.log.findIndex(
+          (e) =>
+            e.type === 'agent/inbox/spliced' &&
+            (e.data as any).outcome === 'canceled' &&
+            (e.data as any).removedCount === 1,
+        ),
+      ),
+    );
+    expect(truncatedBeforeCleanup.length).toBeGreaterThan(0);
+    const coldTruncated = harness(truncatedBeforeCleanup, store, false);
+    const { port: coldTruncPort } = await coldTruncated.start();
+    const coldTruncRetry = await postRpc(coldTruncPort, 31, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'm-fail-json',
+        contextId: 'context',
+        role: 'ROLE_USER',
+        parts: [{ text: 'first' }],
+      },
+    });
+    expect(coldTruncRetry.error).toBeUndefined();
+    expect(coldTruncRetry.result.task.status.state).toBe('TASK_STATE_FAILED');
+
+    // Also cover an empty session log (first flush failed before persisting even the insertion):
+    // retrying with the original taskId still resolves the durable FAILED snapshot.
+    const coldEmpty = harness([], store, false);
+    const { port: coldEmptyPort } = await coldEmpty.start();
+    const coldEmptyRetry = await postRpc(coldEmptyPort, 32, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'm-fail-json',
+        contextId: 'context',
+        taskId: failedJson.result.task.id,
+        role: 'ROLE_USER',
+        parts: [{ text: 'first' }],
+      },
+    });
+    expect(coldEmptyRetry.error).toBeUndefined();
+    expect(coldEmptyRetry.result.task.status.state).toBe('TASK_STATE_FAILED');
+
+    // 2. Concurrent retry genuinely overlapping entry.inFlight (different AdmissionGate keys:
+    //    follow-up with taskId vs retry with contextId only) + late retry recovery.
+    const baseTask = await sendRpc(4, {
+      messageId: 'm-base',
+      contextId: 'context',
+      role: 'ROLE_USER',
+      metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+      parts: [{ text: 'base' }],
+    });
+    const baseTaskId = baseTask.result.task.id;
+    expect(baseTask.result.task.status.state).toBe('TASK_STATE_SUBMITTED');
+
+    failFlush = true;
+    blockNextFlush = true;
+    releaseGate = undefined;
+    const flushesBeforeConcurrent = flushAttempts;
+    const followupReq = sendRpc(5, {
+      messageId: 'm-followup-fail',
+      contextId: 'context',
+      taskId: baseTaskId,
+      role: 'ROLE_USER',
+      parts: [{ text: 'followup' }],
+    });
+    await vi.waitFor(() => expect(releaseGate).toBeTypeOf('function'));
+    expect(flushAttempts).toBe(flushesBeforeConcurrent + 1);
+
+    const retriedSpy = vi.spyOn(f.native, 'retriedTask');
+    const concurrentRetry = sendRpc(6, {
+      messageId: 'm-followup-fail',
+      contextId: 'context',
+      role: 'ROLE_USER',
+      parts: [{ text: 'followup' }],
+    });
+    // Wait deterministically until concurrentRetry enters retriedTask and attaches to entry.inFlight.
+    await vi.waitFor(() => expect(retriedSpy).toHaveBeenCalledTimes(1));
+    await flushMicrotasks();
+    // Coalesced onto entry.inFlight: no second flush started yet.
+    expect(flushAttempts).toBe(flushesBeforeConcurrent + 1);
+
+    releaseGate!();
+    const [followupBody, concurrentBody] = await Promise.all([followupReq, concurrentRetry]);
+    expect(followupBody.error).toBeDefined();
+    expect(concurrentBody.error).toBeDefined();
+    expect(f.consumed).toHaveLength(0);
+
+    // Late retry while flush is STILL failing: must reject.
+    const followupLateFail = await sendRpc(7, {
+      messageId: 'm-followup-fail',
+      contextId: 'context',
+      taskId: baseTaskId,
+      role: 'ROLE_USER',
+      parts: [{ text: 'followup' }],
+    });
+    expect(followupLateFail.error).toBeDefined();
+    expect(f.consumed).toHaveLength(0);
+
+    // Once flush recovers, late retry confirms durability, wakes the agent, and completes.
+    failFlush = false;
+    const followupRecovered = await sendRpc(
+      8,
+      {
+        messageId: 'm-followup-fail',
+        contextId: 'context',
+        taskId: baseTaskId,
+        role: 'ROLE_USER',
+        parts: [{ text: 'followup' }],
+      },
+      false,
+    );
+    expect(followupRecovered.error).toBeUndefined();
+    expect(followupRecovered.result.task.id).toBe(baseTaskId);
+    expect(followupRecovered.result.task.status.state).toBe('TASK_STATE_COMPLETED');
+    expect(f.consumed).toHaveLength(2);
+
+    // 3. Active driver claiming an unconfirmed queued message at pre-step must wait on
+    //    confirmAdmission and fail if flush fails (completed cannot race ahead of failing flush).
+    let releaseFirstStep!: () => void;
+    let firstStepCount = 0;
+    const stepOff = f.ctx.on('a2a/before-step', async () => {
+      firstStepCount++;
+      if (firstStepCount === 1) {
+        await new Promise<void>((resolve) => {
+          releaseFirstStep = resolve;
+        });
+      }
+    });
+    try {
+      const runningReq = sendRpc(
+        9,
+        {
+          messageId: 'm-running',
+          contextId: 'context',
+          role: 'ROLE_USER',
+          parts: [{ text: 'hold-driver' }],
+        },
+        false,
+      );
+      await vi.waitFor(() => expect(releaseFirstStep).toBeTypeOf('function'));
+
+      failFlush = true;
+      blockNextFlush = true;
+      releaseGate = undefined;
+      const queuedDuringRun = sendRpc(10, {
+        messageId: 'm-during-run',
+        contextId: 'context',
+        role: 'ROLE_USER',
+        parts: [{ text: 'queued-while-running' }],
+      });
+      await vi.waitFor(() => expect(releaseGate).toBeTypeOf('function'));
+
+      // Release the running turn so the active driver advances to claim m-during-run
+      // and hits prepare() while m-during-run's flush is still pending.
+      releaseFirstStep();
+      const runningBody = await runningReq;
+      expect(runningBody.result.task.status.state).toBe('TASK_STATE_COMPLETED');
+      await flushMicrotasks();
+      expect(f.consumed).toHaveLength(3); // Only m-running consumed, NOT m-during-run.
+
+      releaseGate!();
+      const queuedBody = await queuedDuringRun;
+      expect(queuedBody.result.task.status.state).toBe('TASK_STATE_FAILED');
+      expect(f.consumed).toHaveLength(3);
+    } finally {
+      stepOff();
+    }
+  });
+
+  it('recovers cold taskId operations and inbox state across no-PVC abrupt crash (SIGKILL) without resurrecting canceled tasks', async () => {
+    const durableStore = new MemoryTaskStore();
+    const pod1 = harness([], durableStore, false);
+    const { port: port1 } = await pod1.start();
+
+    const t1 = (await parkedSend(port1, 1, 'sigkill-1', 'keep-me')).result.task;
+    const t2 = (await parkedSend(port1, 2, 'sigkill-2', 'cancel-before-crash')).result.task;
+    const t3 = (await parkedSend(port1, 3, 'sigkill-3', 'cancel-after-crash')).result.task;
+    const t4 = (await parkedSend(port1, 4, 'sigkill-4', 'cold-followup-target')).result.task;
+
+    // Explicit cancel of t2 before crash.
+    const cancelT2 = await postRpc(port1, 5, 'CancelTask', { tenant: '', id: t2.id });
+    expect(cancelT2.result.status.state).toBe('TASK_STATE_CANCELED');
+
+    // Simulate SIGKILL: capture durable session log snapshot (as archived to object storage),
+    // do NOT call pod1.native.shutdown(), and start pod2 completely cold with durableStore.
+    const archivedLog = structuredClone(pod1.log);
+    const pod2 = harness(archivedLog, durableStore, false);
+    const { port: port2 } = await pod2.start();
+
+    // Cold tasks/cancel on t3 MUST NOT wake the agent.
+    const cancelT3 = await postRpc(port2, 6, 'CancelTask', { tenant: '', id: t3.id });
+    expect(cancelT3.result.status.state).toBe('TASK_STATE_CANCELED');
+    expect(pod2.agent.drive).not.toHaveBeenCalled();
+
+    // Cold inbox/get sees ONLY t1 and t4 (t2 and t3 are not resurrected).
+    const snap = await pod2.native.get('context');
+    expect(snap.nextTurn).toHaveLength(2);
+    expect(snap.nextTurn.map((item) => (item.message as any).messageId)).toEqual([
+      'sigkill-1',
+      'sigkill-4',
+    ]);
+
+    // Cold tasks/resubscribe on t1 + wake consumes t1 & t4 and settles t1 completed.
+    const resubRes = await fetch(`http://127.0.0.1:${port2}/a2a/`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'text/event-stream',
+        'A2A-Version': '1.0',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 7,
+        method: 'SubscribeToTask',
+        params: { tenant: '', id: t1.id },
+      }),
+    });
+    expect(resubRes.status).toBe(200);
+    // Cold taskId-first follow-up on t4 resolves task ownership against durableStore and wakes queue.
+    const coldFollowup = await postRpc(port2, 8, 'SendMessage', {
+      tenant: '',
+      message: {
+        messageId: 'sigkill-4-followup',
+        taskId: t4.id,
+        role: 'ROLE_USER',
+        parts: [{ text: 'followup-after-sigkill' }],
+      },
+    });
+    expect(coldFollowup.result.task.id).toBe(t4.id);
+    expect(coldFollowup.result.task.status.state).toBe('TASK_STATE_COMPLETED');
+    const resubBody = await resubRes.text();
+    expect(resubBody).toContain('TASK_STATE_COMPLETED');
+    expect(pod2.consumed).toHaveLength(3);
+
+    // Subsequent send on pod2 works cleanly.
+    const afterSend = await postRpc(port2, 9, 'SendMessage', {
+      tenant: '',
+      message: {
+        messageId: 'sigkill-after',
+        contextId: 'context',
+        role: 'ROLE_USER',
+        parts: [{ text: 'after-recovery' }],
+      },
+    });
+    expect(afterSend.result.task.status.state).toBe('TASK_STATE_COMPLETED');
+    expect(pod2.consumed).toHaveLength(4);
+  });
+
+  it('recovers retain-pending inputs across graceful shutdown + wiped local state without resurrecting explicit cancellations', async () => {
+    const durableStore = new MemoryTaskStore();
+    const pod1 = harness([], durableStore, true);
+    const { port: port1 } = await pod1.start();
+
+    const t1 = (await parkedSend(port1, 1, 'retain-1', 'retained-one')).result.task;
+    const t2 = (await parkedSend(port1, 2, 'retain-2', 'canceled-one')).result.task;
+    const t3 = (await parkedSend(port1, 3, 'retain-3', 'cancel-on-pod2')).result.task;
+
+    // Cancel t2 before graceful shutdown.
+    const cancelT2 = await postRpc(port1, 4, 'CancelTask', { tenant: '', id: t2.id });
+    expect(cancelT2.result.status.state).toBe('TASK_STATE_CANCELED');
+
+    // Graceful shutdown with retain-pending: simulate borrowed-session queue clear captured
+    // in the final session archive.
+    await pod1.native.shutdown();
+    const archivedLogAfterShutdown = structuredClone(pod1.log);
+    archivedLogAfterShutdown.push({
+      type: 'agent/inbox/spliced',
+      seq: archivedLogAfterShutdown.length,
+      time: Date.now(),
+      data: { target: 'next-turn', start: 0, removedCount: 2, inserted: [] },
+    } as any);
+
+    // Pod 2 starts cold with wiped local state, empty-queue archived session log, and durableStore.
+    const pod2 = harness(archivedLogAfterShutdown, durableStore, true);
+    const { port: port2 } = await pod2.start();
+
+    // Cold CancelTask on t3 cancels without waking the agent.
+    const cancelT3 = await postRpc(port2, 5, 'CancelTask', { tenant: '', id: t3.id });
+    expect(cancelT3.result.status.state).toBe('TASK_STATE_CANCELED');
+    expect(pod2.agent.drive).not.toHaveBeenCalled();
+
+    // Cold inbox/get sees ONLY t1 (t2 and t3 are NOT resurrected).
+    const snap2 = await pod2.native.get('context');
+    expect(snap2.nextTurn).toHaveLength(1);
+    expect((snap2.nextTurn[0].message as any).messageId).toBe('retain-1');
+
+    // Another graceful shutdown + Pod 3 recycle confirms t3 cancellation is NOT resurrected.
+    await pod2.native.shutdown();
+    const pod3 = harness(structuredClone(pod2.log), durableStore, true);
+    await pod3.start();
+    const snap3 = await pod3.native.get('context');
+    expect(snap3.nextTurn).toHaveLength(1);
+    expect((snap3.nextTurn[0].message as any).messageId).toBe('retain-1');
+
+    // Wake on Pod 3 consumes t1 and settles it.
+    await pod3.native.wake('context');
+    await vi.waitFor(() => expect(pod3.consumed).toHaveLength(1));
+    const finalT1 = await durableStore.load(t1.id, new ServerCallContext());
+    expect(finalT1?.status?.state).toBe(TaskState.TASK_STATE_COMPLETED);
+  });
+
+  it('reconciles orphaned inboxPending history after restart between checkpoint and flush while preserving explicit cancellations', async () => {
+    // Part 1: Split state — A is durably queued, follow-up B reaches TaskStore checkpoint,
+    // then Pod 1 dies before session/flush persists B.
+    const durableStore = new MemoryTaskStore();
+    const pod1 = harness([], durableStore, false);
+    const { port: port1 } = await pod1.start();
+
+    const taskA = (await parkedSend(port1, 1, 'split-A', 'msg-A')).result.task;
+    // Capture archive snapshot containing ONLY A before follow-up B is flushed.
+    const archivedLogOnlyA = structuredClone(pod1.log);
+
+    // Block B's flush after TaskStore checkpoint has written B to durableStore.
+    pod1.ctx.provide('sessions', {
+      flush: vi.fn(async () => {
+        throw new Error('pod1 crashed before session flush');
+      }),
+    } as never);
+    const failB = await postRpc(port1, 2, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'split-B',
+        contextId: 'context',
+        taskId: taskA.id,
+        role: 'ROLE_USER',
+        parts: [{ text: 'msg-B' }],
+      },
+    });
+    expect(failB.error).toBeDefined();
+    // Confirm durableStore has both A and B (split state vs archivedLogOnlyA).
+    const splitSnapshot = await durableStore.load(taskA.id, new ServerCallContext());
+    expect(splitSnapshot?.history.map((m) => m.messageId)).toEqual(['split-A', 'split-B']);
+
+    // Pod 2 starts cold with archivedLogOnlyA and durableStore.
+    const pod2 = harness(archivedLogOnlyA, durableStore, false);
+    const { port: port2 } = await pod2.start();
+    await pod2.native.resolve('context');
+
+    const retryMsgB = Message.fromJSON({
+      messageId: 'split-B',
+      contextId: 'context',
+      taskId: taskA.id,
+      role: 'ROLE_USER',
+      parts: [{ text: 'msg-B' }],
+    });
+    // retriedTask(B) must NOT return taskA.id (which would falsely follow A without running B).
+    expect(await pod2.native.retriedTask(retryMsgB, new ServerCallContext())).toBeUndefined();
+
+    // Retrying SendMessage(B) safely re-admits B onto taskA and executes BOTH A and B.
+    const retriedB = await postRpc(port2, 3, 'SendMessage', {
+      tenant: '',
+      message: {
+        messageId: 'split-B',
+        contextId: 'context',
+        taskId: taskA.id,
+        role: 'ROLE_USER',
+        parts: [{ text: 'msg-B' }],
+      },
+    });
+    expect(retriedB.error).toBeUndefined();
+    expect(retriedB.result.task.id).toBe(taskA.id);
+    expect(retriedB.result.task.status.state).toBe('TASK_STATE_COMPLETED');
+    expect(pod2.consumed).toHaveLength(2);
+
+    // Part 2: Explicit cancellation — A and B are both flushed, B is explicitly removed in
+    // the session log (outcome: 'canceled'), then Pod 1 crashes before TaskStore checkpoint
+    // strips B from task.history. Pod 2 must fail closed and NOT resurrect B.
+    const cancelStore = new MemoryTaskStore();
+    const podC1 = harness([], cancelStore, false);
+    const { port: portC1 } = await podC1.start();
+    const taskC = (await parkedSend(portC1, 10, 'cancel-A', 'keep-A')).result.task;
+    await postRpc(portC1, 11, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'cancel-B',
+        contextId: 'context',
+        taskId: taskC.id,
+        role: 'ROLE_USER',
+        metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+        parts: [{ text: 'remove-B' }],
+      },
+    });
+    // Snapshot TaskStore while B is still in task.history, then remove B from the session log.
+    const staleTaskSnapshot = await cancelStore.load(taskC.id, new ServerCallContext());
+    const nativeBId = podC1.agent.inbox.nextTurn[1]!.id;
+    podC1.agent.inbox.remove(nativeBId);
+    const canceledLog = structuredClone(podC1.log);
+    await cancelStore.save(staleTaskSnapshot!, new ServerCallContext());
+
+    const podC2 = harness(canceledLog, cancelStore, false);
+    const { port: portC2 } = await podC2.start();
+    await podC2.native.resolve('context');
+
+    const retryCanceledB = Message.fromJSON({
+      messageId: 'cancel-B',
+      contextId: 'context',
+      taskId: taskC.id,
+      role: 'ROLE_USER',
+      parts: [{ text: 'remove-B' }],
+    });
+    await expect(podC2.native.retriedTask(retryCanceledB, new ServerCallContext())).rejects.toThrow(
+      /canceled/i,
+    );
+    const retryCanceledRpc = await postRpc(portC2, 12, 'SendMessage', {
+      tenant: '',
+      message: {
+        messageId: 'cancel-B',
+        contextId: 'context',
+        taskId: taskC.id,
+        role: 'ROLE_USER',
+        parts: [{ text: 'remove-B' }],
+      },
+    });
+    expect(retryCanceledRpc.error).toBeDefined();
+    expect(podC2.agent.inbox.nextTurn).toHaveLength(1);
+
+    // Second cold recovery (podC3) using the same canceledLog and the TaskStore already
+    // checkpointed by podC2 (so cancel-B is no longer an orphan in task.history):
+    // explicit cancellation must still survive and reject retries.
+    const podC3 = harness(canceledLog, cancelStore, false);
+    const { port: portC3 } = await podC3.start();
+    await podC3.native.resolve('context');
+    await expect(podC3.native.retriedTask(retryCanceledB, new ServerCallContext())).rejects.toThrow(
+      /canceled/i,
+    );
+    const retryCanceledRpc3 = await postRpc(portC3, 13, 'SendMessage', {
+      tenant: '',
+      message: {
+        messageId: 'cancel-B',
+        contextId: 'context',
+        taskId: taskC.id,
+        role: 'ROLE_USER',
+        parts: [{ text: 'remove-B' }],
+      },
+    });
+    expect(retryCanceledRpc3.error).toBeDefined();
+    expect(podC3.agent.inbox.nextTurn).toHaveLength(1);
+
+    // Part 3: Interrupted claim (spliced out WITHOUT outcome: 'canceled' and without
+    // committing user/message) is NOT treated as an explicit cancellation: podI2 prunes
+    // the orphaned pending entry and allows a retry to safely re-admit and execute it.
+    const claimStore = new MemoryTaskStore();
+    const podI1 = harness([], claimStore, false);
+    const { port: portI1 } = await podI1.start();
+    const taskI = (await parkedSend(portI1, 20, 'claim-A', 'keep-claim-A')).result.task;
+    await postRpc(portI1, 21, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'claim-B',
+        contextId: 'context',
+        taskId: taskI.id,
+        role: 'ROLE_USER',
+        metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+        parts: [{ text: 'interrupted-claim-B' }],
+      },
+    });
+    // Simulate driver claiming claim-B (splice without outcome: 'canceled') and crashing before user/message.
+    podI1.agent.session.append('agent/inbox/spliced', {
+      target: 'next-turn',
+      start: 1,
+      removedCount: 1,
+      inserted: [],
+    } as never);
+    const interruptedClaimLog = structuredClone(podI1.log);
+
+    const podI2 = harness(interruptedClaimLog, claimStore, false);
+    const { port: portI2 } = await podI2.start();
+    await podI2.native.resolve('context');
+    const retryClaimB = Message.fromJSON({
+      messageId: 'claim-B',
+      contextId: 'context',
+      taskId: taskI.id,
+      role: 'ROLE_USER',
+      parts: [{ text: 'interrupted-claim-B' }],
+    });
+    expect(await podI2.native.retriedTask(retryClaimB, new ServerCallContext())).toBeUndefined();
+    const retriedClaimB = await postRpc(portI2, 22, 'SendMessage', {
+      tenant: '',
+      message: {
+        messageId: 'claim-B',
+        contextId: 'context',
+        taskId: taskI.id,
+        role: 'ROLE_USER',
+        parts: [{ text: 'interrupted-claim-B' }],
+      },
+    });
+    expect(retriedClaimB.error).toBeUndefined();
+    expect(retriedClaimB.result.task.id).toBe(taskI.id);
+    expect(retriedClaimB.result.task.status.state).toBe('TASK_STATE_COMPLETED');
+    expect(podI2.consumed).toHaveLength(2);
+  });
+
+  it('delegates SanitizedTaskStore.checkpoint to injected inner.checkpoint and gates ACK on delayed or rejected checkpoints', async () => {
+    const inner = new MemoryTaskStore();
+    let releaseCheckpoint: (() => void) | undefined;
+    let rejectCheckpoint = false;
+    let checkpointCalls = 0;
+    const customInner: ManagedTaskStore = {
+      save: (task, ctx) => inner.save(task, ctx),
+      load: (id, ctx) => inner.load(id, ctx),
+      list: (params, ctx) => inner.list(params, ctx),
+      delete: (id, ctx) => inner.delete(id, ctx),
+      checkpoint: vi.fn(async (task, ctx) => {
+        checkpointCalls++;
+        if (rejectCheckpoint) throw new Error('injected checkpoint rejected');
+        if (checkpointCalls === 1) {
+          await new Promise<void>((resolve) => {
+            releaseCheckpoint = resolve;
+          });
+        }
+        await inner.save(task, ctx);
+      }),
+    };
+    const wrapped = new SanitizedTaskStore(customInner);
+    const f = harness([], wrapped, false);
+    const { port } = await f.start();
+
+    // 1. Delayed injected checkpoint holds non-blocking ACK until inner.checkpoint resolves.
+    let acked = false;
+    const delayedReq = parkedSend(port, 1, 'cp-delayed', 'hello').then((body) => {
+      acked = true;
+      return body;
+    });
+    await vi.waitFor(() => expect(releaseCheckpoint).toBeTypeOf('function'));
+    await flushMicrotasks();
+    expect(acked).toBe(false);
+    expect(customInner.checkpoint).toHaveBeenCalledTimes(1);
+
+    releaseCheckpoint!();
+    const delayedBody = await delayedReq;
+    expect(delayedBody.result.task.status.state).toBe('TASK_STATE_SUBMITTED');
+
+    // 2. Rejected injected checkpoint fails admission without emitting submitted ACK.
+    rejectCheckpoint = true;
+    const rejectedBody = await parkedSend(port, 2, 'cp-rejected', 'fail-me');
+    expect(rejectedBody.result.task.status.state).toBe('TASK_STATE_FAILED');
+    expect(customInner.checkpoint).toHaveBeenCalledTimes(2);
+  });
+
+  it('rejects retries after live remove and clearPending without restarting while keeping reordered inputs retryable', async () => {
+    const store = new MemoryTaskStore();
+    const f = harness([], store, false);
+    const { port } = await f.start();
+
+    const task = (await parkedSend(port, 1, 'live-A', 'keep-A')).result.task;
+    await postRpc(port, 2, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'live-B',
+        contextId: 'context',
+        taskId: task.id,
+        role: 'ROLE_USER',
+        metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+        parts: [{ text: 'remove-B' }],
+      },
+    });
+    await postRpc(port, 3, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'live-C',
+        contextId: 'context',
+        taskId: task.id,
+        role: 'ROLE_USER',
+        metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+        parts: [{ text: 'clear-C' }],
+      },
+    });
+
+    // Reorder live-C ahead of live-B: reordered input remains retryable.
+    const nativeCId = f.agent.inbox.nextTurn[2]!.id;
+    await f.native.move('context', nativeCId, 1);
+    const retryMovedC = await postRpc(port, 4, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'live-C',
+        contextId: 'context',
+        taskId: task.id,
+        role: 'ROLE_USER',
+        metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+        parts: [{ text: 'clear-C' }],
+      },
+    });
+    expect(retryMovedC.error).toBeUndefined();
+    expect(retryMovedC.result.task.id).toBe(task.id);
+    expect(f.agent.inbox.nextTurn).toHaveLength(3);
+
+    // Live remove of live-B immediately rejects retry on the same process.
+    const nativeBId = f.agent.inbox.nextTurn[2]!.id;
+    await f.native.remove('context', nativeBId);
+    const retryRemovedB = await postRpc(port, 5, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'live-B',
+        contextId: 'context',
+        taskId: task.id,
+        role: 'ROLE_USER',
+        parts: [{ text: 'remove-B' }],
+      },
+    });
+    expect(retryRemovedB.error).toBeDefined();
+    expect(f.agent.inbox.nextTurn).toHaveLength(2);
+
+    // Live clearPending immediately rejects retries of all cleared inputs on the same process.
+    await f.native.clearPending('context');
+    const retryClearedC = await postRpc(port, 6, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'live-C',
+        contextId: 'context',
+        taskId: task.id,
+        role: 'ROLE_USER',
+        parts: [{ text: 'clear-C' }],
+      },
+    });
+    expect(retryClearedC.error).toBeDefined();
+    expect(f.agent.inbox.nextTurn).toHaveLength(0);
+  });
+
+  it('rejects a gated retry and emits zero admissions when the queued follow-up is removed mid-flush', async () => {
+    const store = new MemoryTaskStore();
+    const f = harness([], store, false);
+    let mode: 'ok' | 'fail' | 'gate' = 'ok';
+    let releaseRetryFlush: (() => void) | undefined;
+    const admittedForB: unknown[] = [];
+    f.ctx.on('a2a/message-admitted', (detail) => {
+      if (detail.a2aMessageId === 'gated-B') admittedForB.push(detail);
+    });
+    f.ctx.provide('sessions', {
+      flush: vi.fn(async () => {
+        if (mode === 'fail') throw new Error('flush B failed');
+        if (mode === 'gate') {
+          mode = 'ok';
+          await new Promise<void>((resolve) => {
+            releaseRetryFlush = resolve;
+          });
+        }
+        return true;
+      }),
+    } as never);
+    const { port } = await f.start();
+
+    const task = (await parkedSend(port, 1, 'gated-A', 'keep-A')).result.task;
+
+    mode = 'fail';
+    const failB = await postRpc(port, 2, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'gated-B',
+        contextId: 'context',
+        taskId: task.id,
+        role: 'ROLE_USER',
+        metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+        parts: [{ text: 'remove-mid-retry' }],
+      },
+    });
+    expect(failB.error).toBeDefined();
+    const nativeBId = f.agent.inbox.nextTurn[1]!.id;
+
+    // Gate the retry flush for B, remove B while the flush is in flight, then release the gate.
+    mode = 'gate';
+    const retryBPromise = postRpc(port, 3, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'gated-B',
+        contextId: 'context',
+        taskId: task.id,
+        role: 'ROLE_USER',
+        metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+        parts: [{ text: 'remove-mid-retry' }],
+      },
+    });
+    await vi.waitFor(() => expect(releaseRetryFlush).toBeTypeOf('function'));
+    await f.native.remove('context', nativeBId);
+    releaseRetryFlush!();
+
+    const retryB = await retryBPromise;
+    expect(retryB.error?.code).toBe(-32602);
+    expect(admittedForB).toHaveLength(0);
+    expect(f.agent.inbox.nextTurn).toHaveLength(1);
+  });
+
+  it('returns identical retry rejection before and after restart for explicitly canceled tasks', async () => {
+    const store = new MemoryTaskStore();
+    const pod1 = harness([], store, false);
+    const { port: port1 } = await pod1.start();
+
+    const task = (await parkedSend(port1, 1, 'explicit-cancel-A', 'cancel-me')).result.task;
+    await pod1.native.cancel(task.id);
+
+    const liveRetry = await postRpc(port1, 2, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'explicit-cancel-A',
+        contextId: 'context',
+        role: 'ROLE_USER',
+        parts: [{ text: 'cancel-me' }],
+      },
+    });
+
+    const pod2 = harness(structuredClone(pod1.log), store, false);
+    const { port: port2 } = await pod2.start();
+    const coldRetry = await postRpc(port2, 3, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'explicit-cancel-A',
+        contextId: 'context',
+        role: 'ROLE_USER',
+        parts: [{ text: 'cancel-me' }],
+      },
+    });
+
+    expect(liveRetry.error?.code).toBe(-32602);
+    expect(coldRetry.error?.code).toBe(-32602);
+    expect(liveRetry.error?.message).toBe(coldRetry.error?.message);
+
+    // Also cover a follow-up waiting on TaskStore.checkpoint when the task is canceled:
+    // releasing B after cancel must record B as explicitly canceled so live & cold retries match.
+    const inner = new MemoryTaskStore();
+    let releaseCpB: (() => void) | undefined;
+    let gateNextCp = false;
+    const gatedInner: ManagedTaskStore = {
+      save: (t, c) => inner.save(t, c),
+      load: (id, c) => inner.load(id, c),
+      list: (p, c) => inner.list(p, c),
+      delete: (id, c) => inner.delete(id, c),
+      checkpoint: async (t, c) => {
+        if (gateNextCp) {
+          gateNextCp = false;
+          await new Promise<void>((resolve) => {
+            releaseCpB = resolve;
+          });
+        }
+        await inner.save(t, c);
+      },
+    };
+    const wrappedStore = new SanitizedTaskStore(gatedInner);
+    const podG1 = harness([], wrappedStore, false);
+    const { port: portG1 } = await podG1.start();
+
+    const taskG = (await parkedSend(portG1, 10, 'cp-cancel-A', 'park-A')).result.task;
+
+    gateNextCp = true;
+    const sendB = postRpc(portG1, 11, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'cp-cancel-B',
+        contextId: 'context',
+        taskId: taskG.id,
+        role: 'ROLE_USER',
+        metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+        parts: [{ text: 'gated-B' }],
+      },
+    });
+    await vi.waitFor(() => expect(releaseCpB).toBeTypeOf('function'));
+    const cancelTaskG = podG1.native.cancel(taskG.id);
+    releaseCpB!();
+    await Promise.all([sendB, cancelTaskG]);
+
+    const liveRetryB = await postRpc(portG1, 12, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'cp-cancel-B',
+        contextId: 'context',
+        taskId: taskG.id,
+        role: 'ROLE_USER',
+        parts: [{ text: 'gated-B' }],
+      },
+    });
+    const podG2 = harness(structuredClone(podG1.log), inner, false);
+    const { port: portG2 } = await podG2.start();
+    const coldRetryB = await postRpc(portG2, 13, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'cp-cancel-B',
+        contextId: 'context',
+        taskId: taskG.id,
+        role: 'ROLE_USER',
+        parts: [{ text: 'gated-B' }],
+      },
+    });
+    expect(liveRetryB.error?.code).toBe(-32602);
+    expect(coldRetryB.error?.code).toBe(-32602);
+  });
+
+  it('rejects prepare when an unconfirmed claimed task is canceled while waiting for admission confirmation', async () => {
+    const inner = new MemoryTaskStore();
+    const store = new SanitizedTaskStore(inner);
+    const f = harness([], store, false);
+    let releaseFirstStep!: () => void;
+    let releaseSecondFlush: (() => void) | undefined;
+    let releaseCancelFlush: (() => void) | undefined;
+    let gateSecondFlush = false;
+    let gateCancelFlush = false;
+    const beforeStepMessageIds: string[] = [];
+    f.ctx.on('a2a/before-step', async (detail) => {
+      beforeStepMessageIds.push(detail.a2aMessage.messageId);
+      if (detail.a2aMessage.messageId === 'prep-run-1') {
+        await new Promise<void>((resolve) => {
+          releaseFirstStep = resolve;
+        });
+      }
+    });
+    f.ctx.provide('sessions', {
+      flush: vi.fn(async () => {
+        if (gateSecondFlush) {
+          gateSecondFlush = false;
+          await new Promise<void>((resolve) => {
+            releaseSecondFlush = resolve;
+          });
+        } else if (gateCancelFlush) {
+          gateCancelFlush = false;
+          await new Promise<void>((resolve) => {
+            releaseCancelFlush = resolve;
+          });
+        }
+        return true;
+      }),
+    } as never);
+    const { port } = await f.start();
+
+    const firstReq = postRpc(port, 1, 'SendMessage', {
+      tenant: '',
+      message: {
+        messageId: 'prep-run-1',
+        contextId: 'context',
+        role: 'ROLE_USER',
+        parts: [{ text: 'first' }],
+      },
+    });
+    await vi.waitFor(() => expect(releaseFirstStep).toBeTypeOf('function'));
+
+    gateSecondFlush = true;
+    const secondReq = postRpc(port, 2, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'prep-cancel-2',
+        contextId: 'context',
+        role: 'ROLE_USER',
+        parts: [{ text: 'second' }],
+      },
+    });
+    await vi.waitFor(() => expect(releaseSecondFlush).toBeTypeOf('function'));
+
+    // Find the second task's ID from the pending inbox before releasing the first step.
+    const secondTaskId = (f.agent.inbox.nextTurn[0]!.source as any).taskId as string;
+
+    // Release first turn so the active driver claims prep-cancel-2 and waits in prepare().
+    releaseFirstStep();
+    await firstReq;
+    await vi.waitFor(() => expect(f.agent.inbox.nextTurn).toHaveLength(0));
+
+    // Gate cancel's flush separately from admission flush, cancel second task, then release both.
+    gateCancelFlush = true;
+    const cancelSecond = f.native.cancel(secondTaskId);
+    await vi.waitFor(() => expect(releaseCancelFlush).toBeTypeOf('function'));
+    // While cancel flush is still pending, execute()'s catch must NOT persist FAILED to inner store.
+    await flushMicrotasks();
+    const midCancelSnapshot = await inner.load(secondTaskId, new ServerCallContext());
+    expect(midCancelSnapshot?.status?.state).not.toBe(TaskState.TASK_STATE_FAILED);
+
+    releaseCancelFlush!();
+    releaseSecondFlush!();
+    const [secondBody] = await Promise.all([secondReq, cancelSecond]);
+    await f.agent.whenIdle();
+
+    expect(secondBody.result?.task?.status?.state).toBe('TASK_STATE_CANCELED');
+    const finalSnapshot = await inner.load(secondTaskId, new ServerCallContext());
+    expect(finalSnapshot?.status?.state).toBe(TaskState.TASK_STATE_CANCELED);
+    expect(beforeStepMessageIds).toEqual(['prep-run-1']);
+    expect(f.consumed).toHaveLength(1);
+
+    // Also cover a successful gated flush on an unconfirmed claimed input where admission
+    // confirmation finishes in the async gap between inbox.claim and agent/pre-step:
+    // original claim timestamp is preserved and selected is emitted once on preparation.
+    const observed: Array<{ phase: string; messageId?: string; selectedAt?: number }> = [];
+    const obsOff = f.ctx.on('a2a/inbox', (event) => {
+      if (event.messageId === 'prep-ok-2') {
+        observed.push({
+          phase: event.phase,
+          messageId: event.messageId,
+          selectedAt: event.selectedAt,
+        });
+      }
+    });
+    let releaseOkFirstStep!: () => void;
+    let releaseOkSecondFlush: (() => void) | undefined;
+    let releaseOkPreStep: (() => void) | undefined;
+    const okStepOff = f.ctx.on('a2a/before-step', async (detail) => {
+      if (detail.a2aMessage.messageId === 'prep-ok-1') {
+        await new Promise<void>((resolve) => {
+          releaseOkFirstStep = resolve;
+        });
+      }
+    });
+    f.hooks.beforePreStep = async (messages) => {
+      if (
+        messages.some(
+          (m) =>
+            m.source.kind === 'a2a' &&
+            Message.fromJSON(JSON.parse(m.source.message)).messageId === 'prep-ok-2',
+        )
+      ) {
+        await new Promise<void>((resolve) => {
+          releaseOkPreStep = resolve;
+        });
+      }
+    };
+    try {
+      const okFirst = postRpc(port, 3, 'SendMessage', {
+        tenant: '',
+        message: {
+          messageId: 'prep-ok-1',
+          contextId: 'context',
+          role: 'ROLE_USER',
+          parts: [{ text: 'first-ok' }],
+        },
+      });
+      await vi.waitFor(() => expect(releaseOkFirstStep).toBeTypeOf('function'));
+
+      gateSecondFlush = true;
+      releaseSecondFlush = undefined;
+      const okSecond = postRpc(port, 4, 'SendMessage', {
+        tenant: '',
+        message: {
+          messageId: 'prep-ok-2',
+          contextId: 'context',
+          role: 'ROLE_USER',
+          parts: [{ text: 'second-ok' }],
+        },
+      });
+      await vi.waitFor(() => expect(releaseSecondFlush).toBeTypeOf('function'));
+      releaseOkSecondFlush = releaseSecondFlush;
+
+      releaseOkFirstStep();
+      await okFirst;
+      await vi.waitFor(() => expect(releaseOkPreStep).toBeTypeOf('function'));
+      // Admission flush completes AFTER claim but BEFORE prepare() runs.
+      expect(observed.filter((e) => e.phase === 'selected')).toHaveLength(0);
+      releaseOkSecondFlush!();
+      await flushMicrotasks();
+
+      releaseOkPreStep!();
+      const okSecondBody = await okSecond;
+      expect(okSecondBody.result.task.status.state).toBe('TASK_STATE_COMPLETED');
+      const selectedEvents = observed.filter((e) => e.phase === 'selected');
+      const preparedEvents = observed.filter((e) => e.phase === 'prepared');
+      expect(selectedEvents).toHaveLength(1);
+      expect(preparedEvents).toHaveLength(1);
+      expect(selectedEvents[0]!.selectedAt).toBe(preparedEvents[0]!.selectedAt);
+    } finally {
+      f.hooks.beforePreStep = undefined;
+      obsOff();
+      okStepOff();
+    }
+  });
+
+  it('rejects retrying a claimed input whose task was canceled before user/message both live and across restart', async () => {
+    const inner = new MemoryTaskStore();
+    const store1 = new SanitizedTaskStore(inner);
+    const pod1 = harness([], store1, false);
+    let releasePreStepGap!: () => void;
+    let claimedTaskId!: string;
+    let releaseCancelFlush: (() => void) | undefined;
+    let gateCancelFlush = false;
+    pod1.ctx.provide('sessions', {
+      flush: vi.fn(async () => {
+        if (gateCancelFlush) {
+          gateCancelFlush = false;
+          await new Promise<void>((resolve) => {
+            releaseCancelFlush = resolve;
+          });
+        }
+        return true;
+      }),
+    } as never);
+    // Gate in the async gap between inbox.claim and agent/pre-step (modeling systemPrompt.assemble).
+    pod1.hooks.beforePreStep = async (messages) => {
+      const a2a = messages.find((m) => m.source.kind === 'a2a');
+      if (a2a && a2a.source.kind === 'a2a') claimedTaskId = a2a.source.taskId;
+      await new Promise<void>((resolve) => {
+        releasePreStepGap = resolve;
+      });
+    };
+    const { port: port1 } = await pod1.start();
+
+    const firstReq = postRpc(port1, 1, 'SendMessage', {
+      tenant: '',
+      message: {
+        messageId: 'claimed-cancel-1',
+        contextId: 'context',
+        role: 'ROLE_USER',
+        parts: [{ text: 'cancel-while-claimed' }],
+      },
+    });
+    await vi.waitFor(() => expect(releasePreStepGap).toBeTypeOf('function'));
+
+    // Gate cancel's flush and retry live while cancel is in flight, then again after cancel settles.
+    gateCancelFlush = true;
+    const canceling = pod1.native.cancel(claimedTaskId);
+    await vi.waitFor(() => expect(releaseCancelFlush).toBeTypeOf('function'));
+    const liveRetryDuringCancel = await postRpc(port1, 2, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'claimed-cancel-1',
+        contextId: 'context',
+        role: 'ROLE_USER',
+        parts: [{ text: 'cancel-while-claimed' }],
+      },
+    });
+    expect(liveRetryDuringCancel.error?.code).toBe(-32602);
+
+    releaseCancelFlush!();
+    releasePreStepGap();
+    await Promise.all([firstReq, canceling]);
+    await pod1.agent.whenIdle();
+
+    const liveRetryAfterCancel = await postRpc(port1, 3, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'claimed-cancel-1',
+        contextId: 'context',
+        role: 'ROLE_USER',
+        parts: [{ text: 'cancel-while-claimed' }],
+      },
+    });
+    expect(liveRetryAfterCancel.error?.code).toBe(-32602);
+
+    const saved = await inner.load(claimedTaskId, new ServerCallContext());
+    expect(saved?.status?.state).toBe(TaskState.TASK_STATE_CANCELED);
+    expect(pod1.consumed).toHaveLength(0);
+
+    // Restart with the same log and store, then resend same contextId + messageId WITHOUT taskId.
+    const store2 = new SanitizedTaskStore(inner);
+    const pod2 = harness(structuredClone(pod1.log), store2, false);
+    const { port: port2 } = await pod2.start();
+    const retryAfterRestart = await postRpc(port2, 4, 'SendMessage', {
+      tenant: '',
+      message: {
+        messageId: 'claimed-cancel-1',
+        contextId: 'context',
+        role: 'ROLE_USER',
+        parts: [{ text: 'cancel-while-claimed' }],
+      },
+    });
+    expect(retryAfterRestart.error?.code).toBe(-32602);
+    expect(pod2.consumed).toHaveLength(0);
+    const listed = await inner.list(
+      {
+        tenant: '',
+        contextId: 'context',
+        pageSize: 10,
+        pageToken: '',
+        status: TaskState.TASK_STATE_UNSPECIFIED,
+        statusTimestampAfter: undefined,
+      },
+      new ServerCallContext(),
+    );
+    expect(listed.tasks.map((t) => t.id)).toEqual([claimedTaskId]);
+  });
+
+  it('does not prepend a canceled deferred task back into next-turn when claimed alongside another task', async () => {
+    const store = new MemoryTaskStore();
+    const f = harness([], store, false);
+    let releasePreStep!: () => void;
+    f.hooks.beforePreStep = async (messages) => {
+      if (messages.length === 2) {
+        await new Promise<void>((resolve) => {
+          releasePreStep = resolve;
+        });
+      }
+    };
+    const { port } = await f.start();
+
+    // Queue A (will be moved into next-step) and B (next-turn) as two separate parked tasks.
+    const taskA = (await parkedSend(port, 1, 'defer-A', 'task-A')).result.task;
+    const taskB = (await parkedSend(port, 2, 'defer-B', 'task-B')).result.task;
+    const taskBId = taskB.id;
+
+    // Move A into next-step so the driver claims both A (next-step) and B (next-turn) in one batch.
+    const msgA = f.agent.inbox.nextTurn[0]!;
+    f.agent.session.append('agent/inbox/spliced', {
+      target: 'next-turn',
+      start: 0,
+      removedCount: 1,
+      inserted: [],
+    } as never);
+    f.agent.inbox.append('next-step', msgA);
+
+    await f.native.wake('context');
+    await vi.waitFor(() => expect(releasePreStep).toBeTypeOf('function'));
+
+    // Cancel B while both A and B are in the pre-step gap, then release prepare().
+    await f.native.cancel(taskBId);
+    releasePreStep();
+    await f.agent.whenIdle();
+
+    const turnEnds = f.log.filter((e) => e.type === 'turn/end');
+    expect(turnEnds).toHaveLength(1);
+    expect((turnEnds[0]!.data as any).reason.kind).toBe('completed');
+    expect(f.consumed).toEqual([msgA.id]);
+    expect(f.agent.inbox.nextTurn).toHaveLength(0);
+    await vi.waitFor(async () => {
+      expect((await store.load(taskA.id, new ServerCallContext()))?.status?.state).toBe(
+        TaskState.TASK_STATE_COMPLETED,
+      );
+    });
+    expect((await store.load(taskBId, new ServerCallContext()))?.status?.state).toBe(
+      TaskState.TASK_STATE_CANCELED,
+    );
+
+    // Conversely, canceling the active owner (A) while B was claimed in the same batch must
+    // preserve and requeue B so B can complete once on wake instead of failing.
+    const inner2 = new MemoryTaskStore();
+    const store2 = new SanitizedTaskStore(inner2);
+    const f2 = harness([], store2, false);
+    let releaseGap2!: () => void;
+    f2.hooks.beforePreStep = async (messages) => {
+      if (messages.length === 2) {
+        await new Promise<void>((resolve) => {
+          releaseGap2 = resolve;
+        });
+        throw new Error('aborted during systemPrompt.assemble');
+      }
+    };
+    const { port: port2 } = await f2.start();
+    const taskA2 = (await parkedSend(port2, 10, 'cancel-active-A', 'active-A')).result.task;
+    const taskB2 = (await parkedSend(port2, 11, 'keep-other-B', 'other-B')).result.task;
+
+    const msgA2 = f2.agent.inbox.nextTurn[0]!;
+    const msgB2 = f2.agent.inbox.nextTurn[1]!;
+    f2.agent.session.append('agent/inbox/spliced', {
+      target: 'next-turn',
+      start: 0,
+      removedCount: 1,
+      inserted: [],
+    } as never);
+    f2.agent.inbox.append('next-step', msgA2);
+
+    await f2.native.wake('context');
+    await vi.waitFor(() => expect(releaseGap2).toBeTypeOf('function'));
+
+    // Cancel active owner A, emit aborted turn/end as native DSH does on cancel, and release gap.
+    const cancelA2 = f2.native.cancel(taskA2.id);
+    f2.agent.session.append('turn/end', { turn: 1, reason: { kind: 'aborted' } } as never);
+    releaseGap2();
+    await cancelA2;
+    await f2.agent.whenIdle();
+
+    expect((await inner2.load(taskA2.id, new ServerCallContext()))?.status?.state).toBe(
+      TaskState.TASK_STATE_CANCELED,
+    );
+    expect((await inner2.load(taskB2.id, new ServerCallContext()))?.status?.state).toBe(
+      TaskState.TASK_STATE_SUBMITTED,
+    );
+    expect(f2.agent.inbox.nextTurn.map((m) => m.id)).toEqual([msgB2.id]);
+    expect(f2.consumed).toEqual([]);
+
+    // Waking the context consumes and completes B exactly once.
+    f2.hooks.beforePreStep = undefined;
+    await f2.native.wake('context');
+    await f2.agent.whenIdle();
+    expect(f2.consumed).toEqual([msgB2.id]);
+    await vi.waitFor(async () => {
+      expect((await inner2.load(taskB2.id, new ServerCallContext()))?.status?.state).toBe(
+        TaskState.TASK_STATE_COMPLETED,
+      );
+    });
+  });
+
+  it('retains uncommitted survivor claims after a failed prepend and retries on wake', async () => {
+    const inner = new MemoryTaskStore();
+    const store = new SanitizedTaskStore(inner);
+    const f = harness([], store, false);
+    let releaseGap!: () => void;
+    f.hooks.beforePreStep = async (messages) => {
+      if (messages.length === 2) {
+        await new Promise<void>((resolve) => {
+          releaseGap = resolve;
+        });
+        throw new Error('aborted during systemPrompt.assemble');
+      }
+    };
+    const { port } = await f.start();
+    const taskA = (await parkedSend(port, 20, 'retry-prepend-A', 'active-A')).result.task;
+    const taskB = (await parkedSend(port, 21, 'retry-prepend-B', 'survivor-B')).result.task;
+
+    const msgA = f.agent.inbox.nextTurn[0]!;
+    const msgB = f.agent.inbox.nextTurn[1]!;
+    f.agent.session.append('agent/inbox/spliced', {
+      target: 'next-turn',
+      start: 0,
+      removedCount: 1,
+      inserted: [],
+    } as never);
+    f.agent.inbox.append('next-step', msgA);
+
+    await f.native.wake('context');
+    await vi.waitFor(() => expect(releaseGap).toBeTypeOf('function'));
+
+    let failPrepend = true;
+    const realPrepend = f.agent.inbox.prepend.bind(f.agent.inbox);
+    f.agent.inbox.prepend = ((target, message) => {
+      if (failPrepend) throw new Error('transient prepend failure');
+      return realPrepend(target, message);
+    }) as typeof f.agent.inbox.prepend;
+
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const cancelA = f.native.cancel(taskA.id);
+      f.agent.session.append('turn/end', { turn: 1, reason: { kind: 'aborted' } } as never);
+      releaseGap();
+      await cancelA;
+      await f.agent.whenIdle();
+
+      expect(
+        errors.mock.calls.some((args) => String(args[0]).includes('failed to requeue claimed')),
+      ).toBe(true);
+      expect(f.agent.inbox.nextTurn).toEqual([]);
+      expect(f.consumed).toEqual([]);
+
+      // Repeat prepend failure surfaces to the caller and still preserves B's uncommitted claim.
+      f.hooks.beforePreStep = undefined;
+      await expect(f.native.wake('context')).rejects.toThrow('transient prepend failure');
+      expect(f.agent.inbox.nextTurn).toEqual([]);
+
+      // Next wake succeeds once prepend recovers and completes B once.
+      failPrepend = false;
+      await f.native.wake('context');
+      await f.agent.whenIdle();
+      expect(f.consumed).toEqual([msgB.id]);
+      await vi.waitFor(async () => {
+        expect((await inner.load(taskB.id, new ServerCallContext()))?.status?.state).toBe(
+          TaskState.TASK_STATE_COMPLETED,
+        );
+      });
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  it('shares the in-flight admission result for retries arriving during TaskStore checkpoint while rejecting changed parts', async () => {
+    const inner = new MemoryTaskStore();
+    let releaseCheckpoint!: () => void;
+    let gateCheckpoint = false;
+    const store = new SanitizedTaskStore({
+      load: (id, ctx) => inner.load(id, ctx),
+      save: (task, ctx) => inner.save(task, ctx),
+      delete: (id, ctx) => inner.delete(id, ctx),
+      list: (params, ctx) => inner.list(params, ctx),
+      checkpoint: async (task, ctx) => {
+        if (gateCheckpoint) {
+          gateCheckpoint = false;
+          await new Promise<void>((resolve) => {
+            releaseCheckpoint = resolve;
+          });
+        }
+        await inner.save(task, ctx);
+      },
+    });
+    const f = harness([], store, false);
+    const { port } = await f.start();
+
+    // Park task A first, then gate the checkpoint of a follow-up on task A.
+    const taskA = (await parkedSend(port, 30, 'cp-retry-A', 'first')).result.task;
+
+    gateCheckpoint = true;
+    const originalReq = postRpc(port, 31, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'cp-retry-B',
+        contextId: 'context',
+        taskId: taskA.id,
+        role: 'ROLE_USER',
+        metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+        parts: [{ text: 'follow-up' }],
+      },
+    });
+    await vi.waitFor(() => expect(releaseCheckpoint).toBeTypeOf('function'));
+
+    // Retry with changed parts during checkpoint must be rejected immediately.
+    const mutatedRetry = await parkedSend(port, 32, 'cp-retry-B', 'mutated-follow-up');
+    expect(mutatedRetry.error?.code).toBe(-32602);
+
+    // Retry with same contextId, messageId and parts WITHOUT taskId during checkpoint must share task A.
+    let retryEntered = false;
+    const realRetriedTask = f.native.retriedTask.bind(f.native);
+    const retriedSpy = vi.spyOn(f.native, 'retriedTask').mockImplementation((...args) => {
+      if (args[0].messageId === 'cp-retry-B' || args[0].messageId === 'cp-cancel-B')
+        retryEntered = true;
+      return realRetriedTask(...args);
+    });
+    try {
+      let sameRetrySettled = false;
+      const sameRetryReq = parkedSend(port, 33, 'cp-retry-B', 'follow-up').finally(() => {
+        sameRetrySettled = true;
+      });
+      await vi.waitFor(() => expect(retryEntered).toBe(true));
+      expect(sameRetrySettled).toBe(false);
+      releaseCheckpoint();
+
+      const [originalRes, retryRes] = await Promise.all([originalReq, sameRetryReq]);
+      expect(originalRes.result.task.id).toBe(taskA.id);
+      expect(originalRes.result.task.status.state).toBe('TASK_STATE_SUBMITTED');
+      expect(retryRes.result.task.id).toBe(taskA.id);
+      expect(retryRes.result.task.status.state).toBe('TASK_STATE_SUBMITTED');
+
+      // Canceling task A during a gated follow-up checkpoint must keep the in-flight reservation
+      // until commit finishes and reject concurrent retries with -32602 without creating a new task.
+      releaseCheckpoint = undefined as never;
+      gateCheckpoint = true;
+      retryEntered = false;
+      const cancelFollowupReq = postRpc(port, 34, 'SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: true },
+        message: {
+          messageId: 'cp-cancel-B',
+          contextId: 'context',
+          taskId: taskA.id,
+          role: 'ROLE_USER',
+          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+          parts: [{ text: 'cancel-follow-up' }],
+        },
+      });
+      await vi.waitFor(() => expect(releaseCheckpoint).toBeTypeOf('function'));
+
+      const canceling = f.native.cancel(taskA.id);
+      let canceledRetrySettled = false;
+      const canceledRetryReq = parkedSend(port, 35, 'cp-cancel-B', 'cancel-follow-up').finally(
+        () => {
+          canceledRetrySettled = true;
+        },
+      );
+      await vi.waitFor(() => expect(retryEntered).toBe(true));
+      expect(canceledRetrySettled).toBe(false);
+      releaseCheckpoint();
+
+      const [, , canceledRetryRes] = await Promise.all([
+        cancelFollowupReq,
+        canceling,
+        canceledRetryReq,
+      ]);
+      expect(canceledRetryRes.error?.code).toBe(-32602);
+      expect(f.agent.inbox.nextTurn).toEqual([]);
+
+      const listed = await inner.list(
+        {
+          tenant: '',
+          contextId: 'context',
+          pageSize: 10,
+          pageToken: '',
+          status: TaskState.TASK_STATE_UNSPECIFIED,
+          statusTimestampAfter: undefined,
+        },
+        new ServerCallContext(),
+      );
+      expect(listed.tasks.map((t) => t.id)).toEqual([taskA.id]);
+    } finally {
+      retriedSpy.mockRestore();
+    }
+  });
+
+  it('coalesces two concurrent requests for the same messageId with and without taskId before either enters admit', async () => {
+    const inner = new MemoryTaskStore();
+    const store = new SanitizedTaskStore(inner);
+    const f = harness([], store, false);
+    const { port } = await f.start();
+
+    const taskA = (await parkedSend(port, 40, 'race-base-A', 'base')).result.task;
+
+    // Gate both concurrent requests inside beforeMessage (after retriedTask returned) or
+    // right as both enter retriedTask together with and without taskId.
+    let entered = 0;
+    let releaseBoth!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseBoth = resolve;
+    });
+    const realRetried = f.native.retriedTask.bind(f.native);
+    const spy = vi.spyOn(f.native, 'retriedTask').mockImplementation(async (...args) => {
+      if (args[0].messageId === 'race-dup-B') {
+        entered++;
+        if (entered === 2) releaseBoth();
+        await gate;
+      }
+      return realRetried(...args);
+    });
+    try {
+      const withTaskId = postRpc(port, 41, 'SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: true },
+        message: {
+          messageId: 'race-dup-B',
+          contextId: 'context',
+          taskId: taskA.id,
+          role: 'ROLE_USER',
+          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+          parts: [{ text: 'same-payload' }],
+        },
+      });
+      const withoutTaskId = parkedSend(port, 42, 'race-dup-B', 'same-payload');
+      const [res1, res2] = await Promise.all([withTaskId, withoutTaskId]);
+      expect(res1.error).toBeUndefined();
+      expect(res2.error).toBeUndefined();
+      expect(res1.result.task.id).toBe(res2.result.task.id);
+      expect(res1.result.task.status.state).toBe('TASK_STATE_SUBMITTED');
+      expect(res2.result.task.status.state).toBe('TASK_STATE_SUBMITTED');
+
+      const listed = await inner.list(
+        {
+          tenant: '',
+          contextId: 'context',
+          pageSize: 10,
+          pageToken: '',
+          status: TaskState.TASK_STATE_UNSPECIFIED,
+          statusTimestampAfter: undefined,
+        },
+        new ServerCallContext(),
+      );
+      expect(listed.tasks.every((t) => t.status?.state === TaskState.TASK_STATE_SUBMITTED)).toBe(
+        true,
+      );
+      expect(listed.tasks.map((t) => t.id)).toContain(res1.result.task.id);
+      expect(listed.tasks.length).toBe(res1.result.task.id === taskA.id ? 1 : 2);
+    } finally {
+      spy.mockRestore();
+    }
+
+    // Delayed store.load(A) in taskId-bearing retriedTask while context-only request finishes:
+    // recheck live ownership after the yielded read so both return the same ID and queue B once.
+    let releaseLoad!: () => void;
+    let gateLoad = true;
+    const realLoad = store.load.bind(store);
+    const loadSpy = vi.spyOn(store, 'load').mockImplementation(async (id, ctx) => {
+      if (gateLoad && id === taskA.id) {
+        gateLoad = false;
+        await new Promise<void>((resolve) => {
+          releaseLoad = resolve;
+        });
+      }
+      return realLoad(id, ctx);
+    });
+    try {
+      const delayedTaskIdReq = postRpc(port, 43, 'SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: true },
+        message: {
+          messageId: 'race-delayed-load-B',
+          contextId: 'context',
+          taskId: taskA.id,
+          role: 'ROLE_USER',
+          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+          parts: [{ text: 'delayed-payload' }],
+        },
+      });
+      await vi.waitFor(() => expect(releaseLoad).toBeTypeOf('function'));
+
+      const contextOnlyRes = await parkedSend(port, 44, 'race-delayed-load-B', 'delayed-payload');
+      expect(contextOnlyRes.error).toBeUndefined();
+      expect(contextOnlyRes.result.task.status.state).toBe('TASK_STATE_SUBMITTED');
+
+      releaseLoad();
+      const delayedRes = await delayedTaskIdReq;
+      expect(delayedRes.error).toBeUndefined();
+      expect(delayedRes.result.task.id).toBe(contextOnlyRes.result.task.id);
+      expect(
+        f.agent.inbox.nextTurn.filter(
+          (m) =>
+            m.source.kind === 'a2a' &&
+            JSON.parse(m.source.message).messageId === 'race-delayed-load-B',
+        ),
+      ).toHaveLength(1);
+    } finally {
+      loadSpy.mockRestore();
+    }
+  });
+
+  const parkScopedRetained = async (rpcId: number, messageId: string, text: string) => {
+    const inner = new MemoryTaskStore();
+    const scoped = new ServerCallContext({ tenant: 'tenant-a' });
+    const f = harness([], new SanitizedTaskStore(inner), true);
+    const { port } = await f.start();
+    const created = await postRpc(port, rpcId, 'SendMessage', {
+      tenant: 'tenant-a',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId,
+        contextId: 'context',
+        role: 'ROLE_USER',
+        metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+        parts: [{ text }],
+      },
+    });
+    expect(created.error).toBeUndefined();
+    await f.native.shutdown();
+    return { inner, scoped, taskId: created.result.task.id as string };
+  };
+
+  it('rejects unscoped retry after failed scoped init while keeping same-scope recovery working', async () => {
+    const { inner, scoped } = await parkScopedRetained(50, 'scoped-parked-1', 'scoped-work');
+    const store = new SanitizedTaskStore(inner);
+    const f = harness([], store, true);
+    await f.start();
+    const listSpy = vi.spyOn(store, 'list').mockRejectedValueOnce(new Error('transient list'));
+    try {
+      await expect(f.native.resolve('context', scoped)).rejects.toThrow('transient list');
+      await expect(f.native.get('context')).rejects.toThrow(/different tenant or owner scope/i);
+      const agent = await f.native.resolve('context', scoped);
+      expect(agent.inbox.nextTurn).toHaveLength(1);
+      // Once loaded, unscoped controls work normally on the loaded run.
+      expect((await f.native.get('context')).nextTurn).toHaveLength(1);
+    } finally {
+      listSpy.mockRestore();
+    }
+  });
+
+  it('prevents disposed binding resurrection and retained consumption during store.list', async () => {
+    const { inner, scoped } = await parkScopedRetained(
+      51,
+      'scoped-disposed-1',
+      'preserve-across-dispose',
+    );
+    const store1 = new SanitizedTaskStore(inner);
+    const f1 = harness([], store1, true);
+    await f1.start();
+    let releaseList!: () => void;
+    const realList = store1.list.bind(store1);
+    const gateSpy = vi.spyOn(store1, 'list').mockImplementationOnce(async (params, ctx) => {
+      await new Promise<void>((resolve) => {
+        releaseList = resolve;
+      });
+      return realList(params, ctx);
+    });
+    try {
+      const resolving = f1.native.resolve('context', scoped);
+      await vi.waitFor(() => expect(releaseList).toBeTypeOf('function'));
+      f1.ctx.emit('session/disposed', f1.agent.session);
+      releaseList();
+      await expect(resolving).rejects.toThrow(/disposed/i);
+      expect(f1.agent.inbox.nextTurn).toHaveLength(0);
+    } finally {
+      gateSpy.mockRestore();
+    }
+
+    const f2 = harness([], new SanitizedTaskStore(inner), true);
+    await f2.start();
+    const recovered = await f2.native.resolve('context', scoped);
+    expect(recovered.inbox.nextTurn).toHaveLength(1);
+    expect(recovered.inbox.nextTurn[0]?.content[0]).toEqual({
+      type: 'text',
+      text: 'preserve-across-dispose',
+    });
+  });
+
+  it('prevents stale snapshot publication when disposed during post-recovery flush or retained checkpoint loop', async () => {
+    const {
+      inner: inner1,
+      scoped: scoped1,
+      taskId: taskId1,
+    } = await parkScopedRetained(52, 'scoped-disposed-flush', 'preserve-canceled');
+    const store1 = new SanitizedTaskStore(inner1);
+    const f1 = harness([], store1, true);
+    await f1.start();
+    let flushCalls = 0;
+    let releaseSecondFlush!: () => void;
+    f1.ctx.on('session/flush', async () => {
+      flushCalls++;
+      if (flushCalls === 2) {
+        await new Promise<void>((resolve) => {
+          releaseSecondFlush = resolve;
+        });
+      }
+    });
+    const restoreSpy = vi.spyOn(f1.native.server!, 'restoreTask');
+    try {
+      const resolving = f1.native.resolve('context', scoped1);
+      await vi.waitFor(() => expect(releaseSecondFlush).toBeTypeOf('function'));
+      f1.ctx.emit('session/disposed', f1.agent.session);
+      const current = await store1.load(taskId1, scoped1);
+      expect(current).toBeDefined();
+      await store1.save(
+        {
+          ...current!,
+          status: {
+            state: TaskState.TASK_STATE_CANCELED,
+            message: undefined,
+            timestamp: new Date().toISOString(),
+          },
+        },
+        scoped1,
+      );
+      releaseSecondFlush();
+      await expect(resolving).rejects.toThrow(/disposed/i);
+      expect(restoreSpy).not.toHaveBeenCalled();
+      expect((await store1.load(taskId1, scoped1))?.status?.state).toBe(
+        TaskState.TASK_STATE_CANCELED,
+      );
+    } finally {
+      restoreSpy.mockRestore();
+    }
+
+    // Disposing between retained snapshot checkpoints must not overwrite the second task's CANCELED state.
+    const inner2 = new MemoryTaskStore();
+    const scoped2 = new ServerCallContext({ tenant: 'tenant-a' });
+    const setup = harness([], new SanitizedTaskStore(inner2), true);
+    const { port: setupPort } = await setup.start();
+    const r1 = await postRpc(setupPort, 53, 'SendMessage', {
+      tenant: 'tenant-a',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'retained-loop-1',
+        contextId: 'context',
+        role: 'ROLE_USER',
+        parts: [{ text: 'first-retained' }],
+        metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+      },
+    });
+    const r2 = await postRpc(setupPort, 54, 'SendMessage', {
+      tenant: 'tenant-a',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'retained-loop-2',
+        contextId: 'context',
+        role: 'ROLE_USER',
+        parts: [{ text: 'second-retained' }],
+        metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+      },
+    });
+    const firstTaskId = r1.result.task.id as string;
+    const secondTaskId = r2.result.task.id as string;
+    expect(firstTaskId).not.toBe(secondTaskId);
+    await setup.native.shutdown();
+
+    const store2 = new SanitizedTaskStore(inner2);
+    const f2 = harness([], store2, true);
+    await f2.start();
+    let pausedTaskId = '';
+    let releaseFirstCheckpoint!: () => void;
+    const realCheckpoint = store2.checkpoint.bind(store2);
+    const cpSpy = vi.spyOn(store2, 'checkpoint').mockImplementationOnce(async (task, ctx) => {
+      pausedTaskId = task.id;
+      await new Promise<void>((resolve) => {
+        releaseFirstCheckpoint = resolve;
+      });
+      return realCheckpoint(task, ctx);
+    });
+    try {
+      const resolving = f2.native.resolve('context', scoped2);
+      await vi.waitFor(() => expect(releaseFirstCheckpoint).toBeTypeOf('function'));
+      const otherTaskId = pausedTaskId === firstTaskId ? secondTaskId : firstTaskId;
+      f2.ctx.emit('session/disposed', f2.agent.session);
+      const otherStore = new SanitizedTaskStore(inner2);
+      const other = await otherStore.load(otherTaskId, scoped2);
+      expect(other).toBeDefined();
+      await otherStore.save(
+        {
+          ...other!,
+          status: {
+            state: TaskState.TASK_STATE_CANCELED,
+            message: undefined,
+            timestamp: new Date().toISOString(),
+          },
+        },
+        scoped2,
+      );
+      releaseFirstCheckpoint();
+      await expect(resolving).rejects.toThrow(/disposed/i);
+      expect((await otherStore.load(otherTaskId, scoped2))?.status?.state).toBe(
+        TaskState.TASK_STATE_CANCELED,
+      );
+    } finally {
+      cpSpy.mockRestore();
+    }
+  });
+
+  it('prevents host enqueue from hijacking an in-flight HTTP reservation', async () => {
+    const store = new SanitizedTaskStore(new MemoryTaskStore());
+    const f = harness([], store);
+    const { port } = await f.start();
+    const parked = await postRpc(port, 55, 'SendMessage', {
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'seed-host-task',
+        contextId: 'context',
+        role: 'ROLE_USER',
+        parts: [{ text: 'seed' }],
+        metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+      },
+    });
+    const hostTaskId = parked.result.task.id as string;
+
+    let releaseBeforeMessage!: () => void;
+    const realBeforeMessage = f.native.beforeMessage.bind(f.native);
+    const bmSpy = vi.spyOn(f.native, 'beforeMessage').mockImplementationOnce(async (msg, ctx) => {
+      await new Promise<void>((resolve) => {
+        releaseBeforeMessage = resolve;
+      });
+      return realBeforeMessage(msg, ctx);
+    });
+    try {
+      const firstHttp = postRpc(port, 56, 'SendMessage', {
+        configuration: { returnImmediately: true },
+        message: {
+          messageId: 'shared-reserved-id',
+          contextId: 'context',
+          role: 'ROLE_USER',
+          parts: [{ text: 'payload-a' }],
+          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+        },
+      });
+      await vi.waitFor(() => expect(releaseBeforeMessage).toBeTypeOf('function'));
+
+      const retryHttp = postRpc(port, 57, 'SendMessage', {
+        configuration: { returnImmediately: true },
+        message: {
+          messageId: 'shared-reserved-id',
+          contextId: 'context',
+          role: 'ROLE_USER',
+          parts: [{ text: 'payload-a' }],
+          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+        },
+      });
+
+      await expect(
+        f.native.enqueue(
+          hostTaskId,
+          Message.fromJSON({
+            messageId: 'shared-reserved-id',
+            role: 'ROLE_USER',
+            parts: [{ text: 'payload-b' }],
+          }),
+          { wakeup: false },
+        ),
+      ).rejects.toThrow(/already used by a different message/i);
+
+      await expect(
+        f.native.enqueue(
+          hostTaskId,
+          Message.fromJSON({
+            messageId: 'shared-reserved-id',
+            role: 'ROLE_USER',
+            parts: [{ text: 'payload-a' }],
+          }),
+          { wakeup: false },
+        ),
+      ).rejects.toThrow(/already queued/i);
+
+      releaseBeforeMessage();
+      const [r1, r2] = await Promise.all([firstHttp, retryHttp]);
+      expect(r1.error).toBeUndefined();
+      expect(r2.error).toBeUndefined();
+      expect(r2.result.task.id).toBe(r1.result.task.id);
+      expect(r1.result.task.id).not.toBe(hostTaskId);
+    } finally {
+      bmSpy.mockRestore();
+    }
   });
 });

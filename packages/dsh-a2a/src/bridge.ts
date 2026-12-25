@@ -90,6 +90,8 @@ export interface TaskEntry {
   handle: AgentHandle;
   /** An existing native producer retains agent lifecycle ownership. */
   borrowed?: boolean;
+  /** Tenant/owner scope bound by NativeInbox for retryable context initialization. */
+  inboxScope?: string;
   translator: SessionTranslator;
   /** The in-flight execute()'s bus; null between turns. */
   bus: ExecutionEventBus | null;
@@ -373,6 +375,24 @@ export class A2aBridge {
     } finally {
       this.preparing.delete(abort);
     }
+  }
+
+  /** Reuse a still-bound inbox entry for the same scope, or bind a new one. */
+  async ensureInboxContext(contextId: string, scope: string): Promise<TaskEntry> {
+    if (this.clearing.has(contextId)) throw new Error('Context is being cleared.');
+    const existing = this.bySession.get(contextId);
+    const entry =
+      existing?.inboxScope !== undefined
+        ? existing
+        : (await this.ensureTask(randomUUID(), contextId)).entry;
+    if (entry.inboxScope !== undefined && entry.inboxScope !== scope)
+      throw new Error('Context is already loaded in a different tenant or owner scope.');
+    entry.inboxScope ??= scope;
+    return entry;
+  }
+
+  isInboxEntryLive(contextId: string, entry: TaskEntry): boolean {
+    return this.bySession.get(contextId) === entry;
   }
 
   isClearing(contextId: string): boolean {

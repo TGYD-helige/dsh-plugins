@@ -25,6 +25,7 @@ import { coalesceStreamUpdates, flushStreamUpdates } from './stream-update-coale
 import {
   commitInboxInput,
   findRecoveryCandidates,
+  isInboxInputPending,
   isTerminalTask,
   type ManagedTaskStore,
   markInboxInputPending,
@@ -207,8 +208,9 @@ interface TaskRun {
   settled: boolean;
   headers: Map<string, unknown>;
   selectedAt: Map<string, number>;
-  /** Claimed input not yet committed as user/message, restored when paused. */
-  claimedInputs?: UserMessage[];
+  deferredSelected: Map<string, { selectedAt: number; turn?: number }>;
+  /** Claimed input not yet committed as user/message, restored when paused or split fails. */
+  claimedInputs: Map<string, UserMessage>;
   final?: AgentExecutionEvent;
   controller: AbortController;
   settlementStarted?: boolean;
@@ -218,6 +220,23 @@ interface TaskRun {
   cancellation?: Promise<void>;
   /** Non-retaining cancellation discards even a commit that finishes later. */
   discardInput?: boolean;
+}
+interface UnconfirmedAdmission {
+  taskId: string;
+  a2aMessageId: string;
+  dshMessageId: string;
+  target: InboxTarget;
+  wakeup: boolean;
+  headers: unknown;
+  inFlight?: Promise<void>;
+}
+interface InFlightAdmission {
+  taskId?: string;
+  context?: ServerCallContext;
+  message: Message;
+  done: Promise<string | undefined>;
+  attach?: (taskId: string, commit: Promise<void>) => void;
+  abort?: () => void;
 }
 interface ContextRun {
   entry: TaskEntry;
@@ -230,6 +249,7 @@ interface ContextRun {
   commits: Set<Promise<void>>;
   // shortcut: settled handles live until context clear/unload; reclaim once task delivery exposes a drain acknowledgment.
   tasks: Map<string, TaskRun>;
+  restoring: Map<string, Promise<TaskRun>>;
   active?: TaskRun;
   goalOwner?: { goalId: string; task: TaskRun };
   claimed: Set<TaskRun>;
@@ -238,6 +258,12 @@ interface ContextRun {
   admissionTail: Promise<void>;
   promotions: Map<string, Promise<void>>;
   rolledBack: Set<string>;
+  unconfirmedAdmissions: Map<string, UnconfirmedAdmission>;
+  inFlightAdmissions: Map<string, InFlightAdmission>;
+  canceledMessages: Set<string>;
+  pendingRequeue?: Promise<void>;
+  pendingWakeIds?: Set<string>;
+  requeueOnTurnEnd?: boolean;
   retained: Record<InboxTarget, UserMessage[]>;
 }
 
@@ -319,9 +345,18 @@ export class NativeInbox implements A2aInbox {
       const task = this.owner(run, message);
       if (task && !task.settled) {
         run.claimed.add(task);
+        task.claimedInputs.set(message.id, message);
+        const selectedAt = Date.now();
+        if (
+          run.unconfirmedAdmissions.size &&
+          message.source.kind === 'a2a' &&
+          run.unconfirmedAdmissions.has(this.protocolMessage(run, task, message).messageId)
+        ) {
+          task.deferredSelected.set(message.id, { selectedAt, turn });
+          return;
+        }
         if (!run.active) this.select(run, task);
         if (run.active === task) {
-          const selectedAt = Date.now();
           task.selectedAt.set(message.id, selectedAt);
           this.observeInput('selected', run, message, { selectedAt, turn });
         }
@@ -550,17 +585,29 @@ export class NativeInbox implements A2aInbox {
     queued.agent.inbox.splice(queued.target, start, items.length, items);
   }
 
+  private recordCanceledMessage(run: ContextRun, source: InboxSource): string {
+    const messageId = Message.fromJSON(JSON.parse(source.message)).messageId;
+    run.canceledMessages.add(messageId);
+    return messageId;
+  }
+
   private async removed(run: ContextRun, messages: UserMessage[]): Promise<void> {
+    const removedIds = new Set<string>(messages.map((message) => message.id));
+    for (const [messageId, entry] of run.unconfirmedAdmissions) {
+      if (removedIds.has(entry.dshMessageId)) run.unconfirmedAdmissions.delete(messageId);
+    }
     const removed = new Map<TaskRun, Set<string>>();
     for (const message of messages) {
+      if (message.source.kind !== 'a2a') continue;
+      const a2aMessageId = this.recordCanceledMessage(run, message.source);
       const task = this.owner(run, message);
-      if (!task || message.source.kind !== 'a2a') continue;
+      if (!task) continue;
       let ids = removed.get(task);
       if (!ids) {
         ids = new Set();
         removed.set(task, ids);
       }
-      ids.add(Message.fromJSON(JSON.parse(message.source.message)).messageId);
+      ids.add(a2aMessageId);
     }
     // One queue durability barrier precedes all terminal task publications.
     await this.flush(run.entry.handle.agent.session);
@@ -826,7 +873,7 @@ export class NativeInbox implements A2aInbox {
           .snapshotEvents()
           .flatMap((event) => (event.type === 'user/message' ? [event.data] : [])),
         ...this.pending(run),
-        ...[...run.tasks.values()].flatMap((task) => task.claimedInputs ?? []),
+        ...[...run.tasks.values()].flatMap((task) => [...task.claimedInputs.values()]),
       ];
       for (const message of messages) {
         if (!nativeIds.has(message.id) || message.source.kind !== 'a2a') continue;
@@ -846,6 +893,7 @@ export class NativeInbox implements A2aInbox {
         await this.checkpoint(replacement, context);
         clearRetainedSnapshot(previous);
         await this.checkpoint(previous, context);
+        for (const message of replacement.history) run.canceledMessages.delete(message.messageId);
         if (
           this.pending(run).some(
             (message) => message.source.kind === 'a2a' && message.source.taskId === id,
@@ -893,13 +941,14 @@ export class NativeInbox implements A2aInbox {
           run.entry.handle.agent.inbox.remove(input.message.id);
         run.entry.handle.agent.send(input.message, input.target, false);
       }
-      this.restoreTask(run, replacement, context);
+      await this.restoreTask(run, replacement, context);
       // Consume the old snapshot only after its replacement input is durable.
       await this.flush(run.entry.handle.agent.session);
       clearRetainedSnapshot(replacement);
       await this.checkpoint(replacement, context);
       clearRetainedSnapshot(previous);
       await this.checkpoint(previous, context);
+      for (const message of replacement.history) run.canceledMessages.delete(message.messageId);
       await this.wake(contextId);
       return id;
     });
@@ -967,11 +1016,7 @@ export class NativeInbox implements A2aInbox {
   private async recoverRetained(run: ContextRun, context: ServerCallContext): Promise<void> {
     if (!this.retainPending) return;
     const agent = run.entry.handle.agent;
-    const committed = new Set(
-      agent.session
-        .snapshotEvents()
-        .flatMap((event) => (event.type === 'user/message' ? [event.data.id] : [])),
-    );
+    const committed = this.committedMessageIds(run);
     const snapshots: Task[] = [];
     const inputs: Array<{ position: number; target: InboxTarget; message: UserMessage }> = [];
     let pageToken = '';
@@ -1064,6 +1109,7 @@ export class NativeInbox implements A2aInbox {
       }
       return undefined;
     };
+    this.assertLiveEntry(run);
     for (const input of ordered) {
       const { message, target } = input;
       if (message.source.kind !== 'a2a') continue;
@@ -1090,9 +1136,15 @@ export class NativeInbox implements A2aInbox {
     if (!snapshots.length) return;
     await this.flush(agent.session);
     for (const task of snapshots) {
+      this.assertLiveEntry(run);
       clearRetainedSnapshot(task);
       await this.checkpoint(task, context);
     }
+  }
+
+  private assertLiveEntry(run: ContextRun): void {
+    if (!this.bridge.isInboxEntryLive(run.entry.sessionId, run.entry))
+      throw new Error('Context was disposed during initialization.');
   }
 
   private context(contextId: string, context?: ServerCallContext): Promise<ContextRun> {
@@ -1108,45 +1160,83 @@ export class NativeInbox implements A2aInbox {
     if (!creating) {
       creating = (async () => {
         const call = context ?? new ServerCallContext();
-        const { entry } = await this.bridge.ensureTask(randomUUID(), contextId);
+        const scope = taskScopeKey(call);
+        const entry = await this.bridge.ensureInboxContext(contextId, scope);
         const run: ContextRun = {
           entry,
-          scope: taskScopeKey(call),
+          scope,
           paused: false,
           tasks: new Map(),
+          restoring: new Map(),
           claimed: new Set(),
           admissions: new Set(),
           commits: new Set(),
           admissionTail: Promise.resolve(),
           promotions: new Map(),
           rolledBack: new Set(),
+          unconfirmedAdmissions: new Map(),
+          inFlightAdmissions: new Map(),
+          canceledMessages: new Set(),
           retained: { 'next-step': [], 'next-turn': [] },
         };
-        await this.recoverRetained(run, call);
-        await this.recoverPromotions(run, call);
-        const snapshots = new Map<string, Task>();
-        for (const message of this.pending(run)) {
-          if (message.source.kind !== 'a2a' || snapshots.has(message.source.taskId)) continue;
-          const snapshot = await this.store.load(message.source.taskId, call);
-          if (!snapshot || snapshot.contextId !== contextId)
-            throw new Error('Queued A2A task is not accessible.');
-          if (isTerminalTask(snapshot)) entry.handle.agent.inbox.remove(message.id);
-          else snapshots.set(snapshot.id, snapshot);
+        try {
+          await this.recoverRetained(run, call);
+          await this.recoverPromotions(run, call);
+          const pendingByTask = new Map<string, { messages: UserMessage[]; ids: Set<string> }>();
+          for (const message of this.pending(run)) {
+            if (message.source.kind !== 'a2a') continue;
+            let group = pendingByTask.get(message.source.taskId);
+            if (!group) {
+              group = { messages: [], ids: new Set() };
+              pendingByTask.set(message.source.taskId, group);
+            }
+            group.messages.push(message);
+            group.ids.add(Message.fromJSON(JSON.parse(message.source.message)).messageId);
+          }
+          const snapshots = new Map<string, Task>();
+          for (const [taskId, group] of pendingByTask) {
+            const snapshot = await this.store.load(taskId, call);
+            if (!snapshot || snapshot.contextId !== contextId)
+              throw new Error('Queued A2A task is not accessible.');
+            if (isTerminalTask(snapshot)) {
+              for (const message of group.messages) entry.handle.agent.inbox.remove(message.id);
+            } else {
+              snapshots.set(snapshot.id, snapshot);
+            }
+          }
+          await this.flush(entry.handle.agent.session);
+          this.assertLiveEntry(run);
+          const events = entry.handle.agent.session.snapshotEvents();
+          const committed = snapshots.size
+            ? this.committedInputs(run, new Set(snapshots.keys()), events)
+            : new Map<string, Message[]>();
+          run.canceledMessages = this.canceledMessageIds(events);
+          for (const snapshot of snapshots.values()) {
+            this.assertLiveEntry(run);
+            await this.restoreTask(
+              run,
+              snapshot,
+              call,
+              committed.get(snapshot.id) ?? [],
+              pendingByTask.get(snapshot.id)?.ids ?? new Set(),
+            );
+          }
+          this.assertLiveEntry(run);
+          run.retained = structuredClone({
+            'next-step': [...entry.handle.agent.inbox.nextStep],
+            'next-turn': [...entry.handle.agent.inbox.nextTurn],
+          });
+          this.contexts.set(contextId, run);
+          this.observe('resolved', run);
+          for (const message of this.pending(run)) this.observeInput('restored', run, message);
+          return run;
+        } catch (error) {
+          for (const task of run.tasks.values()) {
+            task.controller.abort();
+            task.finish();
+          }
+          throw error;
         }
-        await this.flush(entry.handle.agent.session);
-        const committed = snapshots.size
-          ? this.committedInputs(run, new Set(snapshots.keys()))
-          : new Map<string, Message[]>();
-        for (const snapshot of snapshots.values())
-          this.restoreTask(run, snapshot, call, committed.get(snapshot.id) ?? []);
-        run.retained = structuredClone({
-          'next-step': [...entry.handle.agent.inbox.nextStep],
-          'next-turn': [...entry.handle.agent.inbox.nextTurn],
-        });
-        this.contexts.set(contextId, run);
-        this.observe('resolved', run);
-        for (const message of this.pending(run)) this.observeInput('restored', run, message);
-        return run;
       })().finally(() => this.resolving.delete(contextId));
       this.resolving.set(contextId, creating);
     }
@@ -1216,6 +1306,8 @@ export class NativeInbox implements A2aInbox {
   }
 
   private async flush(session: Session): Promise<void> {
+    const run = this.contexts.get(session.id);
+    if (run?.pendingRequeue) await run.pendingRequeue;
     // Core teardown closes handles concurrently; the service-wide barrier drains only live writers.
     if (this.stopping && this.persistence) return this.persistence.flush();
     const sessions = this.ctx.get('sessions');
@@ -1231,32 +1323,263 @@ export class NativeInbox implements A2aInbox {
     return [...run.entry.handle.agent.inbox.nextStep, ...run.entry.handle.agent.inbox.nextTurn];
   }
 
+  private wakeAgent(agent: Agent, preferred?: InboxTarget): void {
+    const candidates: InboxTarget[] =
+      preferred === 'next-step' ? ['next-step', 'next-turn'] : ['next-turn', 'next-step'];
+    const queueOf = (target: InboxTarget) =>
+      target === 'next-turn' ? agent.inbox.nextTurn : agent.inbox.nextStep;
+    // Prefer a queue whose tail is owned by A2A so we never touch another producer's input
+    // when an A2A wake token is available.
+    const target =
+      candidates.find((candidate) => queueOf(candidate).at(-1)?.source.kind === 'a2a') ??
+      candidates.find((candidate) => queueOf(candidate).length > 0);
+    if (!target) return;
+    const items = queueOf(target);
+    const index = items.length - 1;
+    const input = items[index];
+    if (!input) return;
+    // Agent.send is the public wake seam on DSH 0.3.x; record outcome:'canceled' directly
+    // on the session splice so DSH neither records a synthetic claim in state.claim.pending
+    // nor emits agent/inbox/discarded for an unrelated tail before reinserting it.
+    agent.session.append('agent/inbox/spliced', {
+      target,
+      start: index,
+      removedCount: 1,
+      inserted: [],
+      outcome: 'canceled',
+    });
+    try {
+      agent.send(input, target, true);
+    } catch (error) {
+      const stillPending =
+        agent.inbox.nextStep.some((item) => item.id === input.id) ||
+        agent.inbox.nextTurn.some((item) => item.id === input.id);
+      if (!stillPending) {
+        agent.session.append('agent/inbox/spliced', {
+          target,
+          start: Math.min(index, queueOf(target).length),
+          removedCount: 0,
+          inserted: [input],
+        });
+      }
+      throw error;
+    }
+  }
+
+  private emitMessageAdmitted(
+    run: ContextRun,
+    taskId: string,
+    a2aMessageId: string,
+    dshMessageId: string,
+    requestHeaders: unknown,
+  ): void {
+    void this.ctx
+      .parallel('a2a/message-admitted', {
+        contextId: run.entry.sessionId,
+        taskId,
+        a2aMessageId,
+        dshMessageId,
+        requestHeaders,
+      })
+      .catch((error: unknown) =>
+        console.error('[dsh-a2a] message-admitted listener failed:', error),
+      );
+  }
+
+  private async raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+    let onAbort!: () => void;
+    try {
+      const value = await Promise.race([
+        promise,
+        new Promise<never>((_resolve, reject) => {
+          onAbort = () => reject(signal.reason);
+          signal.addEventListener('abort', onAbort, { once: true });
+          if (signal.aborted) onAbort();
+        }),
+      ]);
+      signal.throwIfAborted();
+      return value;
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+    }
+  }
+
+  private async confirmAdmission(
+    run: ContextRun,
+    entry: UnconfirmedAdmission,
+    accepted?: () => void,
+  ): Promise<void> {
+    if (entry.inFlight) {
+      await entry.inFlight;
+      return;
+    }
+    const verify = this.flush(run.entry.handle.agent.session).then(() => {
+      run.unconfirmedAdmissions.delete(entry.a2aMessageId);
+      if (run.canceledMessages.has(entry.a2aMessageId))
+        throw new RequestMalformedError('Message was canceled and cannot be retried.');
+      const task = run.tasks.get(entry.taskId);
+      if (!task || task.settled || task.discardInput || run.discardInput) return;
+      accepted?.();
+      if (
+        entry.wakeup &&
+        !run.paused &&
+        !this.stopping &&
+        this.pending(run).some((pending) => pending.id === entry.dshMessageId)
+      ) {
+        try {
+          this.wakeAgent(run.entry.handle.agent, entry.target);
+        } catch (error) {
+          run.unconfirmedAdmissions.set(entry.a2aMessageId, entry);
+          throw error;
+        }
+      }
+      this.emitMessageAdmitted(
+        run,
+        entry.taskId,
+        entry.a2aMessageId,
+        entry.dshMessageId,
+        entry.headers,
+      );
+    });
+    entry.inFlight = verify;
+    try {
+      await verify;
+    } catch (error) {
+      if (entry.inFlight === verify) entry.inFlight = undefined;
+      throw error;
+    }
+  }
+
   /**
    * The task that already owns this client message ID in its context, so a
    * retry follows that task instead of creating a duplicate failed task.
    */
-  async retriedTask(message: Message, context: ServerCallContext): Promise<string | undefined> {
-    const contextId =
-      message.contextId ||
-      (message.taskId ? (await this.store.load(message.taskId, context))?.contextId : undefined);
+  async retriedTask(
+    message: Message,
+    context: ServerCallContext,
+    onReserve?: (release: () => void) => void,
+  ): Promise<string | undefined> {
+    const initialTask =
+      !message.contextId && message.taskId
+        ? await this.store.load(message.taskId, context)
+        : undefined;
+    const contextId = message.contextId || initialTask?.contextId;
     if (!message.messageId || !contextId) return undefined;
-    let run: ContextRun;
-    try {
-      run = await this.context(contextId, context);
-    } catch {
-      return undefined; // execute reports the same failure on the request's own task
-    }
-    const owner = this.messageOwner(run, message.messageId);
-    if (!owner) return undefined;
-    const parts = (item: Message) => JSON.stringify(item.parts.map((part) => Part.toJSON(part)));
-    if (parts(owner.message) !== parts(message))
-      throw new RequestMalformedError(
-        'messageId is already used by a different message in this context.',
+    const run = await this.context(contextId, context);
+    const isCanceledOwner = (taskId: string | undefined) => {
+      const owned = taskId ? run.tasks.get(taskId) : undefined;
+      return (
+        run.canceledMessages.has(message.messageId) ||
+        Boolean(owned?.discardInput) ||
+        owned?.task.status?.state === TaskState.TASK_STATE_CANCELED
       );
+    };
+    const awaitInFlight = async (entry: InFlightAdmission): Promise<string | undefined> => {
+      this.assertMatchingParts(entry.message, message);
+      let resolvedTaskId: string | undefined;
+      try {
+        resolvedTaskId = await entry.done;
+      } catch (error) {
+        if (isCanceledOwner(entry.taskId))
+          throw new RequestMalformedError('Message was canceled and cannot be retried.');
+        throw error;
+      }
+      if (isCanceledOwner(resolvedTaskId ?? entry.taskId))
+        throw new RequestMalformedError('Message was canceled and cannot be retried.');
+      return resolvedTaskId;
+    };
+    let yielded = false;
+    const inFlight = run.inFlightAdmissions.get(message.messageId);
+    if (inFlight) {
+      yielded = true;
+      const resolved = await awaitInFlight(inFlight);
+      if (resolved) return resolved;
+    }
+    const resolveTerminalOwner = async (taskId: string) => {
+      yielded = true;
+      const snapshot =
+        initialTask && initialTask.id === taskId && isTerminalTask(initialTask)
+          ? initialTask
+          : await this.store.load(taskId, context);
+      if (!snapshot || snapshot.contextId !== contextId) return undefined;
+      const entry = snapshot.history.find((item) => item.messageId === message.messageId);
+      if (!entry) return undefined;
+      if (snapshot.status?.state === TaskState.TASK_STATE_CANCELED)
+        throw new RequestMalformedError('Message was canceled and cannot be retried.');
+      if (snapshot.status?.state === TaskState.TASK_STATE_FAILED)
+        return { taskId: snapshot.id, message: entry };
+      return undefined;
+    };
+    let owner = this.messageOwner(run, message.messageId);
+    let resolvedFailed = false;
+    const checkedSpliceTaskId = owner?.fromSplice ? owner.taskId : undefined;
+    if (owner?.fromSplice) {
+      owner = await resolveTerminalOwner(owner.taskId);
+      resolvedFailed = Boolean(owner);
+    }
+    if (!owner && message.taskId && message.taskId !== checkedSpliceTaskId) {
+      const skipFreshNonterminal =
+        !checkedSpliceTaskId &&
+        initialTask?.id === message.taskId &&
+        !isTerminalTask(initialTask) &&
+        !initialTask.history.some((item) => item.messageId === message.messageId);
+      if (!skipFreshNonterminal) {
+        owner = await resolveTerminalOwner(message.taskId);
+        resolvedFailed = Boolean(owner);
+      }
+    }
+    if (!owner) {
+      const raced = run.inFlightAdmissions.get(message.messageId);
+      if (raced) return awaitInFlight(raced);
+      if (yielded) owner = this.liveMessageOwner(run, message.messageId);
+    }
+    if (!resolvedFailed && isCanceledOwner(owner?.taskId))
+      throw new RequestMalformedError('Message was canceled and cannot be retried.');
+    if (!owner) {
+      if (onReserve) {
+        let resolveDone!: (value: Promise<string | undefined> | string | undefined) => void;
+        let finalized = false;
+        const entry: InFlightAdmission = {
+          context,
+          message,
+          done: new Promise<string | undefined>((resolve) => {
+            resolveDone = resolve;
+          }),
+          attach: (taskId, commit) => {
+            if (finalized) return;
+            finalized = true;
+            entry.taskId = taskId;
+            resolveDone(commit.then(() => taskId));
+          },
+          abort: () => {
+            if (finalized) return;
+            finalized = true;
+            if (run.inFlightAdmissions.get(message.messageId) === entry)
+              run.inFlightAdmissions.delete(message.messageId);
+            resolveDone(undefined);
+          },
+        };
+        run.inFlightAdmissions.set(message.messageId, entry);
+        entry.done.catch(() => {});
+        onReserve(() => entry.abort?.());
+      }
+      return undefined;
+    }
+    this.assertMatchingParts(owner.message, message);
+    const unconfirmed = run.unconfirmedAdmissions.get(message.messageId);
+    if (unconfirmed) await this.confirmAdmission(run, unconfirmed);
     return owner.taskId;
   }
 
-  private messageOwner(
+  private assertMatchingParts(existing: Message, incoming: Message): void {
+    const key = (item: Message) => JSON.stringify(item.parts.map((part) => Part.toJSON(part)));
+    if (key(existing) !== key(incoming))
+      throw new RequestMalformedError(
+        'messageId is already used by a different message in this context.',
+      );
+  }
+
+  private liveMessageOwner(
     run: ContextRun,
     messageId: string,
   ): { taskId: string; message: Message } | undefined {
@@ -1264,26 +1587,46 @@ export class NativeInbox implements A2aInbox {
       const message = owned.task.history.find((item) => item.messageId === messageId);
       if (message) return { taskId: owned.task.id, message };
     }
+    return undefined;
+  }
+
+  private messageOwner(
+    run: ContextRun,
+    messageId: string,
+  ): { taskId: string; message: Message; fromSplice?: boolean } | undefined {
+    const live = this.liveMessageOwner(run, messageId);
+    if (live) return live;
     // Settled tasks are not resident after a restart; their input persists in the session.
     const encoded = JSON.stringify(messageId);
-    const sources = [
-      ...this.pending(run).map((item) => item.source),
-      ...run.entry.handle.agent.session
-        .snapshotEvents()
-        .flatMap((event) => (event.type === 'user/message' ? [event.data.source] : [])),
-    ];
-    for (const source of sources) {
-      if (source?.kind !== 'a2a' || !source.message.includes(encoded)) continue;
+    const matchSource = (source: UserMessage['source'] | undefined) => {
+      if (source?.kind !== 'a2a' || !source.message.includes(encoded)) return undefined;
       const message = Message.fromJSON(JSON.parse(source.message));
-      if (message.messageId === messageId) return { taskId: source.taskId, message };
+      return message.messageId === messageId ? { taskId: source.taskId, message } : undefined;
+    };
+    for (const item of this.pending(run)) {
+      const matched = matchSource(item.source);
+      if (matched) return matched;
     }
-    return undefined;
+    let splicedFallback: { taskId: string; message: Message; fromSplice: true } | undefined;
+    for (const event of run.entry.handle.agent.session.snapshotEvents()) {
+      if (event.type === 'user/message') {
+        const matched = matchSource(event.data.source);
+        if (matched) return matched;
+      } else if (event.type === 'agent/inbox/spliced') {
+        for (const inserted of event.data.inserted) {
+          const matched = matchSource(inserted.source);
+          if (matched) splicedFallback = { ...matched, fromSplice: true };
+        }
+      }
+    }
+    return splicedFallback;
   }
 
   private task(task: Task, bus: ExecutionEventBus, context: ServerCallContext): TaskRun {
     let complete!: () => void;
     let finished = false;
     const selectedAt = new Map<string, number>();
+    const deferredSelected = new Map<string, { selectedAt: number; turn?: number }>();
     const done = new Promise<void>((resolve) => {
       complete = resolve;
     });
@@ -1294,6 +1637,7 @@ export class NativeInbox implements A2aInbox {
       const run = this.contexts.get(task.contextId);
       if (phase && run) this.observe(phase, run, { taskId: task.id });
       selectedAt.clear();
+      deferredSelected.clear();
       complete();
     };
     return {
@@ -1305,6 +1649,8 @@ export class NativeInbox implements A2aInbox {
       settled: false,
       headers: new Map(),
       selectedAt,
+      deferredSelected,
+      claimedInputs: new Map(),
       controller: new AbortController(),
       pendingRequests: 0,
       context: new ServerCallContext({ tenant: context.tenant, user: context.user }),
@@ -1351,7 +1697,7 @@ export class NativeInbox implements A2aInbox {
       return;
     const run = await this.context(snapshot.contextId, context);
     let task = run.tasks.get(snapshot.id);
-    if (!task) task = this.restoreTask(run, snapshot, context);
+    if (!task) task = await this.restoreTask(run, snapshot, context);
     task.pendingRequests++;
     try {
       await this.admit(run, task, message, context, controls.target, controls.wakeup);
@@ -1378,7 +1724,7 @@ export class NativeInbox implements A2aInbox {
     const snapshot = await this.store.load(taskId, context);
     if (!snapshot || isTerminalTask(snapshot)) return;
     const run = await this.context(snapshot.contextId, context);
-    const task = run.tasks.get(taskId) ?? this.restoreTask(run, snapshot, context);
+    const task = run.tasks.get(taskId) ?? (await this.restoreTask(run, snapshot, context));
     if (task.settled) {
       await task.done;
       await this.checkpoint(structuredClone(task.task), task.context);
@@ -1405,13 +1751,23 @@ export class NativeInbox implements A2aInbox {
     accepted?: () => void,
   ) {
     if (run.paused) throw new Error('Inbox is paused.');
+    if (run.canceledMessages.has(a2aMessage.messageId))
+      throw new Error('Message was canceled and cannot be retried.');
     if (target === 'next-step' && run.active !== task)
       throw new Error('Steering must address an active task.');
-    const duplicate = () =>
-      [...run.tasks.values()].some((owned) =>
-        owned.task.history.some((message) => message.messageId === a2aMessage.messageId),
-      );
-    if (duplicate()) throw new Error('This message is already queued.');
+    const duplicate = () => Boolean(this.liveMessageOwner(run, a2aMessage.messageId));
+    const existingInFlight = run.inFlightAdmissions.get(a2aMessage.messageId);
+    const ownedReservation =
+      existingInFlight?.attach && existingInFlight.context === context
+        ? existingInFlight
+        : undefined;
+    const conflict =
+      this.liveMessageOwner(run, a2aMessage.messageId) ??
+      (ownedReservation ? undefined : existingInFlight);
+    if (conflict) {
+      this.assertMatchingParts(conflict.message, a2aMessage);
+      throw new Error('This message is already queued.');
+    }
     const abort = new AbortController();
     run.admissions.add(abort);
     const onTaskAbort = () => abort.abort();
@@ -1528,29 +1884,33 @@ export class NativeInbox implements A2aInbox {
         // reject the caller, but must not strand history without its native input.
         task.task.history = acceptedHistory;
         task.headers.set(message.id, headers);
-        accepted?.();
         if (this.stopping && run.entry.borrowed) {
           if (this.retainPending && !task.discardInput && !run.discardInput)
             run.retained[target].push(structuredClone(message));
           return;
         }
-        run.entry.handle.agent.send(message, target, wakeup);
+        // Enqueue without waking an idle driver before durability completes so
+        // fast turn completion cannot mask a failing flush or precede submitted ACK.
+        run.entry.handle.agent.send(message, target, false);
         // Explicit discard markers survive cancel/clear state resets. Disposal
         // and retain-pending shutdown deliberately leave them unset.
-        if (task.discardInput || run.discardInput) run.entry.handle.agent.inbox.remove(message.id);
+        if (task.discardInput || run.discardInput) {
+          if (task.discardInput) run.canceledMessages.add(a2aMessage.messageId);
+          run.entry.handle.agent.inbox.remove(message.id);
+          await this.flush(run.entry.handle.agent.session);
+          return;
+        }
         this.observeInput('admitted', run, message);
-        await this.flush(run.entry.handle.agent.session);
-        void this.ctx
-          .parallel('a2a/message-admitted', {
-            contextId: run.entry.sessionId,
-            taskId: task.task.id,
-            a2aMessageId: a2aMessage.messageId,
-            dshMessageId: message.id,
-            requestHeaders: headers,
-          })
-          .catch((error: unknown) =>
-            console.error('[dsh-a2a] message-admitted listener failed:', error),
-          );
+        const unconfirmed: UnconfirmedAdmission = {
+          taskId: task.task.id,
+          a2aMessageId: a2aMessage.messageId,
+          dshMessageId: message.id,
+          target,
+          wakeup,
+          headers,
+        };
+        run.unconfirmedAdmissions.set(a2aMessage.messageId, unconfirmed);
+        await this.confirmAdmission(run, unconfirmed, accepted);
       };
       if (coordinator?.coordinate) {
         return coordinator.coordinate(
@@ -1589,7 +1949,28 @@ export class NativeInbox implements A2aInbox {
       throw error;
     });
     run.commits.add(commit);
-    void commit.finally(() => run.commits.delete(commit)).catch(() => {});
+    let inFlight: InFlightAdmission | undefined;
+    if (ownedReservation?.attach) {
+      inFlight = ownedReservation;
+      ownedReservation.attach(task.task.id, commit);
+      ownedReservation.attach = undefined;
+    } else if (!run.inFlightAdmissions.has(a2aMessage.messageId)) {
+      inFlight = {
+        taskId: task.task.id,
+        context,
+        message: a2aMessage,
+        done: commit.then(() => task.task.id),
+      };
+      inFlight.done.catch(() => {});
+      run.inFlightAdmissions.set(a2aMessage.messageId, inFlight);
+    }
+    void commit
+      .finally(() => {
+        run.commits.delete(commit);
+        if (inFlight && run.inFlightAdmissions.get(a2aMessage.messageId) === inFlight)
+          run.inFlightAdmissions.delete(a2aMessage.messageId);
+      })
+      .catch(() => {});
     run.admissionTail = admitted.catch(() => {});
     try {
       await admitted;
@@ -1602,8 +1983,10 @@ export class NativeInbox implements A2aInbox {
 
   async execute(request: RequestContext, bus: ExecutionEventBus): Promise<void> {
     const { userMessage, taskId, contextId, context } = request;
+    let run: ContextRun | undefined;
     let task: TaskRun | undefined;
     let ownsTask = false;
+    let durablyAdmitted = false;
     const snapshotTask = () => {
       if (!task) return;
       if (task.bus !== bus) flushStreamUpdates(task.bus);
@@ -1611,7 +1994,7 @@ export class NativeInbox implements A2aInbox {
     };
     try {
       const controls = this.controls(userMessage);
-      const run = await this.context(contextId, context);
+      run = await this.context(contextId, context);
       task = run.tasks.get(taskId);
       if (!task) {
         task = this.task(
@@ -1634,16 +2017,12 @@ export class NativeInbox implements A2aInbox {
         ownsTask = true;
       }
       const preadmitted = this.preadmitted.get(context)?.delete(userMessage.messageId);
+      durablyAdmitted = Boolean(preadmitted);
       if (!preadmitted)
-        await this.admit(
-          run,
-          task,
-          userMessage,
-          context,
-          controls.target,
-          controls.wakeup,
-          snapshotTask,
-        );
+        await this.admit(run, task, userMessage, context, controls.target, controls.wakeup, () => {
+          durablyAdmitted = true;
+          snapshotTask();
+        });
       else {
         task.pendingRequests--;
         snapshotTask();
@@ -1652,9 +2031,38 @@ export class NativeInbox implements A2aInbox {
       await task.done;
       if (task.bus !== bus && task.final) bus.publish(task.final);
     } catch (error) {
-      if (task?.settled || (this.stopping && this.retainPending)) return;
-      if (task && !ownsTask) {
+      if (this.stopping && this.retainPending) return;
+      if (task?.cancellation) {
+        await task.done;
+        if (task.bus !== bus && task.final) bus.publish(task.final);
+        return;
+      }
+      if (task?.settled && task.task.status?.state === TaskState.TASK_STATE_CANCELED) {
+        if (task.bus !== bus && task.final) bus.publish(task.final);
+        return;
+      }
+      if (durablyAdmitted && task?.settled) return;
+      if (durablyAdmitted && task && !ownsTask) {
         snapshotTask();
+        return;
+      }
+      const pending = run?.unconfirmedAdmissions.get(userMessage.messageId);
+      if (durablyAdmitted && task && run && pending) {
+        try {
+          await this.confirmAdmission(run, pending);
+          this.settle(run, task);
+          await task.done;
+        } catch (retryError) {
+          console.error('[dsh-a2a] bounded wake recovery failed:', retryError);
+          if (this.server && task.bus === bus) {
+            const detachedBus = coalesceStreamUpdates(
+              this.server.restoreTask(structuredClone(task.task), task.context),
+              this.streamUpdateIntervalMs,
+            );
+            task.bus = detachedBus;
+            void task.done.finally(() => detachedBus.finished());
+          }
+        }
         return;
       }
       const text = error instanceof Error ? error.message : String(error);
@@ -1671,7 +2079,7 @@ export class NativeInbox implements A2aInbox {
         metadata: undefined,
       };
       bus.publish(AgentEvent.task(snapshot));
-      if (task) {
+      if (task && !task.settled) {
         this.fail(task, contextId, error);
         await task.done;
       } else bus.publish(terminalStatusUpdate(taskId, contextId, 'failed', text));
@@ -1680,9 +2088,13 @@ export class NativeInbox implements A2aInbox {
     }
   }
 
-  private committedInputs(run: ContextRun, taskIds: ReadonlySet<string>): Map<string, Message[]> {
+  private committedInputs(
+    run: ContextRun,
+    taskIds: ReadonlySet<string>,
+    events = run.entry.handle.agent.session.snapshotEvents(),
+  ): Map<string, Message[]> {
     const inputs = new Map<string, Message[]>();
-    for (const event of run.entry.handle.agent.session.snapshotEvents()) {
+    for (const event of events) {
       if (event.type !== 'user/message' || event.data.source.kind !== 'a2a') continue;
       const source = event.data.source;
       if (!taskIds.has(source.taskId)) continue;
@@ -1693,35 +2105,85 @@ export class NativeInbox implements A2aInbox {
     return inputs;
   }
 
+  private canceledMessageIds(events: readonly SessionEvent[]): Set<string> {
+    const lists: Record<InboxTarget, UserMessage[]> = { 'next-step': [], 'next-turn': [] };
+    const canceled = new Set<string>();
+    for (const event of events) {
+      if (event.type !== 'agent/inbox/spliced') continue;
+      const { target, start, removedCount = 0, inserted, outcome } = event.data;
+      const removed = lists[target].splice(start, removedCount, ...inserted);
+      if (outcome === 'canceled') {
+        for (const item of removed) {
+          if (item.source.kind !== 'a2a') continue;
+          canceled.add(Message.fromJSON(JSON.parse(item.source.message)).messageId);
+        }
+      }
+      if (!canceled.size) continue;
+      for (const item of inserted) {
+        if (item.source.kind !== 'a2a') continue;
+        canceled.delete(Message.fromJSON(JSON.parse(item.source.message)).messageId);
+      }
+    }
+    return canceled;
+  }
+
   private restoreTask(
     run: ContextRun,
     snapshot: Task,
     context: ServerCallContext,
-    committed = this.committedInputs(run, new Set([snapshot.id])).get(snapshot.id) ?? [],
-  ): TaskRun {
-    for (const message of committed) commitInboxInput(snapshot.history, message);
-
-    if (!this.server) throw new Error('A2A task recovery requires the running server.');
-    const bus = coalesceStreamUpdates(
-      this.server.restoreTask(snapshot, context),
-      this.streamUpdateIntervalMs,
-    );
-    const restored = this.task(snapshot, bus, context);
-    run.tasks.set(snapshot.id, restored);
-    void restored.done.finally(() => bus.finished());
-    bus.publish(AgentEvent.task(snapshot));
-    if (
-      snapshot.status?.state !== TaskState.TASK_STATE_INPUT_REQUIRED &&
-      !this.pending(run).some(
-        (message) => message.source.kind === 'a2a' && message.source.taskId === snapshot.id,
-      )
-    )
-      this.fail(
-        restored,
-        snapshot.contextId,
-        new Error('Task execution was interrupted; DSH has no pending input to resume.'),
+    committed?: Message[],
+    pendingIds?: ReadonlySet<string>,
+  ): Promise<TaskRun> {
+    const existing = run.tasks.get(snapshot.id);
+    if (existing) return Promise.resolve(existing);
+    const inFlight = run.restoring.get(snapshot.id);
+    if (inFlight) return inFlight;
+    const restoring = (async () => {
+      const committedMessages =
+        committed ?? this.committedInputs(run, new Set([snapshot.id])).get(snapshot.id) ?? [];
+      for (const message of committedMessages) commitInboxInput(snapshot.history, message);
+      let taskPendingIds = pendingIds;
+      if (!taskPendingIds) {
+        const localPending = new Set<string>();
+        for (const item of this.pending(run)) {
+          if (item.source.kind === 'a2a' && item.source.taskId === snapshot.id) {
+            localPending.add(Message.fromJSON(JSON.parse(item.source.message)).messageId);
+          }
+        }
+        taskPendingIds = localPending;
+      }
+      const before = snapshot.history.length;
+      snapshot.history = snapshot.history.filter(
+        (item) => !isInboxInputPending(item) || taskPendingIds.has(item.messageId),
       );
-    return restored;
+      if (snapshot.history.length !== before) {
+        await this.checkpoint(structuredClone(snapshot), context);
+      }
+      this.assertLiveEntry(run);
+
+      const raced = run.tasks.get(snapshot.id);
+      if (raced) return raced;
+      if (!this.server) throw new Error('A2A task recovery requires the running server.');
+      const bus = coalesceStreamUpdates(
+        this.server.restoreTask(snapshot, context),
+        this.streamUpdateIntervalMs,
+      );
+      const restored = this.task(snapshot, bus, context);
+      run.tasks.set(snapshot.id, restored);
+      void restored.done.finally(() => bus.finished());
+      bus.publish(AgentEvent.task(snapshot));
+      if (snapshot.status?.state !== TaskState.TASK_STATE_INPUT_REQUIRED && !taskPendingIds.size)
+        this.fail(
+          restored,
+          snapshot.contextId,
+          new Error('Task execution was interrupted; DSH has no pending input to resume.'),
+        );
+      return restored;
+    })().finally(() => {
+      if (run.restoring.get(snapshot.id) === restoring) run.restoring.delete(snapshot.id);
+    });
+    run.restoring.set(snapshot.id, restoring);
+    return restoring;
   }
 
   private select(run: ContextRun, task: TaskRun) {
@@ -1784,22 +2246,11 @@ export class NativeInbox implements A2aInbox {
       const message = detail.messages[index]!;
       if (message.source.kind !== 'a2a' || !message.source.promotionId) continue;
       const promotion = run.promotions.get(message.id);
-      if (promotion) {
-        let onAbort!: () => void;
-        try {
-          await Promise.race([
-            promotion.catch(() => {}),
-            new Promise<never>((_resolve, reject) => {
-              onAbort = () => reject(detail.signal.reason);
-              detail.signal.addEventListener('abort', onAbort, { once: true });
-              if (detail.signal.aborted) onAbort();
-            }),
-          ]);
-          detail.signal.throwIfAborted();
-        } finally {
-          detail.signal.removeEventListener('abort', onAbort);
-        }
-      }
+      if (promotion)
+        await this.raceAbort(
+          promotion.catch(() => {}),
+          detail.signal,
+        );
       if (run.rolledBack.delete(message.source.promotionId)) detail.messages.splice(index, 1);
     }
     // Restarted steering and an ordinary queued turn may be claimed together by the core.
@@ -1807,18 +2258,31 @@ export class NativeInbox implements A2aInbox {
     const owner = detail.messages.find((message) => message.source.kind === 'a2a');
     if (owner?.source.kind === 'a2a') {
       const taskId = owner.source.taskId;
-      const deferred = detail.messages.filter(
-        (message) => message.source.kind === 'a2a' && message.source.taskId !== taskId,
-      );
-      for (const message of deferred.slice().reverse()) {
-        detail.agent.inbox.prepend('next-turn', message);
-        if (message.source.kind === 'a2a') {
-          const task = run.tasks.get(message.source.taskId);
-          if (task) run.claimed.delete(task);
+      for (let index = detail.messages.length - 1; index >= 0; index--) {
+        const message = detail.messages[index]!;
+        if (message.source.kind !== 'a2a' || message.source.taskId === taskId) continue;
+        detail.messages.splice(index, 1);
+        const task = run.tasks.get(message.source.taskId);
+        if (task) {
+          run.claimed.delete(task);
+          task.deferredSelected.delete(message.id);
         }
+        if (task && !task.settled && !task.discardInput && !run.discardInput) {
+          // Keep the claimed record until prepend succeeds so a failed split stays recoverable.
+          task.claimedInputs.set(message.id, message);
+          try {
+            detail.agent.inbox.prepend('next-turn', message);
+          } catch (error) {
+            run.requeueOnTurnEnd = true;
+            throw error;
+          }
+        }
+        task?.claimedInputs.delete(message.id);
       }
-      for (let index = detail.messages.length - 1; index >= 0; index--)
-        if (deferred.includes(detail.messages[index]!)) detail.messages.splice(index, 1);
+    }
+    for (const message of detail.messages) {
+      const task = this.owner(run, message);
+      if (task) task.claimedInputs.set(message.id, message);
     }
     for (const message of detail.messages) {
       const task = this.owner(run, message);
@@ -1827,11 +2291,27 @@ export class NativeInbox implements A2aInbox {
         throw new Error('Queued input has no live A2A task; restore it before waking.');
       if (run.active && run.active !== task)
         throw new Error('A model step cannot consume inputs from different A2A tasks.');
+      const a2aMessage = this.protocolMessage(run, task, message);
+      if (message.source.kind === 'a2a' && run.unconfirmedAdmissions.size) {
+        const unconfirmed = run.unconfirmedAdmissions.get(a2aMessage.messageId);
+        if (unconfirmed) {
+          await this.raceAbort(this.confirmAdmission(run, unconfirmed), detail.signal);
+          if (
+            task.settled ||
+            task.discardInput ||
+            run.discardInput ||
+            run.canceledMessages.has(a2aMessage.messageId)
+          )
+            throw new Error('Queued input was canceled before preparation.');
+        }
+      }
       this.select(run, task);
-      task.claimedInputs = detail.messages.filter(
-        (candidate) => this.owner(run, candidate) === task,
-      );
-      const selectedAt = task.selectedAt.get(message.id) ?? Date.now();
+      const deferred = task.deferredSelected.get(message.id);
+      if (deferred) {
+        task.deferredSelected.delete(message.id);
+        this.observeInput('selected', run, message, deferred);
+      }
+      const selectedAt = deferred?.selectedAt ?? task.selectedAt.get(message.id) ?? Date.now();
       const timing = { selectedAt, turn: detail.turn, step: detail.step };
       try {
         await this.flush(detail.agent.session);
@@ -1839,7 +2319,7 @@ export class NativeInbox implements A2aInbox {
           agent: detail.agent,
           contextId: detail.agent.session.id,
           taskId: task.task.id,
-          a2aMessage: this.protocolMessage(run, task, message),
+          a2aMessage,
           dshMessageId: message.id,
           requestHeaders: task.headers.get(message.id),
           signal: detail.signal,
@@ -1871,35 +2351,51 @@ export class NativeInbox implements A2aInbox {
     if (!run) return false;
     if (event.type === 'turn/start') {
       run.claimed.clear();
+      run.pendingWakeIds = undefined;
       run.turnStart = event;
       return true;
     }
     const task = run.active;
     if (event.type === 'turn/end' && run.paused) {
       // Paused turns must never discard retained input, including a driver
-      // started accidentally before wake(). Requeue before any failure cleanup.
-      this.requeueClaimed(run);
+      // started accidentally before wake(). Defer requeue until publication exits.
+      this.scheduleRequeue(run);
       return true;
     }
     if (event.type === 'turn/end') {
-      if (!this.stopping && ['error', 'blocked', 'aborted'].includes(event.data.reason.kind))
-        for (const owner of run.claimed)
-          if (owner !== task && !owner.settled)
-            this.fail(
-              owner,
-              session.id,
-              new Error('Selected input was interrupted before its task step.'),
-            );
+      const canceledOwner =
+        event.data.reason.kind === 'aborted' &&
+        Boolean(task?.discardInput || task?.task.status?.state === TaskState.TASK_STATE_CANCELED);
+      for (const owner of run.claimed) {
+        if (canceledOwner && owner !== task && !owner.settled) continue;
+        owner.claimedInputs.clear();
+        if (
+          !canceledOwner &&
+          !this.stopping &&
+          ['error', 'blocked', 'aborted'].includes(event.data.reason.kind) &&
+          owner !== task &&
+          !owner.settled
+        )
+          this.fail(
+            owner,
+            session.id,
+            new Error('Selected input was interrupted before its task step.'),
+          );
+      }
       run.claimed.clear();
+      const needsRequeue = canceledOwner || Boolean(run.requeueOnTurnEnd);
+      run.requeueOnTurnEnd = false;
+      if (needsRequeue) this.scheduleRequeue(run);
     }
     if (!task) return true;
-    if (event.type === 'turn/end') task.claimedInputs = undefined;
+    if (event.type === 'turn/end') task.claimedInputs.clear();
     if (task.settled) {
       if (event.type === 'turn/end') run.active = undefined;
       return true;
     }
     try {
       if (event.type === 'user/message' && event.data.source.kind === 'a2a') {
+        task.claimedInputs.delete(event.data.id);
         // Commit on the task bus before subsequent assistant deltas, not on admission.
         const status = {
           state: TaskState.TASK_STATE_WORKING,
@@ -1974,7 +2470,12 @@ export class NativeInbox implements A2aInbox {
       );
     if (task.settled || this.stopping) return;
     if (terminal) {
-      this.discard(run, task.task.id);
+      this.discard(
+        run,
+        task.task.id,
+        task.final?.kind === 'statusUpdate' &&
+          task.final.data.status?.state === TaskState.TASK_STATE_CANCELED,
+      );
     } else if (
       !task.settlementReady ||
       task.pendingRequests ||
@@ -2044,10 +2545,15 @@ export class NativeInbox implements A2aInbox {
     });
   }
 
-  private discard(run: ContextRun, taskId: string): void {
-    for (const message of this.pending(run))
-      if (message.source.kind === 'a2a' && message.source.taskId === taskId)
-        run.entry.handle.agent.inbox.remove(message.id);
+  private discard(run: ContextRun, taskId: string, recordCanceled = false): void {
+    for (const [messageId, entry] of run.unconfirmedAdmissions) {
+      if (entry.taskId === taskId) run.unconfirmedAdmissions.delete(messageId);
+    }
+    for (const message of this.pending(run)) {
+      if (message.source.kind !== 'a2a' || message.source.taskId !== taskId) continue;
+      if (recordCanceled) this.recordCanceledMessage(run, message.source);
+      run.entry.handle.agent.inbox.remove(message.id);
+    }
   }
 
   async cancel(taskId: string): Promise<string | undefined> {
@@ -2077,7 +2583,14 @@ export class NativeInbox implements A2aInbox {
     const contextId = run.entry.sessionId;
     const taskId = task.task.id;
     task.discardInput = true;
-    this.discard(run, taskId);
+    this.discard(run, taskId, true);
+    if (task.claimedInputs.size) {
+      const committed = this.committedMessageIds(run);
+      for (const message of task.claimedInputs.values()) {
+        if (message.source.kind === 'a2a' && !committed.has(message.id))
+          this.recordCanceledMessage(run, message.source);
+      }
+    }
     task.controller.abort();
     task.settled = true;
     task.final = terminalStatusUpdate(taskId, contextId, 'canceled', 'Task canceled by request.');
@@ -2097,51 +2610,18 @@ export class NativeInbox implements A2aInbox {
     }
   }
 
-  private requeueClaimed(run: ContextRun): void {
-    const task = run.active;
-    if (!task?.claimedInputs) return;
-    const committed = new Set(
-      run.entry.handle.agent.session
-        .snapshotEvents()
-        .flatMap((event) => (event.type === 'user/message' ? [event.data.id] : [])),
-    );
-    for (const message of [...task.claimedInputs].reverse()) {
-      if (message.source.kind !== 'a2a' || committed.has(message.id)) continue;
-      if (!this.pending(run).some((pending) => pending.id === message.id))
-        run.entry.handle.agent.inbox.prepend(message.source.target, message);
+  private committedMessageIds(run: ContextRun): Set<string> {
+    const committed = new Set<string>();
+    for (const event of run.entry.handle.agent.session.snapshotEvents()) {
+      if (event.type === 'user/message') committed.add(event.data.id);
     }
-    task.claimedInputs = undefined;
+    return committed;
   }
 
-  async pause(contextId: string): Promise<void> {
-    const run = await this.context(contextId);
-    if (run.paused) return;
-    run.paused = true;
-    for (const admission of run.admissions) admission.abort();
-    run.entry.handle.agent.cancel({ kind: 'user' }, { keepInbox: true });
-    await run.entry.handle.agent.whenIdle();
-    this.requeueClaimed(run);
-  }
-
-  async wake(contextId: string, expectedIds?: ReadonlySet<string>): Promise<string[]> {
-    const run = await this.context(contextId);
-    const agent = run.entry.handle.agent;
-    const pending = this.pending(run);
-    if (expectedIds && !pending.some(({ id }) => expectedIds.has(id))) return [];
+  private finishWake(run: ContextRun, pending: readonly UserMessage[]): string[] {
     run.paused = false;
-    const target = agent.inbox.nextTurn.length ? 'next-turn' : 'next-step';
-    const items = target === 'next-turn' ? agent.inbox.nextTurn : agent.inbox.nextStep;
-    const input = items.at(-1);
-    if (input) {
-      // Agent.send is the public wake seam; reinsert only the tail, without canceling it.
-      agent.session.append('agent/inbox/spliced', {
-        target,
-        start: items.length - 1,
-        removedCount: 1,
-        inserted: [],
-      });
-      agent.send(input, target, true);
-    }
+    run.pendingWakeIds = undefined;
+    this.wakeAgent(run.entry.handle.agent);
     const taskIds = [
       ...new Set(
         pending.flatMap((input) => (input.source.kind === 'a2a' ? [input.source.taskId] : [])),
@@ -2151,11 +2631,134 @@ export class NativeInbox implements A2aInbox {
     return taskIds;
   }
 
+  private scheduleRequeue(run: ContextRun): void {
+    if (run.pendingRequeue) return;
+    const scheduled = Promise.resolve()
+      .then(() => {
+        if (this.contexts.get(run.entry.sessionId) !== run || this.stopping || run.discardInput)
+          return;
+        this.requeueClaimed(run);
+        const wakeIds = run.pendingWakeIds;
+        run.pendingWakeIds = undefined;
+        if (!wakeIds?.size || run.paused) return;
+        const pending = this.pending(run);
+        if (!pending.some(({ id }) => wakeIds.has(id))) return;
+        this.finishWake(run, pending);
+      })
+      .finally(() => {
+        if (run.pendingRequeue === scheduled) run.pendingRequeue = undefined;
+      });
+    scheduled.catch((error) => {
+      console.error('[dsh-a2a] failed to requeue claimed inputs:', error);
+    });
+    run.pendingRequeue = scheduled;
+  }
+
+  private requeueClaimed(run: ContextRun): void {
+    const claimedTasks: TaskRun[] = [];
+    const discardedIds = new Set<string>();
+    const canceledIds = new Set<string>();
+    for (const task of run.tasks.values()) {
+      if (task.claimedInputs.size) claimedTasks.push(task);
+      if (task.discardInput) {
+        discardedIds.add(task.task.id);
+        if (task.task.status?.state === TaskState.TASK_STATE_CANCELED)
+          canceledIds.add(task.task.id);
+      }
+    }
+    if (!claimedTasks.length && !discardedIds.size) return;
+    if (discardedIds.size) {
+      for (const [messageId, entry] of run.unconfirmedAdmissions) {
+        if (discardedIds.has(entry.taskId)) run.unconfirmedAdmissions.delete(messageId);
+      }
+    }
+    const queuedIds = new Set<string>();
+    for (const message of this.pending(run)) {
+      if (message.source.kind === 'a2a' && discardedIds.has(message.source.taskId)) {
+        if (canceledIds.has(message.source.taskId)) this.recordCanceledMessage(run, message.source);
+        run.entry.handle.agent.inbox.remove(message.id);
+        continue;
+      }
+      queuedIds.add(message.id);
+    }
+    if (!claimedTasks.length) return;
+    const committed = this.committedMessageIds(run);
+    for (const task of claimedTasks) {
+      if (task.settled || task.discardInput || run.discardInput) {
+        task.claimedInputs.clear();
+        continue;
+      }
+      for (const message of [...task.claimedInputs.values()].reverse()) {
+        if (
+          message.source.kind === 'a2a' &&
+          !committed.has(message.id) &&
+          !queuedIds.has(message.id)
+        ) {
+          run.entry.handle.agent.inbox.prepend(message.source.target, message);
+          queuedIds.add(message.id);
+        }
+        task.claimedInputs.delete(message.id);
+      }
+    }
+  }
+
+  async pause(contextId: string): Promise<void> {
+    const run = await this.context(contextId);
+    if (run.paused) return;
+    run.paused = true;
+    run.pendingWakeIds = undefined;
+    for (const admission of run.admissions) admission.abort();
+    run.entry.handle.agent.cancel({ kind: 'user' }, { keepInbox: true });
+    await run.entry.handle.agent.whenIdle();
+    if (run.pendingRequeue) await run.pendingRequeue;
+    this.requeueClaimed(run);
+  }
+
+  async wake(contextId: string, expectedIds?: ReadonlySet<string>): Promise<string[]> {
+    const run = await this.context(contextId);
+    if (run.pendingRequeue) await run.pendingRequeue;
+    if (
+      run.entry.handle.agent.status === 'idle' &&
+      !run.active &&
+      !run.discardInput &&
+      !this.stopping
+    )
+      this.requeueClaimed(run);
+    const pending = this.pending(run);
+    const cancelingActive = Boolean(
+      run.active &&
+        (run.active.discardInput ||
+          run.active.task.status?.state === TaskState.TASK_STATE_CANCELED),
+    );
+    if (
+      cancelingActive &&
+      (!pending.length || (expectedIds && !pending.some(({ id }) => expectedIds.has(id))))
+    ) {
+      const matchedIds: string[] = [];
+      for (const task of run.tasks.values()) {
+        if (task.settled || task.discardInput || !task.claimedInputs.size) continue;
+        for (const id of task.claimedInputs.keys()) {
+          if (!expectedIds || expectedIds.has(id)) matchedIds.push(id);
+        }
+      }
+      if (matchedIds.length) {
+        run.paused = false;
+        const wakeIds = run.pendingWakeIds ?? new Set<string>();
+        for (const id of matchedIds) wakeIds.add(id);
+        run.pendingWakeIds = wakeIds;
+      }
+      return [];
+    }
+    if (expectedIds && !pending.some(({ id }) => expectedIds.has(id))) return [];
+    return this.finishWake(run, pending);
+  }
+
   async clear(contextId: string) {
     await this.resolving.get(contextId);
     const run = this.contexts.get(contextId);
     if (!run) return;
     run.discardInput = true;
+    run.pendingWakeIds = undefined;
     const taskIds = [
       ...new Set(
         [...run.tasks.values()]
@@ -2169,6 +2772,9 @@ export class NativeInbox implements A2aInbox {
       ),
     ];
     for (const admission of run.admissions) admission.abort();
+    run.unconfirmedAdmissions.clear();
+    run.inFlightAdmissions.clear();
+    run.canceledMessages.clear();
     run.retained = { 'next-step': [], 'next-turn': [] };
     run.entry.handle.agent.inbox.clear();
     run.entry.handle.agent.cancel({ kind: 'user' });
@@ -2194,6 +2800,7 @@ export class NativeInbox implements A2aInbox {
     for (const task of run.tasks.values()) {
       if (!task.settled) {
         const final = terminalStatusUpdate(task.task.id, session.id, 'canceled', 'Agent disposed.');
+        task.final = final;
         if (final.kind === 'statusUpdate') task.task.status = final.data.status;
         task.bus.publish(final);
       }
@@ -2273,13 +2880,7 @@ export class NativeInbox implements A2aInbox {
           failures.push(error);
         } finally {
           const targets: InboxTarget[] = ['next-step', 'next-turn'];
-          const committed = this.retainPending
-            ? new Set(
-                run.entry.handle.agent.session
-                  .snapshotEvents()
-                  .flatMap((event) => (event.type === 'user/message' ? [event.data.id] : [])),
-              )
-            : new Set<string>();
+          const committed = this.retainPending ? this.committedMessageIds(run) : new Set<string>();
           const retainedByTask = new Map<
             string,
             Array<{ message: UserMessage; target: InboxTarget; position: number }>

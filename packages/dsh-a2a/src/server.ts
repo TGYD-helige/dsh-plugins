@@ -209,15 +209,22 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
       run: <T>(work: () => T): T => admissionReply.run(state, work),
     };
   }
-  const taskBuses = new Map<
-    string,
-    {
-      broadcast: DefaultExecutionEventBus;
-      requests: Set<DefaultExecutionEventBus>;
-      replay: AgentExecutionEvent[];
-    }
-  >();
+  type TaskBusRecord = {
+    broadcast: DefaultExecutionEventBus;
+    requests: Set<DefaultExecutionEventBus>;
+    replay: AgentExecutionEvent[];
+    cleanupPending?: boolean;
+  };
+  const taskBuses = new Map<string, TaskBusRecord>();
   const ownedTasks = new Set<string>();
+  const finalizeTaskCleanup = (taskId: string, task: TaskBusRecord | undefined) => {
+    task?.broadcast.finished();
+    task?.broadcast.removeAllListeners();
+    if (!task || taskBuses.get(taskId) === task) {
+      taskBuses.delete(taskId);
+      ownedTasks.delete(taskId);
+    }
+  };
   const busManager = {
     createOrGetByTaskId(taskId: string) {
       // restoreTask also creates buses, but only message admission proves ownership.
@@ -299,16 +306,20 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
       const requestBus = new DefaultExecutionEventBus();
       task.requests.add(requestBus);
       requestBus.on('event', (event) => task.broadcast.publish(event));
-      requestBus.on('finished', () => task.requests.delete(requestBus));
+      requestBus.on('finished', () => {
+        task.requests.delete(requestBus);
+        if (task.cleanupPending && !task.requests.size) finalizeTaskCleanup(taskId, task);
+      });
       return requestBus;
     },
     getByTaskId: (taskId: string) => subscriptionBus(taskBuses.get(taskId)?.broadcast),
     cleanupByTaskId(taskId: string) {
       const task = taskBuses.get(taskId);
-      task?.broadcast.finished();
-      task?.broadcast.removeAllListeners();
-      taskBuses.delete(taskId);
-      ownedTasks.delete(taskId);
+      if (task?.requests.size) {
+        task.cleanupPending = true;
+        return;
+      }
+      finalizeTaskCleanup(taskId, task);
     },
   };
   const beforeWorkingTaskMessage = async (
@@ -352,8 +363,17 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
         throw new RequestMalformedError(error instanceof Error ? error.message : String(error));
       }
     }
-    private async retriedTask(message: Message | undefined, context: ServerCallContext) {
-      return message && options.inbox?.retriedTask(message, context);
+    private async resolveRetry(
+      message: Message | undefined,
+      context: ServerCallContext,
+      bypass: boolean,
+    ): Promise<{ taskId?: string; release?: () => void } | undefined> {
+      if (bypass || !message || !options.inbox) return undefined;
+      let release: (() => void) | undefined;
+      const taskId = await options.inbox.retriedTask(message, context, (fn) => {
+        release = fn;
+      });
+      return { taskId, release };
     }
     /** Follow a retried message's original task until it settles, as the first send did. */
     private async *followRetry(
@@ -367,6 +387,8 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
         { ...request, historyLength: params.configuration?.historyLength },
         context,
       );
+      if (task.status?.state === TaskState.TASK_STATE_CANCELED)
+        throw new RequestMalformedError('Message was canceled and cannot be retried.');
       if (!follow || !isWorking(task.status?.state)) {
         yield { payload: { $case: 'task', value: task } };
         return;
@@ -385,8 +407,10 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
       const release = guardApproval(args[0].message);
       const admission = await acquireAdmission(args[0].message);
       let releaseAdmission: undefined | (() => void);
+      let retry: { taskId?: string; release?: () => void } | undefined;
       try {
-        const retried = release ? undefined : await this.retriedTask(args[0].message, args[1]);
+        retry = await this.resolveRetry(args[0].message, args[1], Boolean(release));
+        const retried = retry?.taskId;
         if (retried) {
           admission.release();
           const follow = !args[0].configuration?.returnImmediately;
@@ -405,6 +429,7 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
           admission.run(() => super.sendMessage(...args)),
         );
       } finally {
+        retry?.release?.();
         admission.release();
         releaseAdmission?.();
         release?.();
@@ -417,8 +442,10 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
       const release = guardApproval(args[0].message);
       const admission = await acquireAdmission(args[0].message);
       let releaseAdmission: undefined | (() => void);
+      let retry: { taskId?: string; release?: () => void } | undefined;
       try {
-        const retried = release ? undefined : await this.retriedTask(args[0].message, args[1]);
+        retry = await this.resolveRetry(args[0].message, args[1], Boolean(release));
+        const retried = retry?.taskId;
         if (retried) {
           admission.release();
           yield* this.followRetry(retried, args[0], args[1], true);
@@ -437,6 +464,7 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
           if (release) await stream.return(undefined);
         }
       } finally {
+        retry?.release?.();
         admission.release();
         releaseAdmission?.();
         release?.();
@@ -801,6 +829,7 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
   return {
     restoreTask(task: Task, context: ServerCallContext) {
       const bus = busManager.createOrGetByTaskId(task.id);
+      busManager.cleanupByTaskId(task.id);
       const queue = new ExecutionEventQueue(bus);
       const result = new ResultManager(options.taskStore, context);
       void (async () => {

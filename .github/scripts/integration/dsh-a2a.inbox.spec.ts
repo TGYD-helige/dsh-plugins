@@ -3810,4 +3810,772 @@ describe('graceful retention', () => {
     expect([...empty.inbox.nextStep, ...empty.inbox.nextTurn]).toEqual([]);
     expect(fourth.adapter.requests).toHaveLength(0);
   });
+
+  it.each(['active', 'deferred'] as const)(
+    'canceling either task in a mixed claim during systemPrompt.assemble completes the surviving task once (%s)',
+    async (cancelTarget) => {
+      const root = await mkdtemp(join(tmpdir(), `a2a-mixed-cancel-${cancelTarget}-`));
+      cleanups.push(() => rm(root, { recursive: true, force: true }));
+      const f = await host(root, [textResponse('done')], 'cancel');
+      const taskA = await f.send('steer-A', { wakeup: false });
+      const taskB = await f.send('turn-B', { wakeup: false });
+      const agent = await f.inbox.resolve('graceful');
+      await expect.poll(() => agent.inbox.nextTurn.length).toBe(2);
+
+      // Move A to next-step so DSH claims both A (next-step) and B (next-turn) in one batch.
+      const [msgA] = agent.inbox.nextTurn;
+      agent.inbox.remove(msgA.id);
+      agent.inbox.append('next-step', msgA);
+
+      let releaseAssemble!: () => void;
+      const assemble = f.ctx.systemPrompt.assemble.bind(f.ctx.systemPrompt);
+      let gated = true;
+      f.ctx.systemPrompt.assemble = async (...args) => {
+        if (gated) {
+          gated = false;
+          await new Promise<void>((resolve) => {
+            releaseAssemble = resolve;
+          });
+        }
+        return assemble(...args);
+      };
+
+      await f.inbox.wake('graceful');
+      await expect.poll(() => typeof releaseAssemble).toBe('function');
+
+      const cancelId = cancelTarget === 'active' ? taskA.id : taskB.id;
+      const survivorId = cancelTarget === 'active' ? taskB.id : taskA.id;
+      try {
+        expect((await f.rpc('CancelTask', { id: cancelId })).result.status.state).toBe(
+          'TASK_STATE_CANCELED',
+        );
+      } finally {
+        releaseAssemble();
+      }
+
+      if (cancelTarget === 'active') {
+        await expect.poll(() => agent.inbox.nextTurn.length).toBe(1);
+        await f.inbox.wake('graceful');
+      }
+
+      await expect
+        .poll(async () => (await f.rpc('GetTask', { id: survivorId })).result.status.state)
+        .toBe('TASK_STATE_COMPLETED');
+      expect((await f.rpc('GetTask', { id: cancelId })).result.status.state).toBe(
+        'TASK_STATE_CANCELED',
+      );
+      expect(f.adapter.requests).toHaveLength(1);
+      const userMessages = agent.session
+        .snapshotEvents()
+        .filter((event) => event.type === 'user/message');
+      expect(userMessages).toHaveLength(1);
+      expect(userMessages[0].data.content[0].text).toBe(
+        cancelTarget === 'active' ? 'turn-B' : 'steer-A',
+      );
+    },
+  );
+
+  it('honors a single wake requested during a canceled mixed-claim turn while preserving expectedIds', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'a2a-mixed-cancel-early-wake-'));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const f = await host(root, [textResponse('done')], 'cancel');
+    const taskA = await f.send('steer-A', { wakeup: false });
+    const taskB = await f.send('turn-B', { wakeup: false });
+    const agent = await f.inbox.resolve('graceful');
+    await expect.poll(() => agent.inbox.nextTurn.length).toBe(2);
+
+    const [msgA, msgB] = agent.inbox.nextTurn;
+    agent.inbox.remove(msgA.id);
+    agent.inbox.append('next-step', msgA);
+
+    let releaseAssemble!: () => void;
+    const assemble = f.ctx.systemPrompt.assemble.bind(f.ctx.systemPrompt);
+    let gated = true;
+    f.ctx.systemPrompt.assemble = async (...args) => {
+      if (gated) {
+        gated = false;
+        await new Promise<void>((resolve) => {
+          releaseAssemble = resolve;
+        });
+      }
+      return assemble(...args);
+    };
+
+    await f.inbox.wake('graceful');
+    await expect.poll(() => typeof releaseAssemble).toBe('function');
+
+    // Await CancelTask(A) while assembly is still gated, then wake BEFORE releasing assembly.
+    expect((await f.rpc('CancelTask', { id: taskA.id })).result.status.state).toBe(
+      'TASK_STATE_CANCELED',
+    );
+    // An unrelated expectedIds filter must be ignored and not latch a deferred wake.
+    expect(await f.inbox.wake('graceful', new Set(['unrelated-id']))).toEqual([]);
+    // Matching expectedIds (or unfiltered wake) latches a single wake for B once turn/end restores it.
+    expect(await f.inbox.wake('graceful', new Set([msgB.id]))).toEqual([]);
+    releaseAssemble();
+
+    await expect
+      .poll(async () => (await f.rpc('GetTask', { id: taskB.id })).result.status.state)
+      .toBe('TASK_STATE_COMPLETED');
+    expect((await f.rpc('GetTask', { id: taskA.id })).result.status.state).toBe(
+      'TASK_STATE_CANCELED',
+    );
+    expect(f.adapter.requests).toHaveLength(1);
+    const userMessages = agent.session
+      .snapshotEvents()
+      .filter((event) => event.type === 'user/message');
+    expect(userMessages).toHaveLength(1);
+    expect(userMessages[0].data.content[0].text).toBe('turn-B');
+  });
+
+  it('preserves and retries the deferred owner when mixed-owner split prepend fails once', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'a2a-mixed-split-prepend-fail-'));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const f = await host(root, [textResponse('done-B')], 'cancel');
+    const taskA = await f.send('steer-A', { wakeup: false });
+    const taskB = await f.send('turn-B', { wakeup: false });
+    const agent = await f.inbox.resolve('graceful');
+    await expect.poll(() => agent.inbox.nextTurn.length).toBe(2);
+
+    const [msgA] = agent.inbox.nextTurn;
+    agent.inbox.remove(msgA.id);
+    agent.inbox.append('next-step', msgA);
+
+    let failOnce = true;
+    const realPrepend = agent.inbox.prepend.bind(agent.inbox);
+    agent.inbox.prepend = ((target, message) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error('transient split prepend failure');
+      }
+      return realPrepend(target, message);
+    }) as typeof agent.inbox.prepend;
+
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await f.inbox.wake('graceful');
+      await expect
+        .poll(async () => (await f.rpc('GetTask', { id: taskA.id })).result.status.state)
+        .toBe('TASK_STATE_FAILED');
+      await agent.whenIdle();
+
+      expect((await f.rpc('GetTask', { id: taskB.id })).result.status.state).toBe(
+        'TASK_STATE_SUBMITTED',
+      );
+      await f.inbox.wake('graceful');
+      await expect
+        .poll(async () => (await f.rpc('GetTask', { id: taskB.id })).result.status.state)
+        .toBe('TASK_STATE_COMPLETED');
+      expect(f.adapter.requests).toHaveLength(1);
+      const userMessages = agent.session
+        .snapshotEvents()
+        .filter((event) => event.type === 'user/message');
+      expect(userMessages).toHaveLength(1);
+      expect(userMessages[0].data.content[0].text).toBe('turn-B');
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  it('does not leak a deferred wake from a failed requeue into a later mixed-claim batch', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'a2a-mixed-cancel-two-batch-wake-'));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const f = await host(root, [textResponse('done-B'), textResponse('done-D')], 'cancel');
+    const agent = await f.inbox.resolve('graceful');
+
+    let releaseAssemble: (() => void) | undefined;
+    const assemble = f.ctx.systemPrompt.assemble.bind(f.ctx.systemPrompt);
+    let gateNext = false;
+    f.ctx.systemPrompt.assemble = async (...args) => {
+      if (gateNext) {
+        gateNext = false;
+        await new Promise<void>((resolve) => {
+          releaseAssemble = resolve;
+        });
+      }
+      return assemble(...args);
+    };
+
+    // Batch 1: A (next-step) + B (next-turn), cancel A, request unfiltered wake, fail B's first prepend once.
+    const taskA = await f.send('steer-A', { wakeup: false });
+    const taskB = await f.send('turn-B', { wakeup: false });
+    await expect.poll(() => agent.inbox.nextTurn.length).toBe(2);
+    const [msgA] = agent.inbox.nextTurn;
+    agent.inbox.remove(msgA.id);
+    agent.inbox.append('next-step', msgA);
+
+    gateNext = true;
+    await f.inbox.wake('graceful');
+    await expect.poll(() => typeof releaseAssemble).toBe('function');
+
+    expect((await f.rpc('CancelTask', { id: taskA.id })).result.status.state).toBe(
+      'TASK_STATE_CANCELED',
+    );
+    expect(await f.inbox.wake('graceful')).toEqual([]);
+
+    // Force returnClaims + first requeue prepend to fail once so deferred wake does not run on batch 1.
+    let failPrepend = true;
+    const realPrepend = agent.inbox.prepend.bind(agent.inbox);
+    agent.inbox.prepend = ((target, message) => {
+      if (failPrepend) {
+        failPrepend = false;
+        throw new Error('transient batch-1 prepend failure');
+      }
+      return realPrepend(target, message);
+    }) as typeof agent.inbox.prepend;
+
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      releaseAssemble!();
+      releaseAssemble = undefined;
+      await agent.whenIdle();
+
+      // Explicitly wake B to completion if batch-1 deferred wake was interrupted.
+      if ((await f.rpc('GetTask', { id: taskB.id })).result.status.state !== 'TASK_STATE_COMPLETED')
+        await f.inbox.wake('graceful');
+      await expect
+        .poll(async () => (await f.rpc('GetTask', { id: taskB.id })).result.status.state)
+        .toBe('TASK_STATE_COMPLETED');
+      await agent.whenIdle();
+
+      // Batch 2: C (next-step) + D (next-turn), cancel C during assembly with NO wake issued.
+      const taskC = await f.send('steer-C', { wakeup: false });
+      const taskD = await f.send('turn-D', { wakeup: false });
+      await expect.poll(() => agent.inbox.nextTurn.length).toBe(2);
+      const [msgC] = agent.inbox.nextTurn;
+      agent.inbox.remove(msgC.id);
+      agent.inbox.append('next-step', msgC);
+
+      gateNext = true;
+      await f.inbox.wake('graceful');
+      await expect.poll(() => typeof releaseAssemble).toBe('function');
+      expect((await f.rpc('CancelTask', { id: taskC.id })).result.status.state).toBe(
+        'TASK_STATE_CANCELED',
+      );
+      releaseAssemble!();
+      releaseAssemble = undefined;
+      await agent.whenIdle();
+      await expect.poll(() => agent.inbox.nextTurn.length).toBe(1);
+
+      // D must remain SUBMITTED (not auto-woken by batch 1's old deferred wake).
+      expect((await f.rpc('GetTask', { id: taskD.id })).result.status.state).toBe(
+        'TASK_STATE_SUBMITTED',
+      );
+      expect(f.adapter.requests).toHaveLength(1);
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  it('does not duplicate an in-flight claimed input when wake is called before unconfirmed admission flush settles', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'a2a-wake-inflight-unconfirmed-'));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const f = await host(root, [textResponse('done-A'), textResponse('done-B')], 'cancel');
+    const agent = await f.inbox.resolve('graceful');
+
+    let releaseA!: () => void;
+    let holdA = true;
+    f.ctx.on('a2a/before-step', async () => {
+      if (holdA) {
+        holdA = false;
+        await new Promise<void>((resolve) => {
+          releaseA = resolve;
+        });
+      }
+    });
+
+    const taskA = await f.send('turn-A');
+    await expect.poll(() => typeof releaseA).toBe('function');
+
+    // Gate B's admission flush while A is held in before-step.
+    let releaseFlushB!: () => void;
+    let gateFlushB = true;
+    const realFlush = f.ctx.sessions.flush.bind(f.ctx.sessions);
+    const flushSpy = vi.spyOn(f.ctx.sessions, 'flush').mockImplementation(async (session) => {
+      if (gateFlushB) {
+        gateFlushB = false;
+        await new Promise<void>((resolve) => {
+          releaseFlushB = resolve;
+        });
+      }
+      return realFlush(session);
+    });
+
+    let bClaimed = false;
+    f.ctx.on('agent/inbox/claimed', ({ message }) => {
+      if (message.content[0]?.type === 'text' && message.content[0].text === 'turn-B')
+        bClaimed = true;
+    });
+
+    try {
+      const sendingB = f.send('turn-B');
+      await expect.poll(() => typeof releaseFlushB).toBe('function');
+
+      // Release A so the driver finishes A and claims B while B's admission flush is still gated.
+      releaseA();
+      await expect.poll(() => bClaimed).toBe(true);
+      expect(agent.status).toBe('running');
+
+      // Calling wake while B is claimed and unconfirmed (run.active is still empty) must not duplicate B.
+      await f.inbox.wake('graceful');
+      releaseFlushB();
+      const taskB = await sendingB;
+
+      await expect
+        .poll(async () => (await f.rpc('GetTask', { id: taskB.id })).result.status.state)
+        .toBe('TASK_STATE_COMPLETED');
+      expect((await f.rpc('GetTask', { id: taskA.id })).result.status.state).toBe(
+        'TASK_STATE_COMPLETED',
+      );
+      expect(f.adapter.requests).toHaveLength(2);
+      const userMessages = agent.session
+        .snapshotEvents()
+        .filter((event) => event.type === 'user/message')
+        .map((event) => event.data.content[0].text);
+      expect(userMessages).toEqual(['turn-A', 'turn-B']);
+    } finally {
+      flushSpy.mockRestore();
+    }
+  });
+
+  it('restores a waking message interrupted during systemPrompt.assemble without duplicate claim error', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'a2a-interrupted-wake-src-'));
+    const copyRoot = await mkdtemp(join(tmpdir(), 'a2a-interrupted-wake-copy-'));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    cleanups.push(() => rm(copyRoot, { recursive: true, force: true }));
+    const first = await host(root, [textResponse('done')], 'cancel');
+    const agent = await first.inbox.resolve('graceful');
+
+    let releaseAssemble!: () => void;
+    const assemble = first.ctx.systemPrompt.assemble.bind(first.ctx.systemPrompt);
+    let gated = true;
+    first.ctx.systemPrompt.assemble = async (...args) => {
+      if (gated) {
+        gated = false;
+        await new Promise<void>((resolve) => {
+          releaseAssemble = resolve;
+        });
+      }
+      return assemble(...args);
+    };
+
+    let taskId!: string;
+    try {
+      const task = await first.send('wake-me');
+      taskId = task.id;
+      await expect.poll(() => typeof releaseAssemble).toBe('function');
+      await first.ctx.parallel('session/flush', agent.session);
+      await cp(root, copyRoot, { recursive: true, filter: (src) => !src.endsWith('.tmp') });
+    } finally {
+      releaseAssemble?.();
+    }
+
+    // Fresh host opens the copied interrupted store; restoreInterrupted must not throw
+    // "message ... is already pending" and must restore exactly one pending item.
+    const second = await host(copyRoot, [textResponse('recovered')], 'cancel');
+    const restored = await second.inbox.resolve('graceful');
+    expect(restored.inbox.nextTurn).toHaveLength(1);
+    expect(restored.inbox.nextStep).toEqual([]);
+    expect(restored.inbox.nextTurn[0].content[0].text).toBe('wake-me');
+    expect((await second.rpc('GetTask', { id: taskId })).result.id).toBe(taskId);
+  });
+
+  it('wakes a mixed A2A and native queue without emitting agent/inbox/discarded for the native message', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'a2a-mixed-source-wake-'));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const f = await host(root, [textResponse('done-A'), textResponse('done-B')], 'cancel');
+    const taskA = await f.send('a2a-A', { wakeup: false });
+    const agent = await f.inbox.resolve('graceful');
+    await expect.poll(() => agent.inbox.nextTurn.length).toBe(1);
+    const [msgA] = agent.inbox.nextTurn;
+
+    const nativeB = createUserMessage({
+      content: [{ type: 'text', text: 'native-B' }],
+      source: { kind: 'user' },
+    });
+    agent.inbox.append('next-turn', nativeB);
+    expect(agent.inbox.nextTurn.map((m) => m.id)).toEqual([msgA.id, nativeB.id]);
+
+    const discardedIds: string[] = [];
+    f.ctx.on('agent/inbox/discarded', ({ message }) => {
+      discardedIds.push(message.id);
+    });
+
+    await f.inbox.wake('graceful', new Set([msgA.id]));
+    await expect
+      .poll(async () => (await f.rpc('GetTask', { id: taskA.id })).result.status.state)
+      .toBe('TASK_STATE_COMPLETED');
+    await agent.whenIdle();
+
+    expect(discardedIds).not.toContain(nativeB.id);
+    expect(f.adapter.requests).toHaveLength(2);
+    const userMessages = agent.session
+      .snapshotEvents()
+      .filter((event) => event.type === 'user/message')
+      .map((event) => event.data.content[0].text);
+    expect(userMessages).toEqual(['a2a-A', 'native-B']);
+  });
+
+  it('restores the wake token without losing or duplicating native B when agent.send fails once during mixed-source wake', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'a2a-mixed-source-send-fail-'));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const f = await host(root, [textResponse('done-A'), textResponse('done-B')], 'cancel');
+    const taskA = await f.send('a2a-A', { wakeup: false });
+    const agent = await f.inbox.resolve('graceful');
+    await expect.poll(() => agent.inbox.nextTurn.length).toBe(1);
+    const [msgA] = agent.inbox.nextTurn;
+
+    const nativeB = createUserMessage({
+      content: [{ type: 'text', text: 'native-B' }],
+      source: { kind: 'user' },
+    });
+    agent.inbox.append('next-turn', nativeB);
+    expect(agent.inbox.nextTurn.map((m) => m.id)).toEqual([msgA.id, nativeB.id]);
+
+    let failOnce = true;
+    const realSend = agent.send.bind(agent);
+    agent.send = ((...args) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error('transient send failure before reinsertion');
+      }
+      return realSend(...args);
+    }) as typeof agent.send;
+
+    await expect(f.inbox.wake('graceful', new Set([msgA.id]))).rejects.toThrow(
+      'transient send failure before reinsertion',
+    );
+    expect(agent.inbox.nextTurn.map((m) => m.id)).toEqual([msgA.id, nativeB.id]);
+
+    await f.inbox.wake('graceful', new Set([msgA.id]));
+    await expect
+      .poll(async () => (await f.rpc('GetTask', { id: taskA.id })).result.status.state)
+      .toBe('TASK_STATE_COMPLETED');
+    await agent.whenIdle();
+
+    expect(f.adapter.requests).toHaveLength(2);
+    const userMessages = agent.session
+      .snapshotEvents()
+      .filter((event) => event.type === 'user/message')
+      .map((event) => event.data.content[0].text);
+    expect(userMessages).toEqual(['a2a-A', 'native-B']);
+  });
+
+  const injectWakeFailures = (agent: Agent, count: number) => {
+    let remaining = count;
+    let calls = 0;
+    const realSend = agent.send.bind(agent);
+    agent.send = ((message, target, wakeup) => {
+      if (wakeup) {
+        calls++;
+        if (remaining > 0) {
+          remaining--;
+          throw new Error('transient wake send failure');
+        }
+      }
+      return realSend(message, target, wakeup);
+    }) as typeof agent.send;
+    return () => calls;
+  };
+
+  it('retries waking a follow-up after an initial wakeAgent send failure and consumes each input once', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'a2a-wakeup-followup-retry-'));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const f = await host(root, [textResponse('done-1'), textResponse('done-2')], 'cancel');
+    const taskA = await f.send('parked-A', { wakeup: false });
+    const agent = await f.inbox.resolve('graceful');
+    await expect.poll(() => agent.inbox.nextTurn.length).toBe(1);
+
+    const wakeCalls = injectWakeFailures(agent, 1);
+
+    // First waking follow-up fails during wakeAgent; retry with same messageId must wake and consume both once.
+    const followupMessage = {
+      messageId: 'wake-retry-followup',
+      contextId: 'graceful',
+      taskId: taskA.id,
+      role: 'ROLE_USER',
+      metadata: { [INBOX_EXTENSION]: { wakeup: true } },
+      parts: [{ text: 'followup-B' }],
+    };
+    const firstRes = await f.rpc('SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: followupMessage,
+    });
+    expect(firstRes.error?.code).toBe(-32602);
+    expect(wakeCalls()).toBe(1);
+
+    const retryRes = await f.rpc('SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: followupMessage,
+    });
+    expect(retryRes.error).toBeUndefined();
+    expect(retryRes.result.task.id).toBe(taskA.id);
+    expect(wakeCalls()).toBe(2);
+
+    await expect
+      .poll(async () => (await f.rpc('GetTask', { id: taskA.id })).result.status.state)
+      .toBe('TASK_STATE_COMPLETED');
+    await agent.whenIdle();
+    const userMessages = agent.session
+      .snapshotEvents()
+      .filter((event) => event.type === 'user/message')
+      .map((event) => event.data.content[0].text);
+    expect(userMessages).toEqual(['parked-A', 'followup-B']);
+  });
+
+  it('recovers a blocking initial send after a one-shot wake failure without manual resend and preserves retry on exhaustion', async () => {
+    // 1. Single blocking caller (returnImmediately=false), 1 transient wake failure:
+    //    bounded recovery wakes and completes once with no manual resend.
+    const root1 = await mkdtemp(join(tmpdir(), 'a2a-wakeup-initial-blocking-'));
+    cleanups.push(() => rm(root1, { recursive: true, force: true }));
+    const f1 = await host(root1, [textResponse('done-blocking')], 'cancel');
+    const agent1 = await f1.inbox.resolve('graceful');
+    const wakeCalls1 = injectWakeFailures(agent1, 1);
+
+    const blockingRes = await f1.rpc('SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: false },
+      message: {
+        messageId: 'wake-blocking-single',
+        contextId: 'graceful',
+        role: 'ROLE_USER',
+        metadata: { [INBOX_EXTENSION]: { wakeup: true } },
+        parts: [{ text: 'blocking-A' }],
+      },
+    });
+    expect(blockingRes.error).toBeUndefined();
+    expect(blockingRes.result.task.status.state).toBe('TASK_STATE_COMPLETED');
+    expect(wakeCalls1()).toBe(2);
+    expect(f1.adapter.requests).toHaveLength(1);
+    expect(
+      agent1.session
+        .snapshotEvents()
+        .filter((event) => event.type === 'user/message')
+        .map((event) => event.data.content[0].text),
+    ).toEqual(['blocking-A']);
+
+    // 2. Exhausted bounded recovery (2 consecutive wake failures):
+    //    blocking caller unblocks as SUBMITTED with durable input preserved, and a retry completes it once.
+    const root2 = await mkdtemp(join(tmpdir(), 'a2a-wakeup-initial-exhausted-'));
+    cleanups.push(() => rm(root2, { recursive: true, force: true }));
+    const f2 = await host(root2, [textResponse('done-retry')], 'cancel');
+    const agent2 = await f2.inbox.resolve('graceful');
+    const wakeCalls2 = injectWakeFailures(agent2, 2);
+
+    const initialMessage = {
+      messageId: 'wake-retry-initial',
+      contextId: 'graceful',
+      role: 'ROLE_USER',
+      metadata: { [INBOX_EXTENSION]: { wakeup: true } },
+      parts: [{ text: 'initial-A' }],
+    };
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const firstRes = await f2.rpc('SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: false },
+        message: initialMessage,
+      });
+      expect(firstRes.error).toBeUndefined();
+      const taskId = firstRes.result.task.id;
+      expect(firstRes.result.task.status.state).toBe('TASK_STATE_SUBMITTED');
+      expect(wakeCalls2()).toBe(2);
+      expect(agent2.inbox.nextTurn).toHaveLength(1);
+
+      // Blocking retry (returnImmediately=false) must follow the restored bus directly to COMPLETED.
+      const retryRes = await f2.rpc('SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: false },
+        message: initialMessage,
+      });
+      expect(retryRes.error).toBeUndefined();
+      expect(retryRes.result.task.id).toBe(taskId);
+      expect(retryRes.result.task.status.state).toBe('TASK_STATE_COMPLETED');
+      expect(wakeCalls2()).toBe(3);
+
+      await agent2.whenIdle();
+      expect(f2.adapter.requests).toHaveLength(1);
+
+      // 3. After exhausted wake recovery, retrying into a hanging model call keeps task ownership
+      //    intact so CancelTask cancels cleanly while WORKING instead of returning -32004.
+      const root3 = await mkdtemp(join(tmpdir(), 'a2a-wakeup-initial-cancel-'));
+      cleanups.push(() => rm(root3, { recursive: true, force: true }));
+      const f3 = await host(root3, ['hang'], 'cancel');
+      const agent3 = await f3.inbox.resolve('graceful');
+      const wakeCalls3 = injectWakeFailures(agent3, 2);
+
+      const cancelMsg = {
+        messageId: 'wake-retry-cancel',
+        contextId: 'graceful',
+        role: 'ROLE_USER',
+        metadata: { [INBOX_EXTENSION]: { wakeup: true } },
+        parts: [{ text: 'initial-cancel' }],
+      };
+      const firstCancelRes = await f3.rpc('SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: false },
+        message: cancelMsg,
+      });
+      expect(firstCancelRes.error).toBeUndefined();
+      const cancelTaskId = firstCancelRes.result.task.id;
+      expect(firstCancelRes.result.task.status.state).toBe('TASK_STATE_SUBMITTED');
+      expect(wakeCalls3()).toBe(2);
+
+      const workingRetry = f3.rpc('SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: false },
+        message: cancelMsg,
+      });
+      await expect.poll(() => f3.adapter.requests.length).toBe(1);
+      await expect
+        .poll(async () => (await f3.rpc('GetTask', { id: cancelTaskId })).result.status.state)
+        .toBe('TASK_STATE_WORKING');
+
+      const cancelRes = await f3.rpc('CancelTask', { id: cancelTaskId });
+      expect(cancelRes.error).toBeUndefined();
+      expect(cancelRes.result.status.state).toBe('TASK_STATE_CANCELED');
+      const workingRes = await workingRetry;
+      expect(workingRes.error).toBeUndefined();
+      expect(workingRes.result.task.status.state).toBe('TASK_STATE_CANCELED');
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  it('rejects retrying a committed message whose task was canceled both live and after restart', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'a2a-committed-cancel-retry-'));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const first = await host(root, ['hang'], 'cancel');
+    const message = {
+      messageId: 'committed-cancel-msg',
+      contextId: 'graceful',
+      role: 'ROLE_USER',
+      parts: [{ text: 'commit-then-cancel' }],
+    };
+    const created = await first.rpc('SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message,
+    });
+    const taskId = created.result.task.id;
+    await expect.poll(() => first.adapter.requests.length).toBe(1);
+    expect((await first.rpc('CancelTask', { id: taskId })).result.status.state).toBe(
+      'TASK_STATE_CANCELED',
+    );
+
+    const liveRetry = await first.rpc('SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message,
+    });
+    expect(liveRetry.error?.code).toBe(-32602);
+
+    await first.ctx.fiber.dispose();
+    const second = await host(root, [textResponse('should-not-run')], 'cancel');
+    const coldRetry = await second.rpc('SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message,
+    });
+    expect(coldRetry.error?.code).toBe(-32602);
+    expect(second.adapter.requests).toHaveLength(0);
+  });
+
+  it('does not re-execute a completed message when cold retry hits a transient sessions.flush failure', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'a2a-cold-retry-flush-fault-'));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const first = await host(root, [textResponse('done-once')], 'cancel');
+    const message = {
+      messageId: 'cold-completed-msg',
+      contextId: 'graceful',
+      role: 'ROLE_USER',
+      parts: [{ text: 'complete-once' }],
+    };
+    const created = await first.rpc('SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: false },
+      message,
+    });
+    expect(created.error).toBeUndefined();
+    const originalTaskId = created.result.task.id;
+    expect(created.result.task.status.state).toBe('TASK_STATE_COMPLETED');
+    await first.ctx.fiber.dispose();
+
+    const second = await host(root, [textResponse('should-never-run')], 'cancel');
+    const flushSpy = vi
+      .spyOn(second.ctx.sessions, 'flush')
+      .mockRejectedValueOnce(new Error('transient cold flush failure'));
+    try {
+      const failedLookup = await second.rpc('SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: false },
+        message,
+      });
+      expect(failedLookup.error).toBeDefined();
+      expect(second.adapter.requests).toHaveLength(0);
+
+      // Once flush recovers, retrying returns the original completed task with zero new model calls.
+      const recoveredRetry = await second.rpc('SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: false },
+        message,
+      });
+      expect(recoveredRetry.error).toBeUndefined();
+      expect(recoveredRetry.result.task.id).toBe(originalTaskId);
+      expect(recoveredRetry.result.task.status.state).toBe('TASK_STATE_COMPLETED');
+      expect(second.adapter.requests).toHaveLength(0);
+    } finally {
+      flushSpy.mockRestore();
+    }
+  });
+
+  it('preserves recovered pending inputs when retrying cold resolve after a mid-init flush failure', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'a2a-cold-resolve-retry-'));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const first = await host(root, [textResponse('unused')], 'retain-pending');
+    const taskA = await first.send('parked-A', { wakeup: false });
+    const taskB = await first.send('parked-B', { wakeup: false });
+    const agent1 = await first.inbox.resolve('graceful');
+    await expect.poll(() => agent1.inbox.nextTurn.length).toBe(2);
+    await first.ctx.fiber.dispose();
+
+    const second = await host(
+      root,
+      [textResponse('done-A'), textResponse('done-B')],
+      'retain-pending',
+    );
+    const realFlush = second.ctx.sessions.flush.bind(second.ctx.sessions);
+    const flushSpy = vi
+      .spyOn(second.ctx.sessions, 'flush')
+      .mockImplementationOnce(realFlush)
+      .mockRejectedValueOnce(new Error('transient second flush failure'));
+    try {
+      const originalScope = new ServerCallContext({ tenant: '' });
+      const otherScope = new ServerCallContext({ tenant: 'other-tenant' });
+      await expect(second.inbox.resolve('graceful', originalScope)).rejects.toThrow(
+        'transient second flush failure',
+      );
+      // A different tenant/owner scope must not hijack the partially initialized binding.
+      await expect(second.inbox.resolve('graceful', otherScope)).rejects.toThrow(
+        /different tenant or owner scope/i,
+      );
+      const restored = await second.inbox.resolve('graceful', originalScope);
+      expect(restored.inbox.nextTurn.map((m) => m.content[0].text)).toEqual([
+        'parked-A',
+        'parked-B',
+      ]);
+      await second.inbox.wake('graceful');
+      await expect
+        .poll(async () => (await second.rpc('GetTask', { id: taskA.id })).result.status.state)
+        .toBe('TASK_STATE_COMPLETED');
+      await expect
+        .poll(async () => (await second.rpc('GetTask', { id: taskB.id })).result.status.state)
+        .toBe('TASK_STATE_COMPLETED');
+      expect(second.adapter.requests).toHaveLength(2);
+    } finally {
+      flushSpy.mockRestore();
+    }
+  });
 });

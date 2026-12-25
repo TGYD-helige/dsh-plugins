@@ -3154,4 +3154,145 @@ describe('dsh-storage verified whole-file archival (Delivery 2)', () => {
       (ctx.get('dshStorageResolver') as any).leaseBackend = origLease;
     }
   });
+
+  it('extracts, archives, and cold-recovers attachments from queued agent/inbox/spliced events', async () => {
+    const persistenceRoot1 = join(tempRoot, 'spliced-sessions-1');
+    const attachmentRoot1 = join(tempRoot, 'spliced-att-1');
+    await jsonl.apply(ctx, { root: persistenceRoot1, compression: 'none' });
+    const persistence1 = ctx.get('sessionPersistence')!;
+    const attachmentStore1 = createDiskAttachmentStore(attachmentRoot1);
+
+    const imgBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 9, 8, 7, 6]);
+    const fileBytes = new Uint8Array(Buffer.from('queued inbox attachment payload'));
+    const imgId = sha256(imgBytes);
+    const fileId = sha256(fileBytes);
+    const imgRef = {
+      attachmentId: imgId,
+      mediaType: 'image/png',
+      bytes: imgBytes.byteLength,
+      width: 8,
+      height: 8,
+      name: 'queued.png',
+    };
+    const fileRef = {
+      attachmentId: fileId,
+      name: 'queued.txt',
+      bytes: fileBytes.byteLength,
+    };
+
+    const { mkdir } = await import('node:fs/promises');
+    await mkdir(join(attachmentRoot1, 'attachments', 'v1', 'images'), { recursive: true });
+    await mkdir(join(attachmentRoot1, 'attachments', 'v1', 'files'), { recursive: true });
+    await writeFile(attachmentStore1.imageHostPath(imgRef)!, imgBytes);
+    await writeFile(attachmentStore1.fileHostPath(fileRef)!, fileBytes);
+
+    const backend = createArchiveMemoryBackend('spliced-att');
+    const transport = createMemoryTransport();
+    ctx.provide('attachments' as any, attachmentStore1);
+    ctx.provide('dshStorageResolver', {
+      leaseBackend: vi.fn(async () => ({ backend, release: vi.fn() })),
+    } satisfies DshStorageResolverService);
+    ctx.provide('dshArchiveTransport', transport);
+
+    apply(ctx, {
+      enabled: true,
+      database: { enabled: false, provider: 'sqlite', url: '' },
+      archive: { enabled: true, provider: 'custom', persistenceRoot: persistenceRoot1 },
+    });
+
+    const sessionId = SessionId('sess-spliced-att-1');
+    const built = await buildNativeSession(sessionId, tempRoot, (session) => {
+      // Queue an input with image & file attachments (with a duplicate ref) before it is claimed into user/message.
+      session.append(
+        'agent/inbox/spliced' as any,
+        {
+          target: 'next-turn',
+          start: 0,
+          removedCount: 0,
+          inserted: [
+            {
+              id: 'q1',
+              role: 'user',
+              content: [
+                { type: 'image', attachment: imgRef },
+                { type: 'file', attachment: fileRef },
+                { type: 'image', attachment: imgRef },
+              ],
+              source: { kind: 'a2a' },
+            },
+          ],
+        } as any,
+      );
+      // Even if a later splice removes the queued item, historical event-log extraction retains the refs.
+      session.append(
+        'agent/inbox/spliced' as any,
+        {
+          target: 'next-turn',
+          start: 0,
+          removedCount: 1,
+          inserted: [],
+          outcome: 'canceled',
+        } as any,
+      );
+    });
+    const handle = await persistence1.create(built.header);
+    await handle.append(built.events);
+    await handle.flush();
+    await handle.close();
+
+    const service1 = ctx.get('dshStorage')!;
+    service1.bindSession({ id: sessionId }, 'scope-spliced');
+    const synced = await service1.requestSync(sessionId, { scope: 'scope-spliced' });
+    expect(synced.status).toBe('committed');
+
+    const manifest = backend.archives.get(`scope-spliced\0${sessionId}`);
+    expect(manifest).toBeDefined();
+    expect(manifest!.attachments.map((a) => `${a.kind}:${a.attachmentId}`).sort()).toEqual(
+      [`file:${fileId}`, `image:${imgId}`].sort(),
+    );
+    const uploadedKeys = [...transport.objects.keys()];
+    expect(uploadedKeys.some((k) => k.includes(imgId))).toBe(true);
+    expect(uploadedKeys.some((k) => k.includes(fileId))).toBe(true);
+
+    // Cold recovery on a replacement pod with completely fresh persistenceRoot and attachmentRoot.
+    const ctx2 = new Context();
+    onTestFinished(async () => {
+      await ctx2.fiber.dispose();
+    });
+    const persistenceRoot2 = join(tempRoot, 'spliced-sessions-2');
+    const attachmentRoot2 = join(tempRoot, 'spliced-att-2');
+    await jsonl.apply(ctx2, { root: persistenceRoot2, compression: 'none' });
+    const attachmentStore2 = createDiskAttachmentStore(attachmentRoot2);
+    ctx2.provide('attachments' as any, attachmentStore2);
+    ctx2.provide('dshStorageResolver', {
+      leaseBackend: vi.fn(async () => ({ backend, release: vi.fn() })),
+    } satisfies DshStorageResolverService);
+    ctx2.provide('dshArchiveTransport', transport);
+
+    apply(ctx2, {
+      enabled: true,
+      database: { enabled: false, provider: 'sqlite', url: '' },
+      archive: { enabled: true, provider: 'custom', persistenceRoot: persistenceRoot2 },
+    });
+
+    const service2 = ctx2.get('dshStorage')!;
+    const prepared = await service2.prepareSession(sessionId, { scope: 'scope-spliced' });
+    expect(prepared.state).toBe('restored-from-archive');
+
+    const restoredImg = await service2.ensureLocalAttachment(
+      sessionId,
+      { kind: 'image', ref: imgRef },
+      { scope: 'scope-spliced' },
+    );
+    expect(restoredImg.restored).toBe(true);
+    expect(new Uint8Array(await readFile(restoredImg.hostPath))).toEqual(imgBytes);
+
+    const restoredFile = await service2.ensureLocalAttachment(
+      sessionId,
+      { kind: 'file', ref: fileRef },
+      { scope: 'scope-spliced' },
+    );
+    expect(restoredFile.restored).toBe(true);
+    expect(new Uint8Array(await readFile(restoredFile.hostPath))).toEqual(fileBytes);
+  });
 });
