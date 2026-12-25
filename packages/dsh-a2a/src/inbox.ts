@@ -270,6 +270,7 @@ export class NativeInbox implements A2aInbox {
   readonly changes: InboxChanges;
   private readonly contexts = new Map<string, ContextRun>();
   private readonly resolving = new Map<string, Promise<ContextRun>>();
+  private readonly bindingIds = new Map<string, string>();
   private stopping = false;
   private shutdownPromise?: Promise<void>;
   private readonly pendingReservations = new Set<Promise<void>>();
@@ -1152,7 +1153,9 @@ export class NativeInbox implements A2aInbox {
     if (!creating) {
       creating = (async () => {
         const call = context ?? new ServerCallContext();
-        const { entry } = await this.bridge.ensureTask(randomUUID(), contextId);
+        const bindingId = this.bindingIds.get(contextId) ?? randomUUID();
+        this.bindingIds.set(contextId, bindingId);
+        const { entry } = await this.bridge.ensureTask(bindingId, contextId);
         const run: ContextRun = {
           entry,
           scope: taskScopeKey(call),
@@ -1170,52 +1173,60 @@ export class NativeInbox implements A2aInbox {
           canceledMessages: new Set(),
           retained: { 'next-step': [], 'next-turn': [] },
         };
-        await this.recoverRetained(run, call);
-        await this.recoverPromotions(run, call);
-        const pendingByTask = new Map<string, { messages: UserMessage[]; ids: Set<string> }>();
-        for (const message of this.pending(run)) {
-          if (message.source.kind !== 'a2a') continue;
-          let group = pendingByTask.get(message.source.taskId);
-          if (!group) {
-            group = { messages: [], ids: new Set() };
-            pendingByTask.set(message.source.taskId, group);
+        try {
+          await this.recoverRetained(run, call);
+          await this.recoverPromotions(run, call);
+          const pendingByTask = new Map<string, { messages: UserMessage[]; ids: Set<string> }>();
+          for (const message of this.pending(run)) {
+            if (message.source.kind !== 'a2a') continue;
+            let group = pendingByTask.get(message.source.taskId);
+            if (!group) {
+              group = { messages: [], ids: new Set() };
+              pendingByTask.set(message.source.taskId, group);
+            }
+            group.messages.push(message);
+            group.ids.add(Message.fromJSON(JSON.parse(message.source.message)).messageId);
           }
-          group.messages.push(message);
-          group.ids.add(Message.fromJSON(JSON.parse(message.source.message)).messageId);
-        }
-        const snapshots = new Map<string, Task>();
-        for (const [taskId, group] of pendingByTask) {
-          const snapshot = await this.store.load(taskId, call);
-          if (!snapshot || snapshot.contextId !== contextId)
-            throw new Error('Queued A2A task is not accessible.');
-          if (isTerminalTask(snapshot)) {
-            for (const message of group.messages) entry.handle.agent.inbox.remove(message.id);
-          } else {
-            snapshots.set(snapshot.id, snapshot);
+          const snapshots = new Map<string, Task>();
+          for (const [taskId, group] of pendingByTask) {
+            const snapshot = await this.store.load(taskId, call);
+            if (!snapshot || snapshot.contextId !== contextId)
+              throw new Error('Queued A2A task is not accessible.');
+            if (isTerminalTask(snapshot)) {
+              for (const message of group.messages) entry.handle.agent.inbox.remove(message.id);
+            } else {
+              snapshots.set(snapshot.id, snapshot);
+            }
           }
+          await this.flush(entry.handle.agent.session);
+          const events = entry.handle.agent.session.snapshotEvents();
+          const committed = snapshots.size
+            ? this.committedInputs(run, new Set(snapshots.keys()), events)
+            : new Map<string, Message[]>();
+          run.canceledMessages = this.canceledMessageIds(events);
+          for (const snapshot of snapshots.values())
+            await this.restoreTask(
+              run,
+              snapshot,
+              call,
+              committed.get(snapshot.id) ?? [],
+              pendingByTask.get(snapshot.id)?.ids ?? new Set(),
+            );
+          run.retained = structuredClone({
+            'next-step': [...entry.handle.agent.inbox.nextStep],
+            'next-turn': [...entry.handle.agent.inbox.nextTurn],
+          });
+          this.contexts.set(contextId, run);
+          this.observe('resolved', run);
+          for (const message of this.pending(run)) this.observeInput('restored', run, message);
+          return run;
+        } catch (error) {
+          for (const task of run.tasks.values()) {
+            task.controller.abort();
+            task.finish();
+          }
+          throw error;
         }
-        await this.flush(entry.handle.agent.session);
-        const events = entry.handle.agent.session.snapshotEvents();
-        const committed = snapshots.size
-          ? this.committedInputs(run, new Set(snapshots.keys()), events)
-          : new Map<string, Message[]>();
-        run.canceledMessages = this.canceledMessageIds(events);
-        for (const snapshot of snapshots.values())
-          await this.restoreTask(
-            run,
-            snapshot,
-            call,
-            committed.get(snapshot.id) ?? [],
-            pendingByTask.get(snapshot.id)?.ids ?? new Set(),
-          );
-        run.retained = structuredClone({
-          'next-step': [...entry.handle.agent.inbox.nextStep],
-          'next-turn': [...entry.handle.agent.inbox.nextTurn],
-        });
-        this.contexts.set(contextId, run);
-        this.observe('resolved', run);
-        for (const message of this.pending(run)) this.observeInput('restored', run, message);
-        return run;
       })().finally(() => this.resolving.delete(contextId));
       this.resolving.set(contextId, creating);
     }
@@ -2756,6 +2767,7 @@ export class NativeInbox implements A2aInbox {
     }
     await this.flush(run.entry.handle.agent.session);
     this.contexts.delete(contextId);
+    this.bindingIds.delete(contextId);
   }
 
   onDisposed(session: Session): void {
@@ -2775,6 +2787,7 @@ export class NativeInbox implements A2aInbox {
     }
     this.observe('disposed', run);
     this.contexts.delete(session.id);
+    this.bindingIds.delete(session.id);
   }
 
   shutdown(): Promise<void> {

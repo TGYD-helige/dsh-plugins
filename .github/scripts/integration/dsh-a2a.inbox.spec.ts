@@ -4504,15 +4504,9 @@ describe('graceful retention', () => {
     await first.ctx.fiber.dispose();
 
     const second = await host(root, [textResponse('should-never-run')], 'cancel');
-    let failFlushOnce = true;
-    const realFlush = second.ctx.sessions.flush.bind(second.ctx.sessions);
-    const flushSpy = vi.spyOn(second.ctx.sessions, 'flush').mockImplementation(async (session) => {
-      if (failFlushOnce) {
-        failFlushOnce = false;
-        throw new Error('transient cold flush failure');
-      }
-      return realFlush(session);
-    });
+    const flushSpy = vi
+      .spyOn(second.ctx.sessions, 'flush')
+      .mockRejectedValueOnce(new Error('transient cold flush failure'));
     try {
       const failedLookup = await second.rpc('SendMessage', {
         tenant: '',
@@ -4532,6 +4526,50 @@ describe('graceful retention', () => {
       expect(recoveredRetry.result.task.id).toBe(originalTaskId);
       expect(recoveredRetry.result.task.status.state).toBe('TASK_STATE_COMPLETED');
       expect(second.adapter.requests).toHaveLength(0);
+    } finally {
+      flushSpy.mockRestore();
+    }
+  });
+
+  it('preserves recovered pending inputs when retrying cold resolve after a mid-init flush failure', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'a2a-cold-resolve-retry-'));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const first = await host(root, [textResponse('unused')], 'retain-pending');
+    const taskA = await first.send('parked-A', { wakeup: false });
+    const taskB = await first.send('parked-B', { wakeup: false });
+    const agent1 = await first.inbox.resolve('graceful');
+    await expect.poll(() => agent1.inbox.nextTurn.length).toBe(2);
+    await first.ctx.fiber.dispose();
+
+    const second = await host(
+      root,
+      [textResponse('done-A'), textResponse('done-B')],
+      'retain-pending',
+    );
+    let flushCount = 0;
+    const realFlush = second.ctx.sessions.flush.bind(second.ctx.sessions);
+    const flushSpy = vi.spyOn(second.ctx.sessions, 'flush').mockImplementation(async (session) => {
+      flushCount++;
+      if (flushCount === 2) throw new Error('transient second flush failure');
+      return realFlush(session);
+    });
+    try {
+      await expect(second.inbox.resolve('graceful')).rejects.toThrow(
+        'transient second flush failure',
+      );
+      const restored = await second.inbox.resolve('graceful');
+      expect(restored.inbox.nextTurn.map((m) => m.content[0].text)).toEqual([
+        'parked-A',
+        'parked-B',
+      ]);
+      await second.inbox.wake('graceful');
+      await expect
+        .poll(async () => (await second.rpc('GetTask', { id: taskA.id })).result.status.state)
+        .toBe('TASK_STATE_COMPLETED');
+      await expect
+        .poll(async () => (await second.rpc('GetTask', { id: taskB.id })).result.status.state)
+        .toBe('TASK_STATE_COMPLETED');
+      expect(second.adapter.requests).toHaveLength(2);
     } finally {
       flushSpy.mockRestore();
     }
