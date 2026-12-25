@@ -330,15 +330,17 @@ export class NativeInbox implements A2aInbox {
       const task = this.owner(run, message);
       if (task && !task.settled) {
         run.claimed.add(task);
+        const selectedAt = Date.now();
         if (
           run.unconfirmedAdmissions.size &&
           message.source.kind === 'a2a' &&
           run.unconfirmedAdmissions.has(this.protocolMessage(run, task, message).messageId)
-        )
+        ) {
+          task.selectedAt.set(message.id, selectedAt);
           return;
+        }
         if (!run.active) this.select(run, task);
         if (run.active === task) {
-          const selectedAt = Date.now();
           task.selectedAt.set(message.id, selectedAt);
           this.observeInput('selected', run, message, { selectedAt, turn });
         }
@@ -1402,29 +1404,29 @@ export class NativeInbox implements A2aInbox {
     } catch {
       return undefined; // execute reports the same failure on the request's own task
     }
-    let owner = this.messageOwner(run, message.messageId);
-    if (owner?.fromSplice) {
-      const snapshot = await this.store.load(owner.taskId, context);
-      const inHistory = Boolean(
-        snapshot?.history.some((item) => item.messageId === message.messageId),
-      );
-      if (snapshot?.status?.state === TaskState.TASK_STATE_CANCELED && inHistory)
+    const resolveTerminalOwner = async (taskId: string) => {
+      const snapshot = await this.store.load(taskId, context);
+      if (!snapshot || snapshot.contextId !== contextId) return undefined;
+      const entry = snapshot.history.find((item) => item.messageId === message.messageId);
+      if (!entry) return undefined;
+      if (snapshot.status?.state === TaskState.TASK_STATE_CANCELED)
         throw new RequestMalformedError('Message was canceled and cannot be retried.');
-      if (snapshot?.status?.state !== TaskState.TASK_STATE_FAILED || !inHistory) {
-        owner = undefined;
-      }
+      if (snapshot.status?.state === TaskState.TASK_STATE_FAILED)
+        return { taskId: snapshot.id, message: entry };
+      return undefined;
+    };
+    let owner = this.messageOwner(run, message.messageId);
+    let resolvedFailed = false;
+    const checkedSpliceTaskId = owner?.fromSplice ? owner.taskId : undefined;
+    if (owner?.fromSplice) {
+      owner = await resolveTerminalOwner(owner.taskId);
+      resolvedFailed = Boolean(owner);
     }
-    if (!owner && message.taskId) {
-      const snapshot = await this.store.load(message.taskId, context);
-      if (snapshot && snapshot.contextId === contextId) {
-        const entry = snapshot.history.find((item) => item.messageId === message.messageId);
-        if (entry && snapshot.status?.state === TaskState.TASK_STATE_CANCELED)
-          throw new RequestMalformedError('Message was canceled and cannot be retried.');
-        if (entry && snapshot.status?.state === TaskState.TASK_STATE_FAILED)
-          owner = { taskId: snapshot.id, message: entry };
-      }
+    if (!owner && message.taskId && message.taskId !== checkedSpliceTaskId) {
+      owner = await resolveTerminalOwner(message.taskId);
+      resolvedFailed = Boolean(owner);
     }
-    if (!owner?.fromSplice && run.canceledMessages.has(message.messageId))
+    if (!resolvedFailed && run.canceledMessages.has(message.messageId))
       throw new RequestMalformedError('Message was canceled and cannot be retried.');
     if (!owner) return undefined;
     const parts = (item: Message) => JSON.stringify(item.parts.map((part) => Part.toJSON(part)));
@@ -2059,9 +2061,11 @@ export class NativeInbox implements A2aInbox {
         (candidate) => this.owner(run, candidate) === task,
       );
       const a2aMessage = this.protocolMessage(run, task, message);
+      let deferredSelected = false;
       if (message.source.kind === 'a2a' && run.unconfirmedAdmissions.size) {
         const unconfirmed = run.unconfirmedAdmissions.get(a2aMessage.messageId);
         if (unconfirmed) {
+          deferredSelected = true;
           await this.raceAbort(this.confirmAdmission(run, unconfirmed), detail.signal);
           if (
             task.settled ||
@@ -2074,6 +2078,9 @@ export class NativeInbox implements A2aInbox {
       }
       this.select(run, task);
       const selectedAt = task.selectedAt.get(message.id) ?? Date.now();
+      if (deferredSelected) {
+        this.observeInput('selected', run, message, { selectedAt, turn: detail.turn });
+      }
       const timing = { selectedAt, turn: detail.turn, step: detail.step };
       try {
         await this.flush(detail.agent.session);
@@ -2336,6 +2343,18 @@ export class NativeInbox implements A2aInbox {
     const taskId = task.task.id;
     task.discardInput = true;
     this.discard(run, taskId, true);
+    if (task.claimedInputs?.length) {
+      const committed = new Set(
+        run.entry.handle.agent.session
+          .snapshotEvents()
+          .flatMap((event) => (event.type === 'user/message' ? [event.data.id] : [])),
+      );
+      for (const message of task.claimedInputs) {
+        if (message.source.kind === 'a2a' && !committed.has(message.id)) {
+          this.recordCanceledMessage(run, message.source);
+        }
+      }
+    }
     task.controller.abort();
     task.settled = true;
     task.final = terminalStatusUpdate(taskId, contextId, 'canceled', 'Task canceled by request.');

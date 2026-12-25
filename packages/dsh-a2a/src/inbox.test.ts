@@ -80,7 +80,11 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-function harness(seed: SessionEvent[] = [], store = new MemoryTaskStore(), retainPending = false) {
+function harness(
+  seed: SessionEvent[] = [],
+  store: ManagedTaskStore = new MemoryTaskStore(),
+  retainPending = false,
+) {
   const ctx = new Context();
   contexts.push(ctx);
   const log = structuredClone(seed);
@@ -2446,7 +2450,7 @@ describe('native A2A inbox', () => {
       }),
     };
     const wrapped = new SanitizedTaskStore(customInner);
-    const f = harness([], wrapped as unknown as MemoryTaskStore, false);
+    const f = harness([], wrapped, false);
     const { port } = await f.start();
 
     // 1. Delayed injected checkpoint holds non-blocking ACK until inner.checkpoint resolves.
@@ -2733,7 +2737,7 @@ describe('native A2A inbox', () => {
       },
     };
     const wrappedStore = new SanitizedTaskStore(gatedInner);
-    const podG1 = harness([], wrappedStore as unknown as MemoryTaskStore, false);
+    const podG1 = harness([], wrappedStore, false);
     const { port: portG1 } = await podG1.start();
 
     const taskG = (
@@ -2864,14 +2868,93 @@ describe('native A2A inbox', () => {
 
     expect(beforeStepMessageIds).toEqual(['prep-run-1']);
     expect(f.consumed).toHaveLength(1);
+
+    // Also cover a successful gated flush on an unconfirmed claimed input:
+    // original claim timestamp is preserved and selected is emitted once after confirmation.
+    const observed: Array<{ phase: string; messageId?: string; selectedAt?: number }> = [];
+    const obsOff = f.ctx.on('a2a/inbox', (event) => {
+      if (event.messageId === 'prep-ok-2') {
+        observed.push({
+          phase: event.phase,
+          messageId: event.messageId,
+          selectedAt: event.selectedAt,
+        });
+      }
+    });
+    let releaseOkFirstStep!: () => void;
+    let releaseOkSecondFlush: (() => void) | undefined;
+    const okStepOff = f.ctx.on('a2a/before-step', async (detail) => {
+      if (detail.a2aMessage.messageId === 'prep-ok-1') {
+        await new Promise<void>((resolve) => {
+          releaseOkFirstStep = resolve;
+        });
+      }
+    });
+    try {
+      const okFirst = postRpc(port, 3, 'SendMessage', {
+        tenant: '',
+        message: {
+          messageId: 'prep-ok-1',
+          contextId: 'context',
+          role: 'ROLE_USER',
+          parts: [{ text: 'first-ok' }],
+        },
+      });
+      await vi.waitFor(() => expect(releaseOkFirstStep).toBeTypeOf('function'));
+
+      gateNextFlush = true;
+      releaseSecondFlush = undefined;
+      const okSecond = postRpc(port, 4, 'SendMessage', {
+        tenant: '',
+        message: {
+          messageId: 'prep-ok-2',
+          contextId: 'context',
+          role: 'ROLE_USER',
+          parts: [{ text: 'second-ok' }],
+        },
+      });
+      await vi.waitFor(() => expect(releaseSecondFlush).toBeTypeOf('function'));
+      releaseOkSecondFlush = releaseSecondFlush;
+
+      releaseOkFirstStep();
+      await okFirst;
+      await vi.waitFor(() => expect(f.agent.inbox.nextTurn).toHaveLength(0));
+      // Not selected yet before confirmation completes.
+      expect(observed.filter((e) => e.phase === 'selected')).toHaveLength(0);
+
+      releaseOkSecondFlush!();
+      const okSecondBody = await okSecond;
+      expect(okSecondBody.result.task.status.state).toBe('TASK_STATE_COMPLETED');
+      const selectedEvents = observed.filter((e) => e.phase === 'selected');
+      const preparedEvents = observed.filter((e) => e.phase === 'prepared');
+      expect(selectedEvents).toHaveLength(1);
+      expect(preparedEvents).toHaveLength(1);
+      expect(selectedEvents[0]!.selectedAt).toBe(preparedEvents[0]!.selectedAt);
+    } finally {
+      obsOff();
+      okStepOff();
+    }
   });
 
-  it('rejects retrying a claimed input whose task was canceled before user/message across restart', async () => {
+  it('rejects retrying a claimed input whose task was canceled before user/message both live and across restart', async () => {
     const inner = new MemoryTaskStore();
     const store1 = new SanitizedTaskStore(inner);
-    const pod1 = harness([], store1 as unknown as MemoryTaskStore, false);
+    const pod1 = harness([], store1, false);
     let releaseBeforeStep!: () => void;
     let claimedTaskId!: string;
+    let releaseCancelFlush: (() => void) | undefined;
+    let gateCancelFlush = false;
+    pod1.ctx.provide('sessions', {
+      flush: vi.fn(async () => {
+        if (gateCancelFlush) {
+          gateCancelFlush = false;
+          await new Promise<void>((resolve) => {
+            releaseCancelFlush = resolve;
+          });
+        }
+        return true;
+      }),
+    } as never);
     pod1.ctx.on('a2a/before-step', async (detail) => {
       claimedTaskId = detail.taskId;
       await new Promise<void>((resolve) => {
@@ -2890,10 +2973,39 @@ describe('native A2A inbox', () => {
       },
     });
     await vi.waitFor(() => expect(releaseBeforeStep).toBeTypeOf('function'));
+
+    // Gate cancel's flush and retry live while cancel is in flight, then again after cancel settles.
+    gateCancelFlush = true;
     const canceling = pod1.native.cancel(claimedTaskId);
+    await vi.waitFor(() => expect(releaseCancelFlush).toBeTypeOf('function'));
+    const liveRetryDuringCancel = await postRpc(port1, 2, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'claimed-cancel-1',
+        contextId: 'context',
+        role: 'ROLE_USER',
+        parts: [{ text: 'cancel-while-claimed' }],
+      },
+    });
+    expect(liveRetryDuringCancel.error?.code).toBe(-32602);
+
+    releaseCancelFlush!();
     releaseBeforeStep();
     await Promise.all([firstReq, canceling]);
     await pod1.agent.whenIdle();
+
+    const liveRetryAfterCancel = await postRpc(port1, 3, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'claimed-cancel-1',
+        contextId: 'context',
+        role: 'ROLE_USER',
+        parts: [{ text: 'cancel-while-claimed' }],
+      },
+    });
+    expect(liveRetryAfterCancel.error?.code).toBe(-32602);
 
     const saved = await inner.load(claimedTaskId, new ServerCallContext());
     expect(saved?.status?.state).toBe(TaskState.TASK_STATE_CANCELED);
@@ -2901,9 +3013,9 @@ describe('native A2A inbox', () => {
 
     // Restart with the same log and store, then resend same contextId + messageId WITHOUT taskId.
     const store2 = new SanitizedTaskStore(inner);
-    const pod2 = harness(structuredClone(pod1.log), store2 as unknown as MemoryTaskStore, false);
+    const pod2 = harness(structuredClone(pod1.log), store2, false);
     const { port: port2 } = await pod2.start();
-    const retryAfterRestart = await postRpc(port2, 2, 'SendMessage', {
+    const retryAfterRestart = await postRpc(port2, 4, 'SendMessage', {
       tenant: '',
       message: {
         messageId: 'claimed-cancel-1',
