@@ -4482,4 +4482,58 @@ describe('graceful retention', () => {
     expect(coldRetry.error?.code).toBe(-32602);
     expect(second.adapter.requests).toHaveLength(0);
   });
+
+  it('does not re-execute a completed message when cold retry hits a transient sessions.flush failure', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'a2a-cold-retry-flush-fault-'));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const first = await host(root, [textResponse('done-once')], 'cancel');
+    const message = {
+      messageId: 'cold-completed-msg',
+      contextId: 'graceful',
+      role: 'ROLE_USER',
+      parts: [{ text: 'complete-once' }],
+    };
+    const created = await first.rpc('SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: false },
+      message,
+    });
+    expect(created.error).toBeUndefined();
+    const originalTaskId = created.result.task.id;
+    expect(created.result.task.status.state).toBe('TASK_STATE_COMPLETED');
+    await first.ctx.fiber.dispose();
+
+    const second = await host(root, [textResponse('should-never-run')], 'cancel');
+    let failFlushOnce = true;
+    const realFlush = second.ctx.sessions.flush.bind(second.ctx.sessions);
+    const flushSpy = vi.spyOn(second.ctx.sessions, 'flush').mockImplementation(async (session) => {
+      if (failFlushOnce) {
+        failFlushOnce = false;
+        throw new Error('transient cold flush failure');
+      }
+      return realFlush(session);
+    });
+    try {
+      const failedLookup = await second.rpc('SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: false },
+        message,
+      });
+      expect(failedLookup.error).toBeDefined();
+      expect(second.adapter.requests).toHaveLength(0);
+
+      // Once flush recovers, retrying returns the original completed task with zero new model calls.
+      const recoveredRetry = await second.rpc('SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: false },
+        message,
+      });
+      expect(recoveredRetry.error).toBeUndefined();
+      expect(recoveredRetry.result.task.id).toBe(originalTaskId);
+      expect(recoveredRetry.result.task.status.state).toBe('TASK_STATE_COMPLETED');
+      expect(second.adapter.requests).toHaveLength(0);
+    } finally {
+      flushSpy.mockRestore();
+    }
+  });
 });

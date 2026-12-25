@@ -209,27 +209,15 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
       run: <T>(work: () => T): T => admissionReply.run(state, work),
     };
   }
-  const taskBuses = new Map<
-    string,
-    {
-      broadcast: DefaultExecutionEventBus;
-      requests: Set<DefaultExecutionEventBus>;
-      replay: AgentExecutionEvent[];
-      cleanupPending?: boolean;
-    }
-  >();
+  type TaskBusRecord = {
+    broadcast: DefaultExecutionEventBus;
+    requests: Set<DefaultExecutionEventBus>;
+    replay: AgentExecutionEvent[];
+    cleanupPending?: boolean;
+  };
+  const taskBuses = new Map<string, TaskBusRecord>();
   const ownedTasks = new Set<string>();
-  const finalizeTaskCleanup = (
-    taskId: string,
-    task:
-      | {
-          broadcast: DefaultExecutionEventBus;
-          requests: Set<DefaultExecutionEventBus>;
-          replay: AgentExecutionEvent[];
-          cleanupPending?: boolean;
-        }
-      | undefined,
-  ) => {
+  const finalizeTaskCleanup = (taskId: string, task: TaskBusRecord | undefined) => {
     task?.broadcast.finished();
     task?.broadcast.removeAllListeners();
     if (!task || taskBuses.get(taskId) === task) {
@@ -841,6 +829,7 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
   return {
     restoreTask(task: Task, context: ServerCallContext) {
       const bus = busManager.createOrGetByTaskId(task.id);
+      busManager.cleanupByTaskId(task.id);
       const queue = new ExecutionEventQueue(bus);
       const result = new ResultManager(options.taskStore, context);
       void (async () => {

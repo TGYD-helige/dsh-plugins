@@ -1444,12 +1444,7 @@ export class NativeInbox implements A2aInbox {
         : undefined;
     const contextId = message.contextId || initialTask?.contextId;
     if (!message.messageId || !contextId) return undefined;
-    let run: ContextRun;
-    try {
-      run = await this.context(contextId, context);
-    } catch {
-      return undefined; // execute reports the same failure on the request's own task
-    }
+    const run = await this.context(contextId, context);
     const parts = (item: Message) => JSON.stringify(item.parts.map((part) => Part.toJSON(part)));
     const assertMatchingParts = (existing: Message) => {
       if (parts(existing) !== parts(message))
