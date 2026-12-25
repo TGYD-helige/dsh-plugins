@@ -1004,11 +1004,7 @@ export class NativeInbox implements A2aInbox {
   private async recoverRetained(run: ContextRun, context: ServerCallContext): Promise<void> {
     if (!this.retainPending) return;
     const agent = run.entry.handle.agent;
-    const committed = new Set(
-      agent.session
-        .snapshotEvents()
-        .flatMap((event) => (event.type === 'user/message' ? [event.data.id] : [])),
-    );
+    const committed = this.committedMessageIds(run);
     const snapshots: Task[] = [];
     const inputs: Array<{ position: number; target: InboxTarget; message: UserMessage }> = [];
     let pageToken = '';
@@ -1467,26 +1463,24 @@ export class NativeInbox implements A2aInbox {
     }
     // Settled tasks are not resident after a restart; their input persists in the session.
     const encoded = JSON.stringify(messageId);
-    for (const item of this.pending(run)) {
-      const source = item.source;
-      if (source?.kind !== 'a2a' || !source.message.includes(encoded)) continue;
+    const matchSource = (source: UserMessage['source'] | undefined) => {
+      if (source?.kind !== 'a2a' || !source.message.includes(encoded)) return undefined;
       const message = Message.fromJSON(JSON.parse(source.message));
-      if (message.messageId === messageId) return { taskId: source.taskId, message };
+      return message.messageId === messageId ? { taskId: source.taskId, message } : undefined;
+    };
+    for (const item of this.pending(run)) {
+      const matched = matchSource(item.source);
+      if (matched) return matched;
     }
     let splicedFallback: { taskId: string; message: Message; fromSplice: true } | undefined;
     for (const event of run.entry.handle.agent.session.snapshotEvents()) {
       if (event.type === 'user/message') {
-        const source = event.data.source;
-        if (source?.kind !== 'a2a' || !source.message.includes(encoded)) continue;
-        const message = Message.fromJSON(JSON.parse(source.message));
-        if (message.messageId === messageId) return { taskId: source.taskId, message };
+        const matched = matchSource(event.data.source);
+        if (matched) return matched;
       } else if (event.type === 'agent/inbox/spliced') {
         for (const inserted of event.data.inserted) {
-          const source = inserted.source;
-          if (source?.kind !== 'a2a' || !source.message.includes(encoded)) continue;
-          const message = Message.fromJSON(JSON.parse(source.message));
-          if (message.messageId === messageId)
-            splicedFallback = { taskId: source.taskId, message, fromSplice: true };
+          const matched = matchSource(inserted.source);
+          if (matched) splicedFallback = { ...matched, fromSplice: true };
         }
       }
     }
@@ -2527,7 +2521,13 @@ export class NativeInbox implements A2aInbox {
   async wake(contextId: string, expectedIds?: ReadonlySet<string>): Promise<string[]> {
     const run = await this.context(contextId);
     if (run.pendingRequeue) await run.pendingRequeue;
-    if (!run.active && !run.discardInput && !this.stopping) this.requeueClaimed(run);
+    if (
+      run.entry.handle.agent.status === 'idle' &&
+      !run.active &&
+      !run.discardInput &&
+      !this.stopping
+    )
+      this.requeueClaimed(run);
     const pending = this.pending(run);
     const cancelingActive = Boolean(
       run.active &&
@@ -2682,13 +2682,7 @@ export class NativeInbox implements A2aInbox {
           failures.push(error);
         } finally {
           const targets: InboxTarget[] = ['next-step', 'next-turn'];
-          const committed = this.retainPending
-            ? new Set(
-                run.entry.handle.agent.session
-                  .snapshotEvents()
-                  .flatMap((event) => (event.type === 'user/message' ? [event.data.id] : [])),
-              )
-            : new Set<string>();
+          const committed = this.retainPending ? this.committedMessageIds(run) : new Set<string>();
           const retainedByTask = new Map<
             string,
             Array<{ message: UserMessage; target: InboxTarget; position: number }>

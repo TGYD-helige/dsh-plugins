@@ -4062,4 +4062,75 @@ describe('graceful retention', () => {
       errors.mockRestore();
     }
   });
+
+  it('does not duplicate an in-flight claimed input when wake is called before unconfirmed admission flush settles', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'a2a-wake-inflight-unconfirmed-'));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const f = await host(root, [textResponse('done-A'), textResponse('done-B')], 'cancel');
+    const agent = await f.inbox.resolve('graceful');
+
+    let releaseA!: () => void;
+    let holdA = true;
+    f.ctx.on('a2a/before-step', async () => {
+      if (holdA) {
+        holdA = false;
+        await new Promise<void>((resolve) => {
+          releaseA = resolve;
+        });
+      }
+    });
+
+    const taskA = await f.send('turn-A');
+    await expect.poll(() => typeof releaseA).toBe('function');
+
+    // Gate B's admission flush while A is held in before-step.
+    let releaseFlushB!: () => void;
+    let gateFlushB = true;
+    const realFlush = f.ctx.sessions.flush.bind(f.ctx.sessions);
+    const flushSpy = vi.spyOn(f.ctx.sessions, 'flush').mockImplementation(async (session) => {
+      if (gateFlushB) {
+        gateFlushB = false;
+        await new Promise<void>((resolve) => {
+          releaseFlushB = resolve;
+        });
+      }
+      return realFlush(session);
+    });
+
+    let bClaimed = false;
+    f.ctx.on('agent/inbox/claimed', ({ message }) => {
+      if (message.content[0]?.type === 'text' && message.content[0].text === 'turn-B')
+        bClaimed = true;
+    });
+
+    try {
+      const sendingB = f.send('turn-B');
+      await expect.poll(() => typeof releaseFlushB).toBe('function');
+
+      // Release A so the driver finishes A and claims B while B's admission flush is still gated.
+      releaseA();
+      await expect.poll(() => bClaimed).toBe(true);
+      expect(agent.status).toBe('running');
+
+      // Calling wake while B is claimed and unconfirmed (run.active is still empty) must not duplicate B.
+      await f.inbox.wake('graceful');
+      releaseFlushB();
+      const taskB = await sendingB;
+
+      await expect
+        .poll(async () => (await f.rpc('GetTask', { id: taskB.id })).result.status.state)
+        .toBe('TASK_STATE_COMPLETED');
+      expect((await f.rpc('GetTask', { id: taskA.id })).result.status.state).toBe(
+        'TASK_STATE_COMPLETED',
+      );
+      expect(f.adapter.requests).toHaveLength(2);
+      const userMessages = agent.session
+        .snapshotEvents()
+        .filter((event) => event.type === 'user/message')
+        .map((event) => event.data.content[0].text);
+      expect(userMessages).toEqual(['turn-A', 'turn-B']);
+    } finally {
+      flushSpy.mockRestore();
+    }
+  });
 });
