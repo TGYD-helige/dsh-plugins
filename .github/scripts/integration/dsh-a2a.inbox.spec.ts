@@ -4211,4 +4211,49 @@ describe('graceful retention', () => {
       .map((event) => event.data.content[0].text);
     expect(userMessages).toEqual(['a2a-A', 'native-B']);
   });
+
+  it('restores the wake token without losing or duplicating native B when agent.send fails once during mixed-source wake', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'a2a-mixed-source-send-fail-'));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const f = await host(root, [textResponse('done-A'), textResponse('done-B')], 'cancel');
+    const taskA = await f.send('a2a-A', { wakeup: false });
+    const agent = await f.inbox.resolve('graceful');
+    await expect.poll(() => agent.inbox.nextTurn.length).toBe(1);
+    const [msgA] = agent.inbox.nextTurn;
+
+    const nativeB = createUserMessage({
+      content: [{ type: 'text', text: 'native-B' }],
+      source: { kind: 'user' },
+    });
+    agent.inbox.append('next-turn', nativeB);
+    expect(agent.inbox.nextTurn.map((m) => m.id)).toEqual([msgA.id, nativeB.id]);
+
+    let failOnce = true;
+    const realSend = agent.send.bind(agent);
+    agent.send = ((...args) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error('transient send failure before reinsertion');
+      }
+      return realSend(...args);
+    }) as typeof agent.send;
+
+    await expect(f.inbox.wake('graceful', new Set([msgA.id]))).rejects.toThrow(
+      'transient send failure before reinsertion',
+    );
+    expect(agent.inbox.nextTurn.map((m) => m.id)).toEqual([msgA.id, nativeB.id]);
+
+    await f.inbox.wake('graceful', new Set([msgA.id]));
+    await expect
+      .poll(async () => (await f.rpc('GetTask', { id: taskA.id })).result.status.state)
+      .toBe('TASK_STATE_COMPLETED');
+    await agent.whenIdle();
+
+    expect(f.adapter.requests).toHaveLength(2);
+    const userMessages = agent.session
+      .snapshotEvents()
+      .filter((event) => event.type === 'user/message')
+      .map((event) => event.data.content[0].text);
+    expect(userMessages).toEqual(['a2a-A', 'native-B']);
+  });
 });

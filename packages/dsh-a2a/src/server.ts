@@ -352,8 +352,12 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
         throw new RequestMalformedError(error instanceof Error ? error.message : String(error));
       }
     }
-    private async retriedTask(message: Message | undefined, context: ServerCallContext) {
-      return message && options.inbox?.retriedTask(message, context);
+    private async retriedTask(
+      message: Message | undefined,
+      context: ServerCallContext,
+      onReserve?: (release: () => void) => void,
+    ) {
+      return message && options.inbox?.retriedTask(message, context, onReserve);
     }
     /** Follow a retried message's original task until it settles, as the first send did. */
     private async *followRetry(
@@ -385,8 +389,13 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
       const release = guardApproval(args[0].message);
       const admission = await acquireAdmission(args[0].message);
       let releaseAdmission: undefined | (() => void);
+      let releaseRetryReservation: undefined | (() => void);
       try {
-        const retried = release ? undefined : await this.retriedTask(args[0].message, args[1]);
+        const retried = release
+          ? undefined
+          : await this.retriedTask(args[0].message, args[1], (fn) => {
+              releaseRetryReservation = fn;
+            });
         if (retried) {
           admission.release();
           const follow = !args[0].configuration?.returnImmediately;
@@ -405,6 +414,7 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
           admission.run(() => super.sendMessage(...args)),
         );
       } finally {
+        releaseRetryReservation?.();
         admission.release();
         releaseAdmission?.();
         release?.();
@@ -417,8 +427,13 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
       const release = guardApproval(args[0].message);
       const admission = await acquireAdmission(args[0].message);
       let releaseAdmission: undefined | (() => void);
+      let releaseRetryReservation: undefined | (() => void);
       try {
-        const retried = release ? undefined : await this.retriedTask(args[0].message, args[1]);
+        const retried = release
+          ? undefined
+          : await this.retriedTask(args[0].message, args[1], (fn) => {
+              releaseRetryReservation = fn;
+            });
         if (retried) {
           admission.release();
           yield* this.followRetry(retried, args[0], args[1], true);
@@ -437,6 +452,7 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
           if (release) await stream.return(undefined);
         }
       } finally {
+        releaseRetryReservation?.();
         admission.release();
         releaseAdmission?.();
         release?.();

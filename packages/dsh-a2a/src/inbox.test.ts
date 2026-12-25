@@ -3410,9 +3410,10 @@ describe('native A2A inbox', () => {
     // Retry with same contextId, messageId and parts WITHOUT taskId during checkpoint must share task A.
     let retryEntered = false;
     const realRetriedTask = f.native.retriedTask.bind(f.native);
-    const retriedSpy = vi.spyOn(f.native, 'retriedTask').mockImplementation((msg, ctx) => {
-      if (msg.messageId === 'cp-retry-B' || msg.messageId === 'cp-cancel-B') retryEntered = true;
-      return realRetriedTask(msg, ctx);
+    const retriedSpy = vi.spyOn(f.native, 'retriedTask').mockImplementation((...args) => {
+      if (args[0].messageId === 'cp-retry-B' || args[0].messageId === 'cp-cancel-B')
+        retryEntered = true;
+      return realRetriedTask(...args);
     });
     try {
       let sameRetrySettled = false;
@@ -3499,6 +3500,94 @@ describe('native A2A inbox', () => {
       expect(listed.tasks.map((t) => t.id)).toEqual([taskA.id]);
     } finally {
       retriedSpy.mockRestore();
+    }
+  });
+
+  it('coalesces two concurrent requests for the same messageId with and without taskId before either enters admit', async () => {
+    const inner = new MemoryTaskStore();
+    const store = new SanitizedTaskStore(inner);
+    const f = harness([], store, false);
+    const { port } = await f.start();
+
+    const taskA = (
+      await postRpc(port, 40, 'SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: true },
+        message: {
+          messageId: 'race-base-A',
+          contextId: 'context',
+          role: 'ROLE_USER',
+          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+          parts: [{ text: 'base' }],
+        },
+      })
+    ).result.task;
+
+    // Gate both concurrent requests inside beforeMessage (after retriedTask returned) or
+    // right as both enter retriedTask together with and without taskId.
+    let entered = 0;
+    let releaseBoth!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseBoth = resolve;
+    });
+    const realRetried = f.native.retriedTask.bind(f.native);
+    const spy = vi.spyOn(f.native, 'retriedTask').mockImplementation(async (...args) => {
+      if (args[0].messageId === 'race-dup-B') {
+        entered++;
+        if (entered === 2) releaseBoth();
+        await gate;
+      }
+      return realRetried(...args);
+    });
+    try {
+      const withTaskId = postRpc(port, 41, 'SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: true },
+        message: {
+          messageId: 'race-dup-B',
+          contextId: 'context',
+          taskId: taskA.id,
+          role: 'ROLE_USER',
+          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+          parts: [{ text: 'same-payload' }],
+        },
+      });
+      const withoutTaskId = postRpc(port, 42, 'SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: true },
+        message: {
+          messageId: 'race-dup-B',
+          contextId: 'context',
+          role: 'ROLE_USER',
+          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+          parts: [{ text: 'same-payload' }],
+        },
+      });
+      const [res1, res2] = await Promise.all([withTaskId, withoutTaskId]);
+      expect(res1.error).toBeUndefined();
+      expect(res2.error).toBeUndefined();
+      expect(res1.result.task.id).toBe(res2.result.task.id);
+      expect(res1.result.task.status.state).toBe('TASK_STATE_SUBMITTED');
+      expect(res2.result.task.status.state).toBe('TASK_STATE_SUBMITTED');
+
+      const listed = await inner.list(
+        {
+          tenant: '',
+          contextId: 'context',
+          pageSize: 10,
+          pageToken: '',
+          status: TaskState.TASK_STATE_UNSPECIFIED,
+          statusTimestampAfter: undefined,
+        },
+        new ServerCallContext(),
+      );
+      expect(listed.tasks.every((t) => t.status?.state === TaskState.TASK_STATE_SUBMITTED)).toBe(
+        true,
+      );
+      expect(listed.tasks.map((t) => t.id)).toContain(res1.result.task.id);
+      expect(listed.tasks.length).toBe(res1.result.task.id === taskA.id ? 1 : 2);
+    } finally {
+      spy.mockRestore();
     }
   });
 });
