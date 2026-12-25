@@ -4261,6 +4261,23 @@ describe('graceful retention', () => {
     expect(userMessages).toEqual(['a2a-A', 'native-B']);
   });
 
+  const injectWakeFailures = (agent: Agent, count: number) => {
+    let remaining = count;
+    let calls = 0;
+    const realSend = agent.send.bind(agent);
+    agent.send = ((message, target, wakeup) => {
+      if (wakeup) {
+        calls++;
+        if (remaining > 0) {
+          remaining--;
+          throw new Error('transient wake send failure');
+        }
+      }
+      return realSend(message, target, wakeup);
+    }) as typeof agent.send;
+    return () => calls;
+  };
+
   it('retries waking a follow-up after an initial wakeAgent send failure and consumes each input once', async () => {
     const root = await mkdtemp(join(tmpdir(), 'a2a-wakeup-followup-retry-'));
     cleanups.push(() => rm(root, { recursive: true, force: true }));
@@ -4269,19 +4286,7 @@ describe('graceful retention', () => {
     const agent = await f.inbox.resolve('graceful');
     await expect.poll(() => agent.inbox.nextTurn.length).toBe(1);
 
-    let failWakeOnce = true;
-    let wakeSendCalls = 0;
-    const realSend = agent.send.bind(agent);
-    agent.send = ((message, target, wakeup) => {
-      if (wakeup) {
-        wakeSendCalls++;
-        if (failWakeOnce) {
-          failWakeOnce = false;
-          throw new Error('transient wake send failure');
-        }
-      }
-      return realSend(message, target, wakeup);
-    }) as typeof agent.send;
+    const wakeCalls = injectWakeFailures(agent, 1);
 
     // First waking follow-up fails during wakeAgent; retry with same messageId must wake and consume both once.
     const followupMessage = {
@@ -4298,7 +4303,7 @@ describe('graceful retention', () => {
       message: followupMessage,
     });
     expect(firstRes.error?.code).toBe(-32602);
-    expect(wakeSendCalls).toBe(1);
+    expect(wakeCalls()).toBe(1);
 
     const retryRes = await f.rpc('SendMessage', {
       tenant: '',
@@ -4307,7 +4312,7 @@ describe('graceful retention', () => {
     });
     expect(retryRes.error).toBeUndefined();
     expect(retryRes.result.task.id).toBe(taskA.id);
-    expect(wakeSendCalls).toBe(2);
+    expect(wakeCalls()).toBe(2);
 
     await expect
       .poll(async () => (await f.rpc('GetTask', { id: taskA.id })).result.status.state)
@@ -4320,25 +4325,44 @@ describe('graceful retention', () => {
     expect(userMessages).toEqual(['parked-A', 'followup-B']);
   });
 
-  it('retries waking an initial send after wakeAgent send failure and completes once', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'a2a-wakeup-initial-retry-'));
-    cleanups.push(() => rm(root, { recursive: true, force: true }));
-    const f = await host(root, [textResponse('done-initial')], 'cancel');
-    const agent = await f.inbox.resolve('graceful');
+  it('recovers a blocking initial send after a one-shot wake failure without manual resend and preserves retry on exhaustion', async () => {
+    // 1. Single blocking caller (returnImmediately=false), 1 transient wake failure:
+    //    bounded recovery wakes and completes once with no manual resend.
+    const root1 = await mkdtemp(join(tmpdir(), 'a2a-wakeup-initial-blocking-'));
+    cleanups.push(() => rm(root1, { recursive: true, force: true }));
+    const f1 = await host(root1, [textResponse('done-blocking')], 'cancel');
+    const agent1 = await f1.inbox.resolve('graceful');
+    const wakeCalls1 = injectWakeFailures(agent1, 1);
 
-    let failWakeOnce = true;
-    let wakeSendCalls = 0;
-    const realSend = agent.send.bind(agent);
-    agent.send = ((message, target, wakeup) => {
-      if (wakeup) {
-        wakeSendCalls++;
-        if (failWakeOnce) {
-          failWakeOnce = false;
-          throw new Error('transient initial wake send failure');
-        }
-      }
-      return realSend(message, target, wakeup);
-    }) as typeof agent.send;
+    const blockingRes = await f1.rpc('SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: false },
+      message: {
+        messageId: 'wake-blocking-single',
+        contextId: 'graceful',
+        role: 'ROLE_USER',
+        metadata: { [INBOX_EXTENSION]: { wakeup: true } },
+        parts: [{ text: 'blocking-A' }],
+      },
+    });
+    expect(blockingRes.error).toBeUndefined();
+    expect(blockingRes.result.task.status.state).toBe('TASK_STATE_COMPLETED');
+    expect(wakeCalls1()).toBe(2);
+    expect(f1.adapter.requests).toHaveLength(1);
+    expect(
+      agent1.session
+        .snapshotEvents()
+        .filter((event) => event.type === 'user/message')
+        .map((event) => event.data.content[0].text),
+    ).toEqual(['blocking-A']);
+
+    // 2. Exhausted bounded recovery (2 consecutive wake failures):
+    //    blocking caller unblocks as SUBMITTED with durable input preserved, and a retry completes it once.
+    const root2 = await mkdtemp(join(tmpdir(), 'a2a-wakeup-initial-exhausted-'));
+    cleanups.push(() => rm(root2, { recursive: true, force: true }));
+    const f2 = await host(root2, [textResponse('done-retry')], 'cancel');
+    const agent2 = await f2.inbox.resolve('graceful');
+    const wakeCalls2 = injectWakeFailures(agent2, 2);
 
     const initialMessage = {
       messageId: 'wake-retry-initial',
@@ -4347,35 +4371,74 @@ describe('graceful retention', () => {
       metadata: { [INBOX_EXTENSION]: { wakeup: true } },
       parts: [{ text: 'initial-A' }],
     };
-    const firstRes = await f.rpc('SendMessage', {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const firstRes = await f2.rpc('SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: false },
+        message: initialMessage,
+      });
+      expect(firstRes.error).toBeUndefined();
+      const taskId = firstRes.result.task.id;
+      expect(firstRes.result.task.status.state).toBe('TASK_STATE_SUBMITTED');
+      expect(wakeCalls2()).toBe(2);
+      expect(agent2.inbox.nextTurn).toHaveLength(1);
+
+      const retryRes = await f2.rpc('SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: true },
+        message: initialMessage,
+      });
+      expect(retryRes.error).toBeUndefined();
+      expect(retryRes.result.task.id).toBe(taskId);
+      expect(wakeCalls2()).toBe(3);
+
+      await expect
+        .poll(async () => (await f2.rpc('GetTask', { id: taskId })).result.status.state)
+        .toBe('TASK_STATE_COMPLETED');
+      await agent2.whenIdle();
+      expect(f2.adapter.requests).toHaveLength(1);
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  it('rejects retrying a committed message whose task was canceled both live and after restart', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'a2a-committed-cancel-retry-'));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const first = await host(root, ['hang'], 'cancel');
+    const message = {
+      messageId: 'committed-cancel-msg',
+      contextId: 'graceful',
+      role: 'ROLE_USER',
+      parts: [{ text: 'commit-then-cancel' }],
+    };
+    const created = await first.rpc('SendMessage', {
       tenant: '',
       configuration: { returnImmediately: true },
-      message: initialMessage,
+      message,
     });
-    expect(firstRes.error).toBeUndefined();
-    const taskId = firstRes.result.task.id;
-    expect(firstRes.result.task.status.state).toBe('TASK_STATE_SUBMITTED');
-    await expect.poll(() => wakeSendCalls).toBe(1);
-    expect(agent.inbox.nextTurn).toHaveLength(1);
+    const taskId = created.result.task.id;
+    await expect.poll(() => first.adapter.requests.length).toBe(1);
+    expect((await first.rpc('CancelTask', { id: taskId })).result.status.state).toBe(
+      'TASK_STATE_CANCELED',
+    );
 
-    const retryRes = await f.rpc('SendMessage', {
+    const liveRetry = await first.rpc('SendMessage', {
       tenant: '',
       configuration: { returnImmediately: true },
-      message: initialMessage,
+      message,
     });
-    expect(retryRes.error).toBeUndefined();
-    expect(retryRes.result.task.id).toBe(taskId);
-    expect(wakeSendCalls).toBe(2);
+    expect(liveRetry.error?.code).toBe(-32602);
 
-    await expect
-      .poll(async () => (await f.rpc('GetTask', { id: taskId })).result.status.state)
-      .toBe('TASK_STATE_COMPLETED');
-    await agent.whenIdle();
-    expect(f.adapter.requests).toHaveLength(1);
-    const userMessages = agent.session
-      .snapshotEvents()
-      .filter((event) => event.type === 'user/message')
-      .map((event) => event.data.content[0].text);
-    expect(userMessages).toEqual(['initial-A']);
+    await first.ctx.fiber.dispose();
+    const second = await host(root, [textResponse('should-not-run')], 'cancel');
+    const coldRetry = await second.rpc('SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message,
+    });
+    expect(coldRetry.error?.code).toBe(-32602);
+    expect(second.adapter.requests).toHaveLength(0);
   });
 });

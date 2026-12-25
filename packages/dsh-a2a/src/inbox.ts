@@ -2013,21 +2013,27 @@ export class NativeInbox implements A2aInbox {
         return;
       }
       if (durablyAdmitted && task?.settled) return;
-      if (
-        durablyAdmitted &&
-        task &&
-        !task.settled &&
-        run?.unconfirmedAdmissions.has(userMessage.messageId)
-      ) {
-        if (!ownsTask) {
-          snapshotTask();
-          return;
-        }
-        await task.done;
-        return;
-      }
       if (durablyAdmitted && task && !ownsTask) {
         snapshotTask();
+        return;
+      }
+      if (durablyAdmitted && task && run?.unconfirmedAdmissions.has(userMessage.messageId)) {
+        const pending = run.unconfirmedAdmissions.get(userMessage.messageId);
+        try {
+          if (pending) await this.confirmAdmission(run, pending);
+          this.settle(run, task);
+          await task.done;
+        } catch (retryError) {
+          console.error('[dsh-a2a] bounded wake recovery failed:', retryError);
+          if (this.server && task.bus === bus) {
+            const detachedBus = coalesceStreamUpdates(
+              this.server.restoreTask(structuredClone(task.task), task.context),
+              this.streamUpdateIntervalMs,
+            );
+            task.bus = detachedBus;
+            void task.done.finally(() => detachedBus.finished());
+          }
+        }
         return;
       }
       const text = error instanceof Error ? error.message : String(error);

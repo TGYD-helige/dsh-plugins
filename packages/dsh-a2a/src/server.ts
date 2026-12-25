@@ -376,6 +376,8 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
         { ...request, historyLength: params.configuration?.historyLength },
         context,
       );
+      if (task.status?.state === TaskState.TASK_STATE_CANCELED)
+        throw new RequestMalformedError('Message was canceled and cannot be retried.');
       if (!follow || !isWorking(task.status?.state)) {
         yield { payload: { $case: 'task', value: task } };
         return;
