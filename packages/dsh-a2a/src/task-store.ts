@@ -32,6 +32,10 @@ function inboxMetadata(message: Message): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
 }
 
+export function isInboxInputPending(message: Message): boolean {
+  return inboxMetadata(message).inboxPending === true;
+}
+
 export function markInboxInputPending(message: Message): Message {
   return {
     ...message,
@@ -275,7 +279,9 @@ export class SanitizedTaskStore implements ManagedTaskStore {
     if (!checkpoint && state !== undefined && this.lastState.get(task.id) === state) return;
     const snapshot = sanitizeTask({ ...task, history });
     const write = (this.writes.get(task.id) ?? Promise.resolve()).then(async () => {
-      await this.inner.save(snapshot, context);
+      await (checkpoint && this.inner.checkpoint
+        ? this.inner.checkpoint(snapshot, context)
+        : this.inner.save(snapshot, context));
       // A concurrent load must see committed state, not this save's pending one.
       const current = this.liveHistory.get(task.id);
       if (current?.scope === scope) current.committed = structuredClone(snapshot);

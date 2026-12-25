@@ -12,7 +12,7 @@ import { A2aBridge } from './bridge.js';
 import { DshAgentExecutor } from './executor.js';
 import { INBOX_EXTENSION, NativeInbox } from './inbox.js';
 import { startA2aServer } from './server.js';
-import { MemoryTaskStore } from './task-store.js';
+import { type ManagedTaskStore, MemoryTaskStore, SanitizedTaskStore } from './task-store.js';
 
 const contexts: Context[] = [];
 const cleanups: Array<() => Promise<void>> = [];
@@ -2127,5 +2127,214 @@ describe('native A2A inbox', () => {
     await vi.waitFor(() => expect(pod3.consumed).toHaveLength(1));
     const finalT1 = await durableStore.load(t1.id, new ServerCallContext());
     expect(finalT1?.status?.state).toBe(TaskState.TASK_STATE_COMPLETED);
+  });
+
+  it('reconciles orphaned inboxPending history after restart between checkpoint and flush while preserving explicit cancellations', async () => {
+    // Part 1: Split state — A is durably queued, follow-up B reaches TaskStore checkpoint,
+    // then Pod 1 dies before session/flush persists B.
+    const durableStore = new MemoryTaskStore();
+    const pod1 = harness([], durableStore, false);
+    const { port: port1 } = await pod1.start();
+
+    const taskA = (
+      await postRpc(port1, 1, 'SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: true },
+        message: {
+          messageId: 'split-A',
+          contextId: 'context',
+          role: 'ROLE_USER',
+          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+          parts: [{ text: 'msg-A' }],
+        },
+      })
+    ).result.task;
+    // Capture archive snapshot containing ONLY A before follow-up B is flushed.
+    const archivedLogOnlyA = structuredClone(pod1.log);
+
+    // Block B's flush after TaskStore checkpoint has written B to durableStore.
+    pod1.ctx.provide('sessions', {
+      flush: vi.fn(async () => {
+        throw new Error('pod1 crashed before session flush');
+      }),
+    } as never);
+    const failB = await postRpc(port1, 2, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'split-B',
+        contextId: 'context',
+        taskId: taskA.id,
+        role: 'ROLE_USER',
+        parts: [{ text: 'msg-B' }],
+      },
+    });
+    expect(failB.error).toBeDefined();
+    // Confirm durableStore has both A and B (split state vs archivedLogOnlyA).
+    const splitSnapshot = await durableStore.load(taskA.id, new ServerCallContext());
+    expect(splitSnapshot?.history.map((m) => m.messageId)).toEqual(['split-A', 'split-B']);
+
+    // Pod 2 starts cold with archivedLogOnlyA and durableStore.
+    const pod2 = harness(archivedLogOnlyA, durableStore, false);
+    const { port: port2 } = await pod2.start();
+    await pod2.native.resolve('context');
+
+    const retryMsgB = Message.fromJSON({
+      messageId: 'split-B',
+      contextId: 'context',
+      taskId: taskA.id,
+      role: 'ROLE_USER',
+      parts: [{ text: 'msg-B' }],
+    });
+    // retriedTask(B) must NOT return taskA.id (which would falsely follow A without running B).
+    expect(await pod2.native.retriedTask(retryMsgB, new ServerCallContext())).toBeUndefined();
+
+    // Retrying SendMessage(B) safely re-admits B onto taskA and executes BOTH A and B.
+    const retriedB = await postRpc(port2, 3, 'SendMessage', {
+      tenant: '',
+      message: {
+        messageId: 'split-B',
+        contextId: 'context',
+        taskId: taskA.id,
+        role: 'ROLE_USER',
+        parts: [{ text: 'msg-B' }],
+      },
+    });
+    expect(retriedB.error).toBeUndefined();
+    expect(retriedB.result.task.id).toBe(taskA.id);
+    expect(retriedB.result.task.status.state).toBe('TASK_STATE_COMPLETED');
+    expect(pod2.consumed).toHaveLength(2);
+
+    // Part 2: Explicit cancellation — A and B are both flushed, B is explicitly removed in
+    // the session log (outcome: 'canceled'), then Pod 1 crashes before TaskStore checkpoint
+    // strips B from task.history. Pod 2 must fail closed and NOT resurrect B.
+    const cancelStore = new MemoryTaskStore();
+    const podC1 = harness([], cancelStore, false);
+    const { port: portC1 } = await podC1.start();
+    const taskC = (
+      await postRpc(portC1, 10, 'SendMessage', {
+        tenant: '',
+        configuration: { returnImmediately: true },
+        message: {
+          messageId: 'cancel-A',
+          contextId: 'context',
+          role: 'ROLE_USER',
+          metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+          parts: [{ text: 'keep-A' }],
+        },
+      })
+    ).result.task;
+    await postRpc(portC1, 11, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'cancel-B',
+        contextId: 'context',
+        taskId: taskC.id,
+        role: 'ROLE_USER',
+        metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+        parts: [{ text: 'remove-B' }],
+      },
+    });
+    // Snapshot TaskStore while B is still in task.history, then remove B from the session log.
+    const staleTaskSnapshot = await cancelStore.load(taskC.id, new ServerCallContext());
+    const nativeBId = podC1.agent.inbox.nextTurn[1]!.id;
+    podC1.agent.inbox.remove(nativeBId);
+    const canceledLog = structuredClone(podC1.log);
+    await cancelStore.save(staleTaskSnapshot!, new ServerCallContext());
+
+    const podC2 = harness(canceledLog, cancelStore, false);
+    const { port: portC2 } = await podC2.start();
+    await podC2.native.resolve('context');
+
+    const retryCanceledB = Message.fromJSON({
+      messageId: 'cancel-B',
+      contextId: 'context',
+      taskId: taskC.id,
+      role: 'ROLE_USER',
+      parts: [{ text: 'remove-B' }],
+    });
+    await expect(podC2.native.retriedTask(retryCanceledB, new ServerCallContext())).rejects.toThrow(
+      /canceled/i,
+    );
+    const retryCanceledRpc = await postRpc(portC2, 12, 'SendMessage', {
+      tenant: '',
+      message: {
+        messageId: 'cancel-B',
+        contextId: 'context',
+        taskId: taskC.id,
+        role: 'ROLE_USER',
+        parts: [{ text: 'remove-B' }],
+      },
+    });
+    expect(retryCanceledRpc.error).toBeDefined();
+    expect(podC2.agent.inbox.nextTurn).toHaveLength(1);
+  });
+
+  it('delegates SanitizedTaskStore.checkpoint to injected inner.checkpoint and gates ACK on delayed or rejected checkpoints', async () => {
+    const inner = new MemoryTaskStore();
+    let releaseCheckpoint: (() => void) | undefined;
+    let rejectCheckpoint = false;
+    let checkpointCalls = 0;
+    const customInner: ManagedTaskStore = {
+      save: (task, ctx) => inner.save(task, ctx),
+      load: (id, ctx) => inner.load(id, ctx),
+      list: (params, ctx) => inner.list(params, ctx),
+      delete: (id, ctx) => inner.delete(id, ctx),
+      checkpoint: vi.fn(async (task, ctx) => {
+        checkpointCalls++;
+        if (rejectCheckpoint) throw new Error('injected checkpoint rejected');
+        if (checkpointCalls === 1) {
+          await new Promise<void>((resolve) => {
+            releaseCheckpoint = resolve;
+          });
+        }
+        await inner.save(task, ctx);
+      }),
+    };
+    const wrapped = new SanitizedTaskStore(customInner);
+    const f = harness([], wrapped as unknown as MemoryTaskStore, false);
+    const { port } = await f.start();
+
+    // 1. Delayed injected checkpoint holds non-blocking ACK until inner.checkpoint resolves.
+    let acked = false;
+    const delayedReq = postRpc(port, 1, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'cp-delayed',
+        contextId: 'context',
+        role: 'ROLE_USER',
+        metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+        parts: [{ text: 'hello' }],
+      },
+    }).then((body) => {
+      acked = true;
+      return body;
+    });
+    await vi.waitFor(() => expect(releaseCheckpoint).toBeTypeOf('function'));
+    await flushMicrotasks();
+    expect(acked).toBe(false);
+    expect(customInner.checkpoint).toHaveBeenCalledTimes(1);
+
+    releaseCheckpoint!();
+    const delayedBody = await delayedReq;
+    expect(delayedBody.result.task.status.state).toBe('TASK_STATE_SUBMITTED');
+
+    // 2. Rejected injected checkpoint fails admission without emitting submitted ACK.
+    rejectCheckpoint = true;
+    const rejectedBody = await postRpc(port, 2, 'SendMessage', {
+      tenant: '',
+      configuration: { returnImmediately: true },
+      message: {
+        messageId: 'cp-rejected',
+        contextId: 'context',
+        role: 'ROLE_USER',
+        metadata: { [INBOX_EXTENSION]: { wakeup: false } },
+        parts: [{ text: 'fail-me' }],
+      },
+    });
+    expect(rejectedBody.result.task.status.state).toBe('TASK_STATE_FAILED');
+    expect(customInner.checkpoint).toHaveBeenCalledTimes(2);
   });
 });

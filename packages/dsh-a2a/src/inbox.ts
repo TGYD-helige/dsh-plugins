@@ -24,6 +24,7 @@ import type { A2aServer } from './server.js';
 import {
   commitInboxInput,
   findRecoveryCandidates,
+  isInboxInputPending,
   isTerminalTask,
   type ManagedTaskStore,
   markInboxInputPending,
@@ -247,6 +248,7 @@ interface ContextRun {
   promotions: Map<string, Promise<void>>;
   rolledBack: Set<string>;
   unconfirmedAdmissions: Map<string, UnconfirmedAdmission>;
+  canceledMessages: Set<string>;
   retained: Record<InboxTarget, UserMessage[]>;
 }
 
@@ -910,7 +912,7 @@ export class NativeInbox implements A2aInbox {
           run.entry.handle.agent.inbox.remove(input.message.id);
         run.entry.handle.agent.send(input.message, input.target, false);
       }
-      this.restoreTask(run, replacement, context);
+      await this.restoreTask(run, replacement, context);
       // Consume the old snapshot only after its replacement input is durable.
       await this.flush(run.entry.handle.agent.session);
       clearRetainedSnapshot(replacement);
@@ -1138,6 +1140,7 @@ export class NativeInbox implements A2aInbox {
           promotions: new Map(),
           rolledBack: new Set(),
           unconfirmedAdmissions: new Map(),
+          canceledMessages: new Set(),
           retained: { 'next-step': [], 'next-turn': [] },
         };
         await this.recoverRetained(run, call);
@@ -1156,7 +1159,7 @@ export class NativeInbox implements A2aInbox {
           ? this.committedInputs(run, new Set(snapshots.keys()))
           : new Map<string, Message[]>();
         for (const snapshot of snapshots.values())
-          this.restoreTask(run, snapshot, call, committed.get(snapshot.id) ?? []);
+          await this.restoreTask(run, snapshot, call, committed.get(snapshot.id) ?? []);
         run.retained = structuredClone({
           'next-step': [...entry.handle.agent.inbox.nextStep],
           'next-turn': [...entry.handle.agent.inbox.nextTurn],
@@ -1361,6 +1364,8 @@ export class NativeInbox implements A2aInbox {
     } catch {
       return undefined; // execute reports the same failure on the request's own task
     }
+    if (run.canceledMessages.has(message.messageId))
+      throw new RequestMalformedError('Message was canceled and cannot be retried.');
     const owner = this.messageOwner(run, message.messageId);
     if (!owner) return undefined;
     const parts = (item: Message) => JSON.stringify(item.parts.map((part) => Part.toJSON(part)));
@@ -1468,7 +1473,7 @@ export class NativeInbox implements A2aInbox {
       return;
     const run = await this.context(snapshot.contextId, context);
     let task = run.tasks.get(snapshot.id);
-    if (!task) task = this.restoreTask(run, snapshot, context);
+    if (!task) task = await this.restoreTask(run, snapshot, context);
     task.pendingRequests++;
     try {
       await this.admit(run, task, message, context, controls.target, controls.wakeup);
@@ -1495,7 +1500,7 @@ export class NativeInbox implements A2aInbox {
     const snapshot = await this.store.load(taskId, context);
     if (!snapshot || isTerminalTask(snapshot)) return;
     const run = await this.context(snapshot.contextId, context);
-    const task = run.tasks.get(taskId) ?? this.restoreTask(run, snapshot, context);
+    const task = run.tasks.get(taskId) ?? (await this.restoreTask(run, snapshot, context));
     if (task.settled) {
       await task.done;
       await this.checkpoint(structuredClone(task.task), task.context);
@@ -1522,6 +1527,8 @@ export class NativeInbox implements A2aInbox {
     accepted?: () => void,
   ) {
     if (run.paused) throw new Error('Inbox is paused.');
+    if (run.canceledMessages.has(a2aMessage.messageId))
+      throw new Error('Message was canceled and cannot be retried.');
     if (target === 'next-step' && run.active !== task)
       throw new Error('Steering must address an active task.');
     const duplicate = () =>
@@ -1801,13 +1808,44 @@ export class NativeInbox implements A2aInbox {
     return inputs;
   }
 
-  private restoreTask(
+  private async restoreTask(
     run: ContextRun,
     snapshot: Task,
     context: ServerCallContext,
     committed = this.committedInputs(run, new Set([snapshot.id])).get(snapshot.id) ?? [],
-  ): TaskRun {
+  ): Promise<TaskRun> {
     for (const message of committed) commitInboxInput(snapshot.history, message);
+    const pendingIds = new Set<string>();
+    for (const item of this.pending(run)) {
+      if (item.source.kind === 'a2a' && item.source.taskId === snapshot.id) {
+        pendingIds.add(Message.fromJSON(JSON.parse(item.source.message)).messageId);
+      }
+    }
+    const orphaned = snapshot.history.filter(
+      (item) => isInboxInputPending(item) && !pendingIds.has(item.messageId),
+    );
+    if (orphaned.length) {
+      const splicedIds = new Set<string>();
+      for (const event of run.entry.handle.agent.session.snapshotEvents()) {
+        if (event.type !== 'agent/inbox/spliced') continue;
+        for (const inserted of event.data.inserted) {
+          if (inserted.source.kind === 'a2a' && inserted.source.taskId === snapshot.id) {
+            splicedIds.add(Message.fromJSON(JSON.parse(inserted.source.message)).messageId);
+          }
+        }
+      }
+      const orphanedIds = new Set<string>();
+      for (const item of orphaned) {
+        orphanedIds.add(item.messageId);
+        // Present in the session splice log but neither pending nor committed:
+        // explicitly removed/canceled before TaskStore checkpoint completed.
+        if (splicedIds.has(item.messageId)) run.canceledMessages.add(item.messageId);
+      }
+      snapshot.history = snapshot.history.filter(
+        (item) => !(isInboxInputPending(item) && orphanedIds.has(item.messageId)),
+      );
+      await this.checkpoint(structuredClone(snapshot), context);
+    }
 
     if (!this.server) throw new Error('A2A task recovery requires the running server.');
     const bus = this.server.restoreTask(snapshot, context);
@@ -2272,6 +2310,7 @@ export class NativeInbox implements A2aInbox {
     ];
     for (const admission of run.admissions) admission.abort();
     run.unconfirmedAdmissions.clear();
+    run.canceledMessages.clear();
     run.retained = { 'next-step': [], 'next-turn': [] };
     run.entry.handle.agent.inbox.clear();
     run.entry.handle.agent.cancel({ kind: 'user' });
