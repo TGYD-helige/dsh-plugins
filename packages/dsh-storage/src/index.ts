@@ -528,7 +528,7 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       }
     }
     if (messageId) {
-      const rows = await backend.readMessages(sessionId, messageId, 'tool-result');
+      const rows = await backend.readMessages(sessionId, messageId, { toolCallId: callId });
       // readMessages also returns archived rows for redelivery. Only an
       // active model call can satisfy the same lookup as readToolCallMessages.
       const active = rows.find(
@@ -966,7 +966,11 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
           lastMessageAt: accum.lastMessageAt ?? null,
           ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
         };
-        await backend.upsertEvent(row, sessionRow);
+        await backend.upsertEvent(
+          row,
+          sessionRow,
+          event.type === 'assistant/message' ? (existing ?? null) : undefined,
+        );
       }
       // Advance only after commit so a failed merged write cannot skip later results.
       if (batch && processedThrough !== undefined) batch.index = processedThrough;

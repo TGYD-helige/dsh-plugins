@@ -57,14 +57,18 @@ export interface StorageBackend {
   readMessages(
     sessionId: string,
     messageId: string,
-    purpose?: 'tool-result',
+    lookup?: { toolCallId: string },
   ): Promise<MessageRow[]>;
   /** Find the newest active model message containing this exact tool call. Tool lookups may omit thoughts and tokens. */
   readToolCallMessages(sessionId: string, callId: string): Promise<MessageRow[]>;
   upsertMessage(row: MessageRow): Promise<void>;
   upsertSession(row: SessionRow): Promise<void>;
-  /** Atomically persist one event's optional message and its session rollup. */
-  upsertEvent(message: MessageRow | null, session: SessionRow): Promise<void>;
+  /** Persist event and rollup atomically. An assistant snapshot guards against intervening results. Pass null for an observed miss, omit for an unconditional projection. */
+  upsertEvent(
+    message: MessageRow | null,
+    session: SessionRow,
+    previous?: MessageRow | null,
+  ): Promise<void>;
   /** Move active messages into a queryable history row; null when already empty. */
   archiveSession(sessionId: string): Promise<string | null>;
   /** Optional: read the committed whole-file archive manifest (only called when archive is enabled). */

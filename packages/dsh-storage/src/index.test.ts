@@ -627,7 +627,7 @@ describe('dsh-storage plugin', () => {
 
     expect(backend.readMessages.mock.calls.map((args: any[]) => args)).toEqual([
       ['s1', 'a1'],
-      ['s1', 'a1', 'tool-result'],
+      ['s1', 'a1', { toolCallId: 'c1' }],
     ]);
   });
 
@@ -659,11 +659,9 @@ describe('dsh-storage plugin', () => {
       }),
     );
     await ctx.events.parallel('session/flush', session);
-    expect(backend.readMessages).toHaveBeenCalledExactlyOnceWith(
-      's1',
-      'restored-message',
-      'tool-result',
-    );
+    expect(backend.readMessages).toHaveBeenCalledExactlyOnceWith('s1', 'restored-message', {
+      toolCallId: 'restored-call',
+    });
     expect(backend.readToolCallMessages).not.toHaveBeenCalled();
   });
 
@@ -754,7 +752,7 @@ describe('dsh-storage plugin', () => {
     await flush();
 
     expect(backend.readMessages.mock.calls.map((args: any[]) => args)).toEqual([
-      ['s1', 'a1', 'tool-result'],
+      ['s1', 'a1', { toolCallId: 'c2' }],
     ]);
     expect(backend.readToolCallMessages).toHaveBeenCalledExactlyOnceWith('s1', 'c1');
   });

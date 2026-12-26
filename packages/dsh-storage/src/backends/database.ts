@@ -112,8 +112,11 @@ function pk(value: string): string {
 const toolSource = Symbol('toolSource');
 interface ToolSource {
   id: string;
+  logicalId: string;
+  sessionId: string;
   toolCalls: unknown;
-  metadata: unknown;
+  historyId: string | null;
+  metadata: Record<string, unknown>;
   storedMetadata: unknown;
 }
 type ToolSourceRow = MessageRow & { [toolSource]?: ToolSource };
@@ -310,7 +313,7 @@ export class DatabaseBackend implements StorageBackend {
   }
 
   /**
-   * Read only ownership scalars (`id`, `session_id`, `deleted_at`, and scalar `metadata.id`)
+   * Prefer ownership scalars (`id`, `session_id`, `deleted_at`, and scalar `metadata.id`)
    * without transferring full `metadata` payloads (e.g. large replayState blobs).
    */
   private async readMessageOwnership(
@@ -326,22 +329,42 @@ export class DatabaseBackend implements StorageBackend {
     }>
   > {
     const provider = this.config.provider;
-    const metaIdExpr =
-      provider === 'postgresql'
-        ? "CASE WHEN jsonb_typeof(metadata::jsonb->'id') = 'string' THEN metadata->>'id' ELSE NULL END"
-        : provider === 'mysql'
-          ? "CASE WHEN JSON_TYPE(JSON_EXTRACT(metadata, '$.id')) = 'STRING' THEN JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.id')) ELSE NULL END"
-          : provider === 'sqlserver'
-            ? "(SELECT [value] FROM OPENJSON(CASE WHEN ISJSON(metadata) = 1 THEN metadata ELSE N'{}' END) WHERE [key] = N'id' AND [type] = 1)"
-            : "CASE WHEN json_valid(metadata) AND json_type(metadata, '$.id') = 'text' THEN json_extract(metadata, '$.id') ELSE NULL END";
-    // Native JSON columns may hold a second layer of encoded JSON. Its
-    // missing top-level $.id is not proof that the raw key owns this message.
-    const invalidMetadata = {
-      sqlite:
+    // SQL Server's JSON_VALUE coerces scalar IDs and drops long ones.
+    // Default mode must work below compatibility level 130 (no OPENJSON).
+    if (provider === 'sqlserver' && !this.config.legacyMessageIds) {
+      const row = await client.aiMessage.findFirst({
+        where: { id: ids[0] },
+        select: { id: true, sessionId: true, deletedAt: true, metadata: true },
+      });
+      if (!row) return [];
+      return [
+        {
+          id: row.id,
+          sessionId: row.sessionId,
+          deletedAt: row.deletedAt,
+          metaId: storedLogicalIdOf(metadataOf(row.metadata)) ?? null,
+          invalidMetadata: false,
+        },
+      ];
+    }
+    // Encoded JSON strings have no top-level id and cannot establish ownership.
+    const [metaIdExpr, invalidMetadata] = {
+      postgresql: [
+        "CASE WHEN jsonb_typeof(metadata::jsonb->'id') = 'string' THEN metadata->>'id' ELSE NULL END",
+        "jsonb_typeof(metadata::jsonb) = 'string'",
+      ],
+      mysql: [
+        "CASE WHEN JSON_TYPE(JSON_EXTRACT(metadata, '$.id')) = 'STRING' THEN JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.id')) ELSE NULL END",
+        "JSON_TYPE(metadata) = 'STRING'",
+      ],
+      sqlserver: [
+        "(SELECT [value] FROM OPENJSON(CASE WHEN ISJSON(metadata) = 1 THEN metadata ELSE N'{}' END) WHERE [key] = N'id' AND [type] = 1)",
+        'ISJSON(metadata) = 0',
+      ],
+      sqlite: [
+        "CASE WHEN json_valid(metadata) AND json_type(metadata, '$.id') = 'text' THEN json_extract(metadata, '$.id') ELSE NULL END",
         "CASE WHEN metadata IS NULL THEN 0 WHEN json_valid(metadata) THEN json_type(metadata) = 'text' ELSE 1 END = 1",
-      sqlserver: 'ISJSON(metadata) = 0',
-      mysql: "JSON_TYPE(metadata) = 'STRING'",
-      postgresql: "jsonb_typeof(metadata::jsonb) = 'string'",
+      ],
     }[provider];
     const validity = `, CASE WHEN ${invalidMetadata} THEN 1 ELSE 0 END AS invalid_metadata`;
     const placeholders = ids
@@ -382,7 +405,7 @@ export class DatabaseBackend implements StorageBackend {
     const where: Record<string, unknown> = { id: physicalId, sessionId };
     if (guard) where.deletedAt = null;
     if (tool) {
-      where.historyId = null;
+      where.historyId = tool.historyId;
       where.type = 'model';
       if (this.needsLockedToolRead) {
         // SQL Server text equality can ignore case. SQLite compares JSON as
@@ -409,7 +432,7 @@ export class DatabaseBackend implements StorageBackend {
         )
           throw new Error(stale);
       } else {
-        where.toolCalls = { equals: tool.toolCalls };
+        where.toolCalls = { equals: tool.toolCalls ?? this.anyJsonNull };
         if (data.metadata !== undefined)
           where.metadata = { equals: tool.storedMetadata ?? this.anyJsonNull };
       }
@@ -527,20 +550,35 @@ export class DatabaseBackend implements StorageBackend {
     }
   }
 
-  private async writeMessage(client: any, row: ToolSourceRow): Promise<void> {
+  private async writeMessage(
+    client: any,
+    row: ToolSourceRow,
+    previous?: ToolSourceRow | null,
+  ): Promise<void> {
     const hashedId = pk(`message ${row.sessionId}\0${row.id}`);
-    const source = row[mergedToolResult] ? row[toolSource] : undefined;
-    if (row[mergedToolResult] && (!source || row.historyId != null))
+    const source = row[mergedToolResult] ? row[toolSource] : previous?.[toolSource];
+    if (source && (source.logicalId !== row.id || source.sessionId !== row.sessionId))
+      throw new Error('dsh-storage: source does not match message');
+    if (row[mergedToolResult] && (!source || source.historyId != null || row.historyId != null))
       throw new Error('dsh-storage: tool result requires an active model message');
     const sourceId = source?.id;
     // Timestamp precision can be only one second. Compare the calls themselves
     // and leave unrelated fields untouched when applying a result.
-    const data = source
-      ? {
-          toolCalls: this.jsonField(row.toolCalls),
-          ...(row.metadata !== source.metadata ? { metadata: this.jsonField(row.metadata) } : {}),
-        }
-      : this.toDbData(row);
+    const data =
+      source && row[mergedToolResult]
+        ? {
+            toolCalls: this.jsonField(row.toolCalls),
+            ...(row.metadata?.attachments !== undefined &&
+            !isDeepStrictEqual(row.metadata.attachments, source.metadata.attachments)
+              ? {
+                  metadata: this.jsonField({
+                    ...source.metadata,
+                    attachments: row.metadata.attachments,
+                  }),
+                }
+              : {}),
+          }
+        : this.toDbData(row);
     if (sourceId !== undefined && !this.config.legacyMessageIds) {
       if (sourceId !== hashedId)
         throw new Error('dsh-storage: tool result source does not match message');
@@ -560,16 +598,17 @@ export class DatabaseBackend implements StorageBackend {
       }
     }
     const create = { id: hashedId, sessionId: row.sessionId, historyId: row.historyId, ...data };
-    if (!this.config.legacyMessageIds) {
-      await client.aiMessage.upsert({
-        where: { id: hashedId },
-        create,
-        update: data,
-        select: { id: true },
-      });
-      return;
-    }
+    // An observed miss is insert-only. A concurrent creator may already
+    // have committed a result that this projection has never seen.
     const checkLegacy = this.canMatchLegacyId(row.id) && row.id !== hashedId;
+    const staleReplay = 'dsh-storage: assistant source changed after lookup';
+    if (previous === null && !source && !checkLegacy) {
+      if (await this.insertMessage(client, create)) return;
+      throw new Error(staleReplay);
+    }
+    // New default messages need no ownership lookup. On a duplicate, even a
+    // hash may belong to an unrelated raw key from an older deployment.
+    if (!this.config.legacyMessageIds && (await this.insertMessage(client, create))) return;
     const ids = sourceId !== undefined ? [sourceId] : checkLegacy ? [hashedId, row.id] : [hashedId];
     const existing = await this.readMessageOwnership(client, ids);
     const requireValidMetadata = (candidate: (typeof existing)[number]) => {
@@ -596,6 +635,7 @@ export class DatabaseBackend implements StorageBackend {
           this.matchesRawMessage(candidate.id, candidate.metaId, row.id),
       );
       if (legacy) {
+        if (previous === null && !source) throw new Error(staleReplay);
         requireValidMetadata(legacy);
         await this.updateOwnedMessage(client, legacy.id, row.sessionId, data, source ?? 'live');
         return;
@@ -607,11 +647,12 @@ export class DatabaseBackend implements StorageBackend {
       await this.updateOwnedMessage(client, owner.id, row.sessionId, data, source);
       return;
     }
-    if (!owner) {
+    if (!owner && this.config.legacyMessageIds) {
       if (await this.insertMessage(client, create)) return;
       owner = findOwner(await this.readMessageOwnership(client, [hashedId]));
-      if (!owner) throw new Error('dsh-storage: cannot verify message primary key after conflict');
     }
+    if (previous === null) throw new Error(staleReplay);
+    if (!owner) throw new Error('dsh-storage: cannot verify message primary key after conflict');
     await this.updateOwnedMessage(client, owner.id, row.sessionId, data);
   }
 
@@ -625,36 +666,26 @@ export class DatabaseBackend implements StorageBackend {
   async readMessages(
     sessionId: string,
     messageId: string,
-    purpose?: 'tool-result',
+    lookup?: { toolCallId: string },
   ): Promise<MessageRow[]> {
-    const filter = purpose === 'tool-result' ? { historyId: null, type: 'model' } : {};
+    const filter = lookup ? { historyId: null, type: 'model' } : {};
     const hashedId = pk(`message ${sessionId}\0${messageId}`);
-    if (this.config.legacyMessageIds) {
-      const checkLegacy = this.canMatchLegacyId(messageId) && messageId !== hashedId;
-      return this.readRows(
-        {
-          sessionId,
-          deletedAt: null,
-          ...filter,
-          id: checkLegacy ? { in: [hashedId, messageId] } : hashedId,
-        },
-        {
-          exactSessionId: sessionId,
-          hashedId,
-          expectedLogicalId: messageId,
-          includeLegacyId: checkLegacy,
-          take: checkLegacy ? 2 : 1,
-        },
-      );
-    }
+    const checkLegacy = this.canMatchLegacyId(messageId) && messageId !== hashedId;
     return this.readRows(
       {
         sessionId,
         deletedAt: null,
         ...filter,
-        id: hashedId,
+        id: checkLegacy ? { in: [hashedId, messageId] } : hashedId,
       },
-      { exactSessionId: sessionId },
+      {
+        exactSessionId: sessionId,
+        hashedId,
+        expectedLogicalId: messageId,
+        includeLegacyId: checkLegacy,
+        toolCallId: lookup?.toolCallId,
+        take: checkLegacy ? 2 : 1,
+      },
     );
   }
 
@@ -727,21 +758,21 @@ export class DatabaseBackend implements StorageBackend {
             },
             { exactSessionId: sessionId },
           );
-          if (!this.config.legacyMessageIds || !matched.length) return matched;
+          if (
+            !Array.isArray(matched[0]?.toolCalls) ||
+            !matched[0].toolCalls.some((call) => call?.id === callId)
+          )
+            continue;
           const logicalId = matched[0].id;
           const hashedId = pk(`message ${sessionId}\0${logicalId}`);
-          // A replay may have copied this call into the canonical row. Prefer
-          // it on cold lookup too, but keep raw-only calls on their own row.
           if (row.id !== hashedId) {
+            if (!this.config.legacyMessageIds || !this.matchesPhysicalId(row.id, logicalId))
+              continue;
             const [canonical] = await this.readRows(
               { sessionId, deletedAt: null, historyId: null, type: 'model', id: hashedId },
               { exactSessionId: sessionId, hashedId, expectedLogicalId: logicalId },
             );
-            if (Array.isArray(canonical?.toolCalls)) {
-              const otherCalls = new Set<string>(canonical.toolCalls.map((call) => call?.id));
-              if (otherCalls.has(callId)) return [canonical];
-              Object.assign(matched[0], { [separateToolCalls]: otherCalls });
-            }
+            if (canonical) return [this.chooseToolOwner(canonical, matched[0], callId)];
           }
           return matched;
         }
@@ -759,6 +790,15 @@ export class DatabaseBackend implements StorageBackend {
     }
   }
 
+  private chooseToolOwner(canonical: MessageRow, raw: MessageRow, callId: string): MessageRow {
+    if (!Array.isArray(canonical.toolCalls)) return raw;
+    if (canonical.toolCalls.some((call) => call?.id === callId)) return canonical;
+    // Split a raw batch only when a later result belongs on the canonical row.
+    return Object.assign(raw, {
+      [separateToolCalls]: new Set(canonical.toolCalls.map((call) => call?.id)),
+    });
+  }
+
   private async readRows(
     where: Record<string, unknown>,
     options?: {
@@ -766,6 +806,7 @@ export class DatabaseBackend implements StorageBackend {
       hashedId?: string;
       expectedLogicalId?: string;
       includeLegacyId?: boolean;
+      toolCallId?: string;
       take?: number;
     },
   ): Promise<MessageRow[]> {
@@ -777,33 +818,56 @@ export class DatabaseBackend implements StorageBackend {
         orderBy: { createdAt: 'asc' },
         take: options?.take ?? 1,
       })) ?? [];
-    const json = (value: unknown) => (typeof value === 'string' ? JSON.parse(value) : value);
-    const { exactSessionId, hashedId, expectedLogicalId, includeLegacyId } = options ?? {};
-    let selected: { row: any; metadata: Record<string, unknown>; id: string } | undefined;
+    const { exactSessionId, hashedId, expectedLogicalId, includeLegacyId, toolCallId } =
+      options ?? {};
+    // A query returns at most two keys. Ordinary replay should never need to
+    // parse a shadowed raw row, even if it predates the canonical copy.
+    if (hashedId && rows.length === 2 && rows[1].id === hashedId) rows.reverse();
+    let canonical: MessageRow | undefined;
     for (const row of rows) {
       if (exactSessionId !== undefined && !matchesSessionId(row.sessionId, exactSessionId))
         continue;
-      const metadata = metadataOf(row.metadata);
-      const stored = storedLogicalIdOf(metadata);
       const hashed = row.id === hashedId;
-      if (hashedId && expectedLogicalId !== undefined) {
-        if (
-          hashed
-            ? stored !== expectedLogicalId
-            : !includeLegacyId || !this.matchesRawMessage(row.id, stored, expectedLogicalId)
-        )
-          continue;
+      if (
+        hashedId &&
+        !hashed &&
+        (!includeLegacyId ||
+          expectedLogicalId === undefined ||
+          !this.matchesPhysicalId(row.id, expectedLogicalId))
+      )
+        continue;
+      let metadata: Record<string, unknown>;
+      try {
+        metadata = metadataOf(row.metadata);
+      } catch (error) {
+        if (toolLookup && error instanceof SyntaxError) continue;
+        throw error;
       }
-      selected = { row, metadata, id: this.decodeLogicalId(stored, row.id) };
-      if (hashed || !hashedId) break;
+      const stored = storedLogicalIdOf(metadata);
+      const id = this.decodeLogicalId(stored, row.id);
+      if (expectedLogicalId !== undefined && (hashed ? stored : id) !== expectedLogicalId) continue;
+      const message = this.decodeMessage(row, metadata, id, toolLookup);
+      if (
+        toolCallId === undefined ||
+        (hashed &&
+          Array.isArray(message.toolCalls) &&
+          message.toolCalls.some((call) => call?.id === toolCallId))
+      )
+        return [message];
+      if (hashed) canonical = message;
+      else return [canonical ? this.chooseToolOwner(canonical, message, toolCallId) : message];
     }
-    if (!selected) return [];
-    const { row, metadata, id } = selected;
-    // Only a tool lookup may skip corrupt calls. Ordinary replay must fail closed.
-    const toolCalls =
-      toolLookup && typeof row.toolCalls === 'string'
-        ? parseToolCalls(row.toolCalls)
-        : json(row.toolCalls);
+    return canonical ? [canonical] : [];
+  }
+
+  private decodeMessage(
+    row: any,
+    metadata: Record<string, unknown>,
+    id: string,
+    toolLookup: boolean,
+  ): MessageRow {
+    const json = (value: unknown) => (typeof value === 'string' ? JSON.parse(value) : value);
+    const toolCalls = toolLookup ? parseToolCalls(row.toolCalls) : json(row.toolCalls);
     const storedThoughts = json(row.thoughts);
     const thoughts = Array.isArray(storedThoughts)
       ? storedThoughts.map((thought) => {
@@ -822,6 +886,7 @@ export class DatabaseBackend implements StorageBackend {
         ? [{ content: storedThoughts }]
         : storedThoughts;
     const message: ToolSourceRow = {
+      ...(toolLookup ? { [mergedToolResult]: true as const } : {}),
       id,
       sessionId: row.sessionId,
       historyId: row.historyId,
@@ -832,19 +897,36 @@ export class DatabaseBackend implements StorageBackend {
       tokens: json(row.tokens),
       toolCalls,
       agentId: row.agentId,
-      metadata,
+      // Keep mutable attachment lists separate from the write guard.
+      metadata: toolLookup
+        ? {
+            ...metadata,
+            ...(Array.isArray(metadata.attachments)
+              ? { attachments: metadata.attachments.slice() }
+              : {}),
+          }
+        : metadata,
       createdAt: row.createdAt,
     };
     // Pin both warm and cold hits before a concurrent replay can change
     // which physical row wins the logical-ID lookup.
-    if (message.type === 'model' && message.historyId == null && Array.isArray(message.toolCalls))
+    if (message.type === 'model')
       message[toolSource] = {
         id: row.id,
-        toolCalls: row.toolCalls,
+        logicalId: id,
+        historyId: row.historyId ?? null,
+        sessionId: row.sessionId,
+        // A caller can assign call.result in place. Keep the original call
+        // objects separate from the mutable values exposed by the public API.
+        toolCalls: Array.isArray(row.toolCalls)
+          ? row.toolCalls.map((call: any) =>
+              call && typeof call === 'object' ? { ...call } : call,
+            )
+          : row.toolCalls,
         metadata,
         storedMetadata: row.metadata,
       };
-    return [message];
+    return message;
   }
 
   /**
@@ -975,11 +1057,15 @@ export class DatabaseBackend implements StorageBackend {
     await this.writeSession(this.client(), row);
   }
 
-  async upsertEvent(message: MessageRow | null, session: SessionRow): Promise<void> {
+  async upsertEvent(
+    message: MessageRow | null,
+    session: SessionRow,
+    previous?: MessageRow | null,
+  ): Promise<void> {
     if (message && message.sessionId !== session.sessionId)
       throw new Error('dsh-storage: message and rollup belong to different sessions');
     await this.client().$transaction(async (tx: any) => {
-      if (message) await this.writeMessage(tx, message);
+      if (message) await this.writeMessage(tx, message, previous);
       await this.writeSession(tx, session);
     });
   }
@@ -1477,18 +1563,20 @@ export class DatabaseBackend implements StorageBackend {
       sqlserver: `JSON_VALUE(CASE WHEN ISJSON(metadata) = 1 THEN metadata END,
         '$."${ARCHIVE_IN_PROGRESS}"') COLLATE Latin1_General_100_BIN2 = N'true'`,
     }[provider];
-    // On case-insensitive schemas a historic batch could have linked this
-    // session's row to a sibling. Check the exact message owner before resuming.
+    // An interrupted batch may have linked only sibling rows. Check both owners.
     const session = sqlserver ? '@P1' : provider === 'postgresql' ? '$1' : '?';
+    const historyOwner = sqlserver
+      ? 'CAST(CAST(h.session_id AS NVARCHAR(MAX)) AS VARBINARY(MAX)) = CAST(CAST(@P2 AS NVARCHAR(MAX)) AS VARBINARY(MAX))'
+      : 'BINARY h.session_id = BINARY ?';
     const linkedSession = this.caseInsensitiveSessionCollation
-      ? ` AND ${this.exactSessionSqlPredicate()}`
+      ? ` AND (${historyOwner} OR (${this.exactSessionSqlPredicate()}))`
       : '';
     const sql = `SELECT ${sqlserver ? 'TOP 1 metadata, ' : ''}id, session_id FROM ai_chat_histories h
       WHERE session_id = ${session} AND deleted_at IS NULL AND ${marker}
         AND EXISTS (SELECT 1 FROM ai_messages m WHERE m.history_id = h.id AND m.deleted_at IS NULL${linkedSession})${sqlserver ? '' : ' LIMIT 1'}`;
     const params =
       provider === 'mysql'
-        ? [sessionId, sessionId, sessionId]
+        ? [sessionId, sessionId, sessionId, sessionId]
         : sqlserver
           ? [sessionId, sessionId]
           : [sessionId];
