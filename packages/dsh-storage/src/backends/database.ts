@@ -14,7 +14,8 @@
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
-import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { canReplayAssistant, rebaseResults, replayAssistant } from '../message-results.js';
 import type {
   ArchivedAttachmentEntry,
   CommitArchiveInput,
@@ -27,14 +28,54 @@ import type {
   StorageBackend,
   VerifiedCompactionCheckpoint,
 } from '../types.js';
+import { staleMessageCode, toolWrite } from '../types.js';
+import {
+  ARCHIVE_IN_PROGRESS,
+  DatabaseRecords,
+  messageKey,
+  metadataOf,
+  parseToolCalls,
+  storedLogicalIdOf,
+} from './database-records.js';
+import { prepareMessageRollback, quarantineInterruptedArchive } from './maintenance.js';
 
 export type DatabaseProvider = 'mysql' | 'postgresql' | 'sqlite' | 'sqlserver';
 
-export interface DatabaseBackendConfig {
+const VALID_PROVIDERS = new Set<DatabaseProvider>(['mysql', 'postgresql', 'sqlite', 'sqlserver']);
+
+export interface DatabaseBackendBaseOptions {
   provider: DatabaseProvider;
+  /**
+   * Opt-in compatibility for databases containing older rows keyed by original
+   * message ID instead of the hashed `(sessionId, messageId)` primary key.
+   * Defaults to `false`.
+   */
+  legacyMessageIds?: boolean;
+}
+
+export interface DatabaseBackendUrlOptions extends DatabaseBackendBaseOptions {
   /** Full connection URL, e.g. mysql://user:pass@host:3306/dbname, file:/data/dsh.db */
   url: string;
+  adapter?: never;
 }
+
+export interface DatabaseBackendAdapterOptions extends DatabaseBackendBaseOptions {
+  /**
+   * Host-configured Prisma 7 driver adapter (e.g. `PrismaMariaDb`, `PrismaPg`,
+   * `PrismaLibSql`, `PrismaMssql`). Preserves host connection pool budgets and
+   * driver ownership while reusing dsh-storage's pre-generated PrismaClient.
+   */
+  adapter: {
+    readonly provider: string;
+    readonly adapterName: string;
+    connect(): Promise<unknown>;
+  };
+  url?: never;
+}
+
+export type DatabaseBackendOptions = DatabaseBackendUrlOptions | DatabaseBackendAdapterOptions;
+
+export type DatabaseBackendConfig = DatabaseBackendUrlOptions;
 
 interface PruneContext {
   readonly scope: string;
@@ -68,42 +109,41 @@ function toolResultDigest(result: unknown, error: unknown): string {
 
 class PruneRollbackError extends Error {}
 
-/**
- * Deterministic primary key for a row: one logical id maps to one row, so
- * redelivery (plugin reload, resume edge cases) updates in place instead of
- * duplicating. A PK upsert works on every Prisma connector — the source
- * project's `metadata.id` JSON-path lookup does not (advanced JSON filtering
- * is PostgreSQL/MySQL only). `metadata.id` is still written for
- * source-compatible read paths.
- */
-function pk(value: string): string {
-  return createHash('sha256').update(value).digest('hex').slice(0, 36);
+class StaleMessage extends Error {
+  readonly code = staleMessageCode;
+  conflicts?: Set<string>;
 }
 
-const ARCHIVE_IN_PROGRESS = 'dsh-storage:archive-in-progress';
+// Survives mergeToolResult's object spread without entering serialized message data.
+const toolSource = Symbol('toolSource');
+interface ToolSource {
+  id: string;
+  logicalId: string;
+  sessionId: string;
+  toolCalls: unknown;
+  historyId: string | null;
+  metadata: Record<string, unknown>;
+  storedMetadata: unknown;
+}
+type ToolSourceRow = MessageRow & { [toolSource]?: ToolSource };
+
 const TOKEN_BASELINE_KEY = 'dsh-storage:token-baseline';
 const MESSAGE_COUNT_BASELINE_KEY = 'dsh-storage:message-count-baseline';
 const ARCHIVED_HISTORY_KEY = 'dsh-storage:archived-history';
-
-function metadataOf(value: unknown): Record<string, unknown> {
-  const parsed = typeof value === 'string' ? JSON.parse(value) : value;
-  return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-    ? (parsed as Record<string, unknown>)
-    : {};
-}
 
 function isArchivedHistory(metadata: unknown): boolean {
   return metadataOf(metadata)[ARCHIVED_HISTORY_KEY] === true;
 }
 
-function parseToolCalls(value: unknown): { ok: true; calls: any[] } | { ok: false } {
-  if (value == null) return { ok: true, calls: [] };
-  try {
-    const parsed = typeof value === 'string' ? JSON.parse(value) : value;
-    return Array.isArray(parsed) ? { ok: true, calls: parsed } : { ok: false };
-  } catch {
-    return { ok: false };
-  }
+function matchesSessionId(rowSessionId: unknown, expected: string): boolean {
+  return rowSessionId === undefined || rowSessionId === expected;
+}
+
+function toDate(value: unknown): Date | null {
+  if (value == null) return null;
+  if (value instanceof Date) return value;
+  const parsed = new Date(String(value));
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
 }
 
 function minDate(a: Date | null | undefined, b: Date | null | undefined): Date | null {
@@ -124,7 +164,7 @@ function maxDate(a: Date | null | undefined, b: Date | null | undefined): Date |
  * into a node-mssql config object. Values are URL-decoded — credentials with
  * special characters arrive percent-encoded.
  */
-function mssqlConfig(url: string): Record<string, unknown> {
+export function mssqlConfig(url: string): Record<string, unknown> {
   const decode = (value: string) => {
     try {
       return decodeURIComponent(value);
@@ -185,14 +225,219 @@ export async function createAdapter(config: DatabaseBackendConfig): Promise<unkn
   }
 }
 
+export function createDatabaseBackend(
+  options: DatabaseBackendOptions,
+): StorageBackend &
+  Pick<DatabaseBackend, 'prepareMessageRollback' | 'quarantineInterruptedArchive'> {
+  if (!options || typeof options !== 'object') {
+    throw new Error('dsh-storage: createDatabaseBackend requires an options object');
+  }
+  if (!VALID_PROVIDERS.has(options.provider)) {
+    throw new Error(`dsh-storage: unsupported database provider '${String(options.provider)}'`);
+  }
+  const hasUrl = options.url !== undefined;
+  const hasAdapter = options.adapter !== undefined;
+  if (hasUrl && hasAdapter) {
+    throw new Error('dsh-storage: specify either url or adapter, not both');
+  }
+  if (hasAdapter) {
+    const adapter = options.adapter;
+    const expected = options.provider === 'postgresql' ? 'postgres' : options.provider;
+    if (
+      !adapter ||
+      typeof adapter.connect !== 'function' ||
+      typeof adapter.adapterName !== 'string' ||
+      adapter.provider !== expected
+    )
+      throw new Error(
+        'dsh-storage: expected a Prisma driver adapter matching the database provider',
+      );
+  } else if (typeof options.url !== 'string' || options.url.trim().length === 0) {
+    throw new Error('dsh-storage: database url must be a non-empty string when adapter is omitted');
+  }
+  return new DatabaseBackend(options);
+}
+
 export class DatabaseBackend implements StorageBackend {
   private static readonly MAX_ACTIVE_ROLLUP_CACHE = 1024;
   readonly name = 'database';
+  readonly authoritativeToolLookup = true;
   private prisma: any = null;
+  private schema = '';
+
+  // Prisma qualifies delegate queries but passes raw SQL through unchanged.
+  private schemaAwareAdapter(adapter: any, token: number) {
+    const { provider } = this.config;
+    if (!adapter.connect || (provider !== 'sqlserver' && provider !== 'postgresql')) return adapter;
+    return {
+      provider: adapter.provider,
+      adapterName: adapter.adapterName,
+      connect: async () => {
+        const connection = await adapter.connect();
+        const name = connection.getConnectionInfo?.().schemaName;
+        if (token === this.closeToken) {
+          this.schema = !name
+            ? ''
+            : provider === 'sqlserver'
+              ? `[${name.replaceAll(']', ']]')}].`
+              : `"${name.replaceAll('"', '""')}".`;
+        }
+        return connection;
+      },
+    };
+  }
+  private initPromise: Promise<void> | null = null;
+  private closeToken = 0;
   /** Bounded LRU cache (`sessionId -> ai_chat_histories.id`) to keep event writes O(1). */
   private readonly activeRollupIds = new Map<string, string>();
 
-  constructor(private config: DatabaseBackendConfig) {}
+  private readonly records: DatabaseRecords;
+  constructor(private config: DatabaseBackendOptions) {
+    this.records = new DatabaseRecords(config);
+  }
+
+  private get caseInsensitiveSessionCollation(): boolean {
+    return this.config.provider === 'mysql' || this.config.provider === 'sqlserver';
+  }
+
+  /**
+   * Prefer ownership scalars (`id`, `session_id`, `deleted_at`, and scalar `metadata.id`)
+   * without transferring full `metadata` payloads (e.g. large replayState blobs).
+   */
+  private async readMessageOwnership(
+    client: any,
+    ids: readonly string[],
+  ): Promise<
+    Array<{
+      id: string;
+      sessionId: string;
+      deletedAt: Date | null;
+      metaId: string | null;
+      invalidMetadata: boolean;
+    }>
+  > {
+    const provider = this.config.provider;
+    // SQL Server's JSON_VALUE coerces scalar IDs and drops long ones.
+    // Default mode must work below compatibility level 130 (no OPENJSON).
+    if (provider === 'sqlserver' && !this.config.legacyMessageIds) {
+      const row = await client.aiMessage.findFirst({
+        where: { id: ids[0] },
+        select: { id: true, sessionId: true, deletedAt: true, metadata: true },
+      });
+      if (!row) return [];
+      return [
+        {
+          id: row.id,
+          sessionId: row.sessionId,
+          deletedAt: row.deletedAt,
+          metaId: storedLogicalIdOf(metadataOf(row.metadata)) ?? null,
+          invalidMetadata: false,
+        },
+      ];
+    }
+    // Encoded JSON strings have no top-level id and cannot establish ownership.
+    const [metaIdExpr, invalidMetadata] = {
+      postgresql: [
+        "CASE WHEN jsonb_typeof(metadata::jsonb->'id') = 'string' THEN metadata->>'id' ELSE NULL END",
+        "jsonb_typeof(metadata::jsonb) = 'string'",
+      ],
+      mysql: [
+        "CASE WHEN JSON_TYPE(JSON_EXTRACT(metadata, '$.id')) = 'STRING' THEN JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.id')) ELSE NULL END",
+        "JSON_TYPE(metadata) = 'STRING'",
+      ],
+      sqlserver: [
+        "(SELECT [value] FROM OPENJSON(CASE WHEN ISJSON(metadata) = 1 THEN metadata ELSE N'{}' END) WHERE [key] = N'id' AND [type] = 1)",
+        'ISJSON(metadata) = 0',
+      ],
+      sqlite: [
+        "CASE WHEN json_valid(metadata) AND json_type(metadata, '$.id') = 'text' THEN json_extract(metadata, '$.id') ELSE NULL END",
+        "CASE WHEN metadata IS NULL THEN 0 WHEN json_valid(metadata) THEN json_type(metadata) = 'text' ELSE 1 END = 1",
+      ],
+    }[provider];
+    const validity = `, CASE WHEN ${invalidMetadata} THEN 1 ELSE 0 END AS invalid_metadata`;
+    const placeholders = ids
+      .map((_, i) =>
+        provider === 'postgresql' ? `$${i + 1}` : provider === 'sqlserver' ? `@P${i + 1}` : '?',
+      )
+      .join(', ');
+    const sql = `SELECT id, session_id, deleted_at, ${metaIdExpr} AS meta_id${validity} FROM ${this.schema}ai_messages WHERE id IN (${placeholders})`;
+    const rows = (await client.$queryRawUnsafe(sql, ...ids)) ?? [];
+    return rows.map((row: any) => ({
+      id: row.id as string,
+      sessionId: row.session_id as string,
+      deletedAt: toDate(row.deleted_at),
+      invalidMetadata: Number(row.invalid_metadata) === 1,
+      metaId: typeof row.meta_id === 'string' && row.meta_id.length > 0 ? row.meta_id : null,
+    }));
+  }
+
+  private anyJsonNull: unknown;
+
+  private get needsLockedToolRead(): boolean {
+    return this.config.provider === 'sqlserver' || this.config.provider === 'sqlite';
+  }
+
+  private async updateOwnedMessage(
+    client: any,
+    physicalId: string,
+    sessionId: string,
+    data: Record<string, unknown>,
+    tool?: ToolSource,
+  ): Promise<void> {
+    const stale = 'dsh-storage: tool result source changed or is no longer an active model message';
+    const where: Record<string, unknown> = { id: physicalId, sessionId, deletedAt: null };
+    if (tool) {
+      where.historyId = tool.historyId;
+      where.type = 'model';
+      if (this.needsLockedToolRead) {
+        // SQL Server text equality can ignore case. SQLite compares JSON as
+        // text, including whitespace. Compare exact values inside the write
+        // transaction, which is already serializable for SQLite.
+        const checkMetadata = data.metadata !== undefined;
+        const current =
+          this.config.provider === 'sqlite'
+            ? await client.aiMessage.findUnique({
+                where: { id: physicalId },
+                select: { id: true, sessionId: true, toolCalls: true, metadata: checkMetadata },
+              })
+            : (
+                await client.$queryRawUnsafe(
+                  `SELECT id, session_id AS sessionId, tool_calls AS toolCalls,
+            CASE WHEN @P1 = 1 THEN metadata END AS metadata
+            FROM ${this.schema}ai_messages WITH (UPDLOCK) WHERE id = CAST(@P2 AS CHAR(36))`,
+                  checkMetadata ? 1 : 0,
+                  physicalId,
+                )
+              )[0];
+        if (
+          !current ||
+          !this.records.matchesPhysicalId(current.id, physicalId) ||
+          current.sessionId !== sessionId ||
+          !isDeepStrictEqual(current.toolCalls, tool.toolCalls) ||
+          (checkMetadata && !isDeepStrictEqual(current.metadata, tool.storedMetadata))
+        )
+          throw new StaleMessage(stale);
+      } else {
+        where.toolCalls = { equals: tool.toolCalls ?? this.anyJsonNull };
+        if (data.metadata !== undefined)
+          where.metadata = { equals: tool.storedMetadata ?? this.anyJsonNull };
+      }
+    }
+    const res = await client.aiMessage.updateMany({ where, data });
+    // MariaDB foundRows=false reports changed rows. Recheck the full CAS
+    // predicate, not just the primary key, on an unchanged replay.
+    if (res?.count === 0 && this.config.provider === 'mysql') {
+      const matched = await client.aiMessage.findFirst({
+        where,
+        select: { id: true, sessionId: true },
+      });
+      if (matched?.id === physicalId && matched.sessionId === sessionId) return;
+    }
+    if (res?.count !== 1) {
+      if (tool) throw new StaleMessage(stale);
+      throw new Error('dsh-storage: message primary key is owned by a different session');
+    }
+  }
 
   private cacheActiveRollupId(sessionId: string, id: string): void {
     this.activeRollupIds.delete(sessionId);
@@ -213,74 +458,324 @@ export class DatabaseBackend implements StorageBackend {
     const mod = await import(
       new URL(`../generated/${this.config.provider}/client.js`, import.meta.url).href
     );
+    this.anyJsonNull = mod.Prisma.AnyNull;
     return mod.PrismaClient;
   }
 
   async init(): Promise<void> {
-    const [PrismaClient, adapter] = await Promise.all([
-      this.loadClient(),
-      createAdapter(this.config),
-    ]);
-    const prisma = new PrismaClient({ adapter });
-    try {
-      await prisma.$connect();
+    if (this.prisma) return;
+    if (this.initPromise) return this.initPromise;
+    const token = this.closeToken;
+    const ownsAdapter = this.config.adapter === undefined;
+    const attempt = (async () => {
+      const [PrismaClient, adapter] = await Promise.all([
+        this.loadClient(),
+        this.config.adapter === undefined
+          ? createAdapter(this.config)
+          : Promise.resolve(this.config.adapter),
+      ]);
+      if (this.closeToken !== token) {
+        if (ownsAdapter) {
+          await new PrismaClient({ adapter }).$disconnect?.().catch(() => {});
+        }
+        throw new Error('dsh-storage database initialization canceled by close');
+      }
+      const prisma = new PrismaClient({ adapter: this.schemaAwareAdapter(adapter, token) });
+      try {
+        await prisma.$connect();
+      } catch (error) {
+        await prisma.$disconnect?.().catch(() => {});
+        throw error;
+      }
+      if (this.closeToken !== token) {
+        await prisma.$disconnect?.().catch(() => {});
+        throw new Error('dsh-storage database initialization canceled by close');
+      }
       this.prisma = prisma;
-    } catch (error) {
-      await prisma.$disconnect?.().catch(() => {});
-      throw error;
+    })();
+    this.initPromise = attempt;
+    try {
+      await attempt;
+    } finally {
+      if (this.initPromise === attempt) {
+        this.initPromise = null;
+      }
     }
-  }
-
-  /** JSON column value, text-serialized on SQL Server (no Prisma Json type). */
-  private jsonField(value: unknown): unknown {
-    return value == null
-      ? undefined
-      : this.config.provider === 'sqlserver'
-        ? JSON.stringify(value)
-        : value;
   }
 
   private toDbData(row: MessageRow): Record<string, unknown> {
     // SQL Server has no Prisma Json type: its variant uses text columns, so
     // JSON fields are serialized on write (derived from the provider — the
     // only valid combination, not a user knob).
+    const { id: _ignored, ...restMetadata } = row.metadata ?? {};
     return {
       type: row.type,
       content: row.content,
-      thoughts: this.jsonField(row.thoughts),
+      thoughts: this.records.jsonField(row.thoughts),
       model: row.model ?? undefined,
-      tokens: this.jsonField(row.tokens),
-      toolCalls: this.jsonField(row.toolCalls),
+      tokens: this.records.jsonField(row.tokens),
+      toolCalls: this.records.jsonField(row.toolCalls),
       agentId: row.agentId ?? undefined,
-      metadata: this.jsonField({ id: row.id, ...(row.metadata ?? {}) }),
+      metadata: this.records.jsonField({ id: row.id, ...restMetadata }),
       createdAt: row.createdAt,
     };
   }
 
-  private async writeMessage(client: any, row: MessageRow): Promise<void> {
-    // NUL-separated: a space-joined pair would be ambiguous ('a b','c' ≡ 'a','b c').
-    const id = pk(`message ${row.sessionId}\0${row.id}`);
-    const data = this.toDbData(row);
-    await client.aiMessage.upsert({
-      where: { id },
-      create: { id, sessionId: row.sessionId, historyId: row.historyId, ...data },
-      update: data,
-    });
+  // A VARCHAR code page can silently substitute '?' for an unrepresentable key.
+  private async createOwned(
+    client: any,
+    table: 'aiMessage' | 'aiChatHistory' | 'dshSessionArchive',
+    args: { data: Record<string, unknown>; select?: { id: true } },
+  ) {
+    const { sessionId, scope } = args.data;
+    if (
+      this.config.provider !== 'sqlserver' ||
+      !/[^\p{ASCII}]/u.test(String(sessionId) + String(scope ?? ''))
+    )
+      return client[table].create(args);
+    const insert = async (tx: any) => {
+      const row = await tx[table].create({
+        data: args.data,
+        select: { id: true, sessionId: true, ...(scope !== undefined ? { scope: true } : {}) },
+      });
+      if (row.sessionId !== sessionId || row.scope !== scope)
+        throw new Error('dsh-storage: SQL Server cannot represent this session or scope exactly');
+      return row;
+    };
+    return client === this.prisma ? client.$transaction(insert) : insert(client);
+  }
+
+  private async insertMessage(client: any, data: Record<string, unknown>): Promise<boolean> {
+    // PostgreSQL rejects further commands in a transaction after a unique violation.
+    if (this.config.provider === 'postgresql') {
+      const result = await client.aiMessage.createMany({ data: [data], skipDuplicates: true });
+      return result.count === 1;
+    }
+    // A host MSSQL adapter can enable XACT_ABORT. Reserve the key before
+    // inserting so a duplicate cannot invalidate the surrounding transaction.
+    if (this.config.provider === 'sqlserver' && this.config.adapter && client !== this.prisma) {
+      const rows = await client.$queryRawUnsafe(
+        `SELECT id FROM ${this.schema}ai_messages WITH (UPDLOCK, HOLDLOCK)
+        WHERE id = CAST(@P1 AS CHAR(36))`,
+        data.id,
+      );
+      if (rows.length) return false;
+    }
+    try {
+      await this.createOwned(client, 'aiMessage', { data, select: { id: true } });
+      return true;
+    } catch (error: any) {
+      if (error?.code !== 'P2002') throw error;
+      return false;
+    }
+  }
+
+  private async writeMessage(
+    client: any,
+    row: ToolSourceRow,
+    previous?: ToolSourceRow | null,
+  ): Promise<void> {
+    let candidate = row;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await this.writeSnapshot(client, candidate, previous);
+        return;
+      } catch (error) {
+        const source = row[toolSource];
+        if (attempt >= 2 || !(error instanceof StaleMessage) || !source || !row[toolWrite])
+          throw error;
+        // A replay and a sibling result may both win before this write.
+        // Always rebase the original delta onto the same physical owner.
+        const current = await client.aiMessage.findFirst({
+          where: {
+            id: source.id,
+            sessionId: row.sessionId,
+            historyId: null,
+            deletedAt: null,
+            type: 'model',
+          },
+          omit: { thoughts: true, tokens: true },
+        });
+        if (!current || current.id !== source.id || current.sessionId !== source.sessionId)
+          throw error;
+        const metadata = metadataOf(current.metadata);
+        const logicalId = this.records.decodeLogicalId(storedLogicalIdOf(metadata), current.id);
+        if (logicalId !== source.logicalId) throw error;
+        const fresh = this.decodeMessage(current, metadata, logicalId, true);
+        const retry = rebaseResults(parseToolCalls(source.toolCalls), source.metadata, row, fresh);
+        if (!retry) throw error;
+        if (retry instanceof Set) {
+          error.conflicts = retry;
+          throw error;
+        }
+        candidate = retry;
+      }
+    }
+  }
+
+  private async writeSnapshot(
+    client: any,
+    row: ToolSourceRow,
+    previous?: ToolSourceRow | null,
+  ): Promise<void> {
+    const hashedId = messageKey(row.sessionId, row.id);
+    const source = row[toolWrite] ? row[toolSource] : previous?.[toolSource];
+    if (previous != null && !previous[toolSource])
+      throw new Error('dsh-storage: original assistant snapshot required for replay');
+    if (source && (source.logicalId !== row.id || source.sessionId !== row.sessionId))
+      throw new Error('dsh-storage: source does not match message');
+    if (row[toolWrite] && (!source || source.historyId != null || row.historyId != null))
+      throw new Error('dsh-storage: tool result requires an active model message');
+    const sourceId = source?.id;
+    // Timestamp precision can be only one second. Compare the calls themselves
+    // and leave unrelated fields untouched when applying a result.
+    const data =
+      source && row[toolWrite]
+        ? {
+            toolCalls: this.records.jsonField(row.toolCalls),
+            ...(row.metadata?.attachments !== undefined &&
+            !isDeepStrictEqual(row.metadata.attachments, source.metadata.attachments)
+              ? {
+                  metadata: this.records.jsonField({
+                    ...source.metadata,
+                    attachments: row.metadata.attachments,
+                  }),
+                }
+              : {}),
+          }
+        : this.toDbData(row);
+    if (sourceId !== undefined && !this.config.legacyMessageIds) {
+      if (
+        sourceId !== hashedId &&
+        !(row[toolWrite] && this.records.matchesPhysicalId(sourceId, row.id))
+      )
+        throw new Error('dsh-storage: tool result source does not match message');
+      return this.updateOwnedMessage(client, sourceId, row.sessionId, data, source);
+    }
+    if (row.historyId != null) {
+      const history = await client.aiChatHistory.findFirst({
+        where: { id: row.historyId },
+        select: { id: true, sessionId: true, deletedAt: true },
+      });
+      if (
+        !history ||
+        history.deletedAt != null ||
+        !this.records.matchesPhysicalId(history.id, row.historyId) ||
+        history.sessionId !== row.sessionId
+      ) {
+        throw new Error('dsh-storage: message history is missing or owned by a different session');
+      }
+    }
+    const create = { id: hashedId, sessionId: row.sessionId, historyId: row.historyId, ...data };
+    // An observed miss is insert-only. A concurrent creator may already
+    // have committed a result that this projection has never seen.
+    const checkLegacy = this.records.canMatchLegacyId(row.id) && row.id !== hashedId;
+    const staleReplay = 'dsh-storage: assistant source changed after lookup';
+    if (previous === null && !source && !checkLegacy) {
+      if (await this.insertMessage(client, create)) return;
+      throw new Error(staleReplay);
+    }
+    // New default messages need no ownership lookup. On a duplicate, even a
+    // hash may belong to an unrelated raw key from an older deployment.
+    if (!this.config.legacyMessageIds && (await this.insertMessage(client, create))) return;
+    const ids = sourceId !== undefined ? [sourceId] : checkLegacy ? [hashedId, row.id] : [hashedId];
+    const existing = await this.readMessageOwnership(client, ids);
+    const requireValidMetadata = (candidate: (typeof existing)[number]) => {
+      if (candidate.invalidMetadata)
+        throw new Error('dsh-storage: invalid metadata in stored message');
+    };
+    const findOwner = (rows: typeof existing) => {
+      const owner = rows.find((candidate) =>
+        this.records.matchesPhysicalId(candidate.id, hashedId),
+      );
+      if (owner && owner.sessionId !== row.sessionId) {
+        throw new Error('dsh-storage: message primary key is owned by a different session');
+      }
+      if (owner) requireValidMetadata(owner);
+      if (owner && owner.metaId !== row.id) {
+        throw new Error('dsh-storage: message primary key belongs to a different logical message');
+      }
+      return owner;
+    };
+    let owner = findOwner(existing);
+    if (checkLegacy && (!owner || owner.deletedAt != null)) {
+      const legacy = existing.find(
+        (candidate) =>
+          candidate.sessionId === row.sessionId &&
+          candidate.deletedAt == null &&
+          this.records.matchesRawMessage(candidate.id, candidate.metaId, row.id),
+      );
+      if (legacy) {
+        if (previous === null && !source) throw new Error(staleReplay);
+        requireValidMetadata(legacy);
+        await this.updateOwnedMessage(client, legacy.id, row.sessionId, data, source);
+        return;
+      }
+    }
+    if (sourceId !== undefined) {
+      if (!owner || owner.deletedAt !== null)
+        throw new Error('dsh-storage: tool result source no longer matches the message');
+      await this.updateOwnedMessage(client, owner.id, row.sessionId, data, source);
+      return;
+    }
+    if (!owner && this.config.legacyMessageIds) {
+      if (await this.insertMessage(client, create)) return;
+      owner = findOwner(await this.readMessageOwnership(client, [hashedId]));
+    }
+    if (previous === null) throw new Error(staleReplay);
+    if (!owner) throw new Error('dsh-storage: cannot verify message primary key after conflict');
+    await this.updateOwnedMessage(client, owner.id, row.sessionId, data);
   }
 
   async upsertMessage(row: MessageRow): Promise<void> {
-    await this.writeMessage(this.client(), row);
+    const client = this.client();
+    if (this.needsLockedToolRead && row[toolWrite])
+      return client.$transaction((tx: any) => this.writeMessage(tx, row));
+    await this.writeMessage(client, row);
   }
 
-  async readMessages(sessionId: string, messageId: string): Promise<MessageRow[]> {
-    return this.readRows({
-      sessionId,
-      deletedAt: null,
-      id: pk(`message ${sessionId}\0${messageId}`),
-    });
+  async readMessages(
+    sessionId: string,
+    messageId: string,
+    lookup?: { toolCallId: string },
+  ): Promise<MessageRow[]> {
+    return this.readSnapshot(this.client(), sessionId, messageId, lookup);
   }
 
-  async readToolCallMessages(sessionId: string, callId: string): Promise<MessageRow[]> {
+  private readSnapshot(
+    client: any,
+    sessionId: string,
+    messageId: string,
+    lookup?: { toolCallId: string },
+  ) {
+    const filter = lookup ? { historyId: null, type: 'model' } : {};
+    const hashedId = messageKey(sessionId, messageId);
+    const checkLegacy =
+      this.records.canMatchLegacyId(messageId, Boolean(lookup)) && messageId !== hashedId;
+    return this.readRows(
+      {
+        sessionId,
+        deletedAt: null,
+        ...filter,
+        id: checkLegacy ? { in: [hashedId, messageId] } : hashedId,
+      },
+      {
+        exactSessionId: sessionId,
+        hashedId,
+        expectedLogicalId: messageId,
+        includeLegacyId: checkLegacy,
+        toolCallId: lookup?.toolCallId,
+        take: checkLegacy ? 2 : 1,
+      },
+      client,
+    );
+  }
+
+  async readToolCallMessages(
+    sessionId: string,
+    callId: string,
+    batchIds?: ReadonlySet<string>,
+  ): Promise<MessageRow[]> {
     const prisma = this.client();
     const provider = this.config.provider;
     const sqlserver = provider === 'sqlserver';
@@ -296,9 +791,13 @@ export class DatabaseBackend implements StorageBackend {
             : 'CAST(created_at AS TEXT)';
     let cursor: { id: string; time: string | Date | null } | undefined;
     let nullPhase = false;
+    // After the first 100 IDs, only track overlaps with this bounded batch.
+    const newer = new Set<string>();
+    const maxNewer = 100;
+
     for (;;) {
       const params: Array<string | Date | null> =
-        provider === 'mysql' || provider === 'sqlite' ? [sessionId, sessionId] : [sessionId];
+        provider === 'postgresql' ? [sessionId] : [sessionId, sessionId];
       let before = '';
       if (provider === 'postgresql') {
         // PostgreSQL defaults to NULLS FIRST, which cannot be paginated with a
@@ -326,37 +825,72 @@ export class DatabaseBackend implements StorageBackend {
       }
       const orderBy =
         provider === 'postgresql' && nullPhase ? 'id DESC' : 'created_at DESC, id DESC';
-      let sql = `SELECT ${sqlserver ? 'TOP 100 ' : ''}id, ${sqlserver ? 'session_id, ' : ''}tool_calls, ${sortTime} AS sort_time
-        FROM ai_messages WHERE session_id = ?
+      if (sqlserver || provider === 'postgresql') {
+        let index = sqlserver ? 2 : 1;
+        before = before.replaceAll('?', () => `${sqlserver ? '@P' : '$'}${++index}`);
+      }
+      const sql = `SELECT ${sqlserver ? 'TOP 100 ' : ''}id, ${sqlserver ? 'session_id, ' : ''}tool_calls, ${sortTime} AS sort_time
+        FROM ${this.schema}ai_messages WHERE ${this.caseInsensitiveSessionCollation ? this.exactSessionSqlPredicate() : provider === 'postgresql' ? 'session_id = $1' : 'session_id = ?'}
         ${provider === 'sqlite' ? 'AND session_id COLLATE BINARY = ?' : ''}
-        ${provider === 'mysql' ? 'AND BINARY session_id = BINARY ?' : ''}
         AND deleted_at IS NULL AND history_id IS NULL AND type = 'model' AND tool_calls IS NOT NULL
         ${before} ORDER BY ${orderBy} ${sqlserver ? '' : 'LIMIT 100'}`;
-      if (sqlserver || provider === 'postgresql') {
-        let index = 0;
-        sql = sql.replaceAll('?', () => `${sqlserver ? '@P' : '$'}${++index}`);
-      }
       const page = await prisma.$queryRawUnsafe(sql, ...params);
       for (const row of page) {
-        // The SQL Server index can seek on session_id without a collation
-        // expression; verify exact identity here instead of losing index use.
         if (sqlserver && row.session_id !== undefined && row.session_id !== sessionId) continue;
-        let calls = row.tool_calls;
-        if (typeof calls === 'string') {
-          try {
-            calls = JSON.parse(calls);
-          } catch {
+        const calls = parseToolCalls(row.tool_calls);
+        if (calls?.some((call) => call?.id === callId)) {
+          const matched = await this.readRows(
+            {
+              sessionId,
+              deletedAt: null,
+              historyId: null,
+              type: 'model',
+              id: row.id,
+            },
+            { exactSessionId: sessionId },
+          );
+          if (
+            !Array.isArray(matched[0]?.toolCalls) ||
+            !matched[0].toolCalls.some((call) => call?.id === callId)
+          )
             continue;
+          const scannedRow = matched[0];
+          const logicalId = scannedRow.id;
+          const hashedId = messageKey(sessionId, logicalId);
+          if (row.id !== hashedId) {
+            if (!this.records.matchesPhysicalId(row.id, logicalId)) continue;
+            const [canonical] = await this.readRows(
+              { sessionId, deletedAt: null, historyId: null, type: 'model', id: hashedId },
+              { exactSessionId: sessionId, hashedId, expectedLogicalId: logicalId },
+            );
+            if (canonical) matched[0] = this.chooseToolOwner(canonical, matched[0], callId);
           }
+          // A raw hit may redirect to an older canonical row. Calls absent
+          // from the scanned row can belong to an intervening message.
+          const scanned =
+            matched[0] !== scannedRow
+              ? new Set(calls.slice(0, maxNewer).map((call) => call?.id))
+              : undefined;
+          if ((newer.size || scanned) && Array.isArray(matched[0].toolCalls)) {
+            const ambiguous = matched[0].toolCalls
+              .map((call) => call?.id)
+              .filter(
+                (id) =>
+                  id !== callId &&
+                  ((newer.size >= maxNewer && !batchIds?.has(id)) ||
+                    newer.has(id) ||
+                    (scanned && !scanned.has(id))),
+              );
+            if (ambiguous.length)
+              Object.assign(matched[0], {
+                [toolWrite]: { ...matched[0][toolWrite], newer: new Set(ambiguous) },
+              });
+          }
+          return matched;
         }
-        if (Array.isArray(calls) && calls.some((call: any) => call?.id === callId)) {
-          return this.readRows({
-            sessionId,
-            deletedAt: null,
-            historyId: null,
-            type: 'model',
-            id: row.id,
-          });
+        for (const call of calls ?? []) {
+          if (typeof call?.id === 'string' && (newer.size < maxNewer || batchIds?.has(call.id)))
+            newer.add(call.id);
         }
       }
       if (page.length < 100) {
@@ -372,47 +906,144 @@ export class DatabaseBackend implements StorageBackend {
     }
   }
 
-  private async readRows(where: Record<string, unknown>): Promise<MessageRow[]> {
-    const rows = await this.client().aiMessage.findMany({
-      where,
-      orderBy: { createdAt: 'asc' },
-      take: 1,
+  private chooseToolOwner(canonical: MessageRow, raw: MessageRow, callId: string): MessageRow {
+    if (!Array.isArray(canonical.toolCalls)) return raw;
+    if (canonical.toolCalls.some((call) => call?.id === callId)) return canonical;
+    // Split a raw batch only when a later result belongs on the canonical row.
+    return Object.assign(raw, {
+      [toolWrite]: { separate: new Set(canonical.toolCalls.map((call) => call?.id)) },
     });
+  }
+
+  private async readRows(
+    where: Record<string, unknown>,
+    options?: {
+      exactSessionId?: string;
+      hashedId?: string;
+      expectedLogicalId?: string;
+      includeLegacyId?: boolean;
+      toolCallId?: string;
+      take?: number;
+    },
+    client = this.client(),
+  ): Promise<MessageRow[]> {
+    const toolLookup = where.type === 'model';
+    const rows =
+      (await client.aiMessage.findMany({
+        where,
+        ...(toolLookup ? { omit: { thoughts: true, tokens: true } } : {}),
+        orderBy: { createdAt: 'asc' },
+        take: options?.take ?? 1,
+      })) ?? [];
+    const { exactSessionId, hashedId, expectedLogicalId, includeLegacyId, toolCallId } =
+      options ?? {};
+    // A query returns at most two keys. Ordinary replay should never need to
+    // parse a shadowed raw row, even if it predates the canonical copy.
+    if (hashedId && rows.length === 2 && rows[1].id === hashedId) rows.reverse();
+    let canonical: MessageRow | undefined;
+    for (const row of rows) {
+      if (exactSessionId !== undefined && !matchesSessionId(row.sessionId, exactSessionId))
+        continue;
+      const hashed = row.id === hashedId;
+      if (
+        hashedId &&
+        !hashed &&
+        (!includeLegacyId ||
+          expectedLogicalId === undefined ||
+          !this.records.matchesPhysicalId(row.id, expectedLogicalId))
+      )
+        continue;
+      let metadata: Record<string, unknown>;
+      try {
+        metadata = metadataOf(row.metadata);
+      } catch (error) {
+        if (toolLookup && error instanceof SyntaxError) continue;
+        throw error;
+      }
+      const stored = storedLogicalIdOf(metadata);
+      const id = this.records.decodeLogicalId(stored, row.id);
+      if (expectedLogicalId !== undefined && (hashed ? stored : id) !== expectedLogicalId) continue;
+      const message = this.decodeMessage(row, metadata, id, toolLookup);
+      if (
+        toolCallId === undefined ||
+        (hashed &&
+          Array.isArray(message.toolCalls) &&
+          message.toolCalls.some((call) => call?.id === toolCallId))
+      )
+        return [message];
+      if (hashed) canonical = message;
+      else return [canonical ? this.chooseToolOwner(canonical, message, toolCallId) : message];
+    }
+    return canonical ? [canonical] : [];
+  }
+
+  private decodeMessage(
+    row: any,
+    metadata: Record<string, unknown>,
+    id: string,
+    toolLookup: boolean,
+  ): MessageRow {
     const json = (value: unknown) => (typeof value === 'string' ? JSON.parse(value) : value);
-    return rows.map((row: any) => {
-      const metadata = json(row.metadata) ?? {};
-      const storedThoughts = json(row.thoughts);
-      const thoughts = Array.isArray(storedThoughts)
-        ? storedThoughts.map((thought) => {
-            if (
-              thought &&
-              typeof thought === 'object' &&
-              !('content' in thought) &&
-              'description' in thought
-            ) {
-              const { description, ...rest } = thought;
-              return { ...rest, content: description };
-            }
-            return thought;
-          })
-        : typeof storedThoughts === 'string'
-          ? [{ content: storedThoughts }]
-          : storedThoughts;
-      return {
-        id: typeof metadata.id === 'string' ? metadata.id : row.id,
+    const toolCalls = toolLookup ? parseToolCalls(row.toolCalls) : json(row.toolCalls);
+    const storedThoughts = json(row.thoughts);
+    const thoughts = Array.isArray(storedThoughts)
+      ? storedThoughts.map((thought) => {
+          if (
+            thought &&
+            typeof thought === 'object' &&
+            !('content' in thought) &&
+            'description' in thought
+          ) {
+            const { description, ...rest } = thought;
+            return { ...rest, content: description };
+          }
+          return thought;
+        })
+      : typeof storedThoughts === 'string'
+        ? [{ content: storedThoughts }]
+        : storedThoughts;
+    const message: ToolSourceRow = {
+      ...(toolLookup ? { [toolWrite]: {} } : {}),
+      id,
+      sessionId: row.sessionId,
+      historyId: row.historyId,
+      type: row.type,
+      content: row.content,
+      thoughts,
+      model: row.model,
+      tokens: json(row.tokens),
+      toolCalls,
+      agentId: row.agentId,
+      // Keep mutable attachment lists separate from the write guard.
+      metadata: toolLookup
+        ? {
+            ...metadata,
+            ...(Array.isArray(metadata.attachments)
+              ? { attachments: metadata.attachments.slice() }
+              : {}),
+          }
+        : metadata,
+      createdAt: row.createdAt,
+    };
+    // Pin both warm and cold hits before a concurrent replay can change
+    // which physical row wins the logical-ID lookup.
+    if (message.type === 'model')
+      message[toolSource] = {
+        id: row.id,
+        logicalId: id,
+        historyId: row.historyId ?? null,
         sessionId: row.sessionId,
-        historyId: row.historyId,
-        type: row.type,
-        content: row.content,
-        thoughts,
-        model: row.model,
-        tokens: json(row.tokens),
-        toolCalls: json(row.toolCalls),
-        agentId: row.agentId,
+        // A caller can assign call.result in place. Keep the original call
+        // objects separate from the mutable values exposed by the public API.
+        toolCalls: Array.isArray(row.toolCalls)
+          ? row.toolCalls.map((call: any) =>
+              call && typeof call === 'object' ? { ...call } : call,
+            )
+          : row.toolCalls,
         metadata,
-        createdAt: row.createdAt,
+        storedMetadata: row.metadata,
       };
-    });
+    return message;
   }
 
   /**
@@ -434,7 +1065,11 @@ export class DatabaseBackend implements StorageBackend {
         const cached = await client.aiChatHistory.findFirst({
           where: { id: cachedId, sessionId, deletedAt: null, messages: { none: {} } },
         });
-        if (cached && !isArchivedHistory(cached.metadata)) {
+        if (
+          cached &&
+          matchesSessionId(cached.sessionId, sessionId) &&
+          !isArchivedHistory(cached.metadata)
+        ) {
           this.cacheActiveRollupId(sessionId, cachedId);
           return [cached];
         }
@@ -461,7 +1096,7 @@ export class DatabaseBackend implements StorageBackend {
         })) ?? [];
       if (rows.length === 0) break;
       for (const row of rows) {
-        if (!isArchivedHistory(row?.metadata)) {
+        if (matchesSessionId(row?.sessionId, sessionId) && !isArchivedHistory(row?.metadata)) {
           active.push(row);
           if (onlyFirst) {
             if (typeof row?.id === 'string' && !excludeId) {
@@ -502,12 +1137,19 @@ export class DatabaseBackend implements StorageBackend {
     };
   }
 
-  private async writeSession(client: any, row: SessionRow): Promise<void> {
+  private async writeSession(
+    client: any,
+    row: SessionRow,
+    mode: 'upsert' | 'seed' = 'upsert',
+  ): Promise<void> {
     // Find-then-write is race-free because the plugin serializes event
     // processing per session (see the per-session chain in index.ts). The
     // cuid primary key matches the source project and early-scaffold rows,
     // so existing data is continued, never duplicated.
     const [existing] = await this.findActiveRollups(client, row.sessionId, { onlyFirst: true });
+    // Tool results carry no usage, title or count delta. Their cached rollup
+    // may predate an independent replay, including on a successful retry.
+    if (existing && mode === 'seed') return;
     let cleanMetadata = row.metadata;
     if (cleanMetadata && ARCHIVED_HISTORY_KEY in cleanMetadata) {
       const { [ARCHIVED_HISTORY_KEY]: _omitted, ...rest } = cleanMetadata;
@@ -520,7 +1162,7 @@ export class DatabaseBackend implements StorageBackend {
       totalTokens: BigInt(row.totalTokens),
       firstMessageAt: row.firstMessageAt ?? undefined,
       lastMessageAt: row.lastMessageAt ?? undefined,
-      metadata: this.jsonField(cleanMetadata),
+      metadata: this.records.jsonField(cleanMetadata),
     };
     if (existing) {
       await client.aiChatHistory.update({ where: { id: existing.id }, data });
@@ -528,7 +1170,7 @@ export class DatabaseBackend implements StorageBackend {
         this.cacheActiveRollupId(row.sessionId, existing.id);
       }
     } else {
-      const created = await client.aiChatHistory.create({ data });
+      const created = await this.createOwned(client, 'aiChatHistory', { data });
       if (typeof created?.id === 'string') {
         this.cacheActiveRollupId(row.sessionId, created.id);
       }
@@ -539,24 +1181,140 @@ export class DatabaseBackend implements StorageBackend {
     await this.writeSession(this.client(), row);
   }
 
-  async upsertEvent(message: MessageRow | null, session: SessionRow): Promise<void> {
-    await this.client().$transaction(async (tx: any) => {
-      if (message) await this.writeMessage(tx, message);
-      await this.writeSession(tx, session);
-    });
+  async upsertEvent(
+    message: MessageRow | null,
+    session: SessionRow,
+    previous?: MessageRow | null,
+  ): Promise<void> {
+    if (message && message.sessionId !== session.sessionId)
+      throw new Error('dsh-storage: message and rollup belong to different sessions');
+    const replay = message && previous && !message[toolWrite];
+    const commit = async (tx: any) => {
+      if (replay) await this.writeReplay(tx, message, previous);
+      else if (message) await this.writeMessage(tx, message, previous);
+      await this.writeSession(tx, session, message?.[toolWrite] ? 'seed' : 'upsert');
+    };
+    const client = this.client();
+    if (!replay) {
+      await client.$transaction(
+        commit,
+        this.config.provider === 'mysql' ? { isolationLevel: 'ReadCommitted' } : undefined,
+      );
+      return;
+    }
+    // A writer may finish after the serializable read but before UPDATE.
+    // Only retry an explicitly rolled-back transaction, never an ambiguous commit.
+    const options = { isolationLevel: 'Serializable' };
+    try {
+      await client.$transaction(commit, options);
+    } catch (error) {
+      if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 'P2034')
+        throw error;
+      await client.$transaction(commit, options);
+    }
   }
 
-  async archiveSession(sessionId: string): Promise<string | null> {
-    const client = this.client();
-    const { expected, historyId } = await client.$transaction(async (tx: any) => {
-      const where = { sessionId, historyId: null, deletedAt: null };
+  // Only an existing assistant replay needs a full projection comparison.
+  // The serializable transaction keeps the verified row stable through the
+  // update, including fields whose SQL equality is case insensitive.
+  private async writeReplay(client: any, row: MessageRow, previous: ToolSourceRow) {
+    const source = previous[toolSource];
+    if (!source) throw new Error('dsh-storage: original assistant snapshot required for replay');
+    if (source.logicalId !== row.id || source.sessionId !== row.sessionId || row.type !== 'model')
+      throw new Error('dsh-storage: source does not match message');
+    if (source.historyId != null)
+      return this.writeSnapshot(client, replayAssistant(row, previous), previous);
+    const [fresh]: ToolSourceRow[] = await this.readSnapshot(client, row.sessionId, row.id);
+    if (
+      !fresh ||
+      fresh[toolSource]?.id !== source.id ||
+      fresh.historyId != null ||
+      !canReplayAssistant(previous, fresh)
+    )
+      throw new Error('dsh-storage: assistant source changed after lookup');
+    await this.updateOwnedMessage(
+      client,
+      source.id,
+      row.sessionId,
+      this.toDbData(replayAssistant(row, fresh)),
+    );
+  }
+
+  /**
+   * Indexed equality plus an exact binary residual predicate for case-insensitive
+   * collations (MySQL and SQL Server). Always takes `[sessionId, sessionId]` as its
+   * first two bind parameters.
+   *
+   * On SQL Server, `session_id` is VARCHAR(100) while the MSSQL driver binds JS
+   * strings as NVARCHAR, so both operands are normalized to NVARCHAR(MAX) before
+   * casting to VARBINARY(MAX) to compare identical UTF-16LE bytes without truncation.
+   */
+  private exactSessionSqlPredicate(): string {
+    return this.config.provider === 'mysql'
+      ? 'session_id = ? AND BINARY session_id = BINARY ?'
+      : 'session_id = @P1 AND CAST(CAST(session_id AS NVARCHAR(MAX)) AS VARBINARY(MAX)) = CAST(CAST(@P2 AS NVARCHAR(MAX)) AS VARBINARY(MAX))';
+  }
+
+  private async activeMessageStats(
+    tx: any,
+    sessionId: string,
+  ): Promise<{ count: number; minCreatedAt: Date | null; maxCreatedAt: Date | null }> {
+    const where = { sessionId, historyId: null, deletedAt: null };
+    if (!this.caseInsensitiveSessionCollation) {
       const stats = await tx.aiMessage.aggregate({
         where,
         _count: { _all: true },
         _min: { createdAt: true },
         _max: { createdAt: true },
       });
-      const expected = stats._count._all as number;
+      return {
+        count: stats._count._all as number,
+        minCreatedAt: stats._min?.createdAt ?? null,
+        maxCreatedAt: stats._max?.createdAt ?? null,
+      };
+    }
+
+    // Push COUNT/MIN/MAX into one indexed SQL query with an exact binary residual
+    // filter so MySQL/SQL Server CI collations isolate case-only siblings in O(1) calls.
+    const sql = `SELECT COUNT(*) AS cnt, MIN(created_at) AS min_at, MAX(created_at) AS max_at
+      FROM ${this.schema}ai_messages
+      WHERE ${this.exactSessionSqlPredicate()}
+        AND history_id IS NULL AND deleted_at IS NULL`;
+    const rows = (await tx.$queryRawUnsafe(sql, sessionId, sessionId)) ?? [];
+    const row = rows[0];
+    return {
+      count: Number(row?.cnt ?? 0),
+      minCreatedAt: toDate(row?.min_at),
+      maxCreatedAt: toDate(row?.max_at),
+    };
+  }
+
+  async quarantineInterruptedArchive(
+    sessionId: string,
+    historyId: string,
+    expectedCount: number,
+    foreignMessageId: string,
+  ) {
+    await quarantineInterruptedArchive(
+      this.client(),
+      this.records,
+      sessionId,
+      historyId,
+      expectedCount,
+      foreignMessageId,
+    );
+    this.activeRollupIds.delete(sessionId);
+  }
+
+  prepareMessageRollback(sessionId: string, messageId: string) {
+    return prepareMessageRollback(this.client(), this.records, sessionId, messageId);
+  }
+
+  async archiveSession(sessionId: string): Promise<string | null> {
+    const client = this.client();
+    const { expected, historyId } = await client.$transaction(async (tx: any) => {
+      const stats = await this.activeMessageStats(tx, sessionId);
+      const expected = stats.count;
       // A previous batch may have attached messages already. Resume that marked
       // history before considering a newer active rollup or an empty finalization.
       const interruptedHistoryId = await this.findInProgressHistoryId(tx, sessionId);
@@ -567,15 +1325,15 @@ export class DatabaseBackend implements StorageBackend {
       const [active] = await this.findActiveRollups(tx, sessionId, { onlyFirst: true });
       const rollup = {
         messageCount: Math.max(active?.messageCount ?? 0, expected),
-        firstMessageAt: minDate(active?.firstMessageAt, stats._min.createdAt),
-        lastMessageAt: maxDate(active?.lastMessageAt, stats._max.createdAt),
+        firstMessageAt: minDate(active?.firstMessageAt, stats.minCreatedAt),
+        lastMessageAt: maxDate(active?.lastMessageAt, stats.maxCreatedAt),
       };
       if (active) {
         await tx.aiChatHistory.update({
           where: { id: active.id },
           data: {
             ...rollup,
-            metadata: this.jsonField({
+            metadata: this.records.jsonField({
               ...metadataOf(active.metadata),
               [TOKEN_BASELINE_KEY]: Number(active.totalTokens ?? 0n),
               [MESSAGE_COUNT_BASELINE_KEY]: rollup.messageCount,
@@ -587,12 +1345,12 @@ export class DatabaseBackend implements StorageBackend {
         return { expected, historyId: active.id };
       }
 
-      const history = await tx.aiChatHistory.create({
+      const history = await this.createOwned(tx, 'aiChatHistory', {
         data: {
           sessionId,
           ...rollup,
           totalTokens: 0n,
-          metadata: this.jsonField({
+          metadata: this.records.jsonField({
             [MESSAGE_COUNT_BASELINE_KEY]: rollup.messageCount,
             [ARCHIVE_IN_PROGRESS]: true,
           }),
@@ -606,19 +1364,29 @@ export class DatabaseBackend implements StorageBackend {
 
     // Keep each write batch short instead of holding one transaction over the
     // entire active segment. The final aggregate is the correctness barrier.
+    const sqlserver = this.config.provider === 'sqlserver';
+    const candidateSql = this.caseInsensitiveSessionCollation
+      ? `SELECT ${sqlserver ? 'TOP 100 ' : ''}id
+        FROM ${this.schema}ai_messages
+        WHERE ${this.exactSessionSqlPredicate()}
+          AND history_id IS NULL AND deleted_at IS NULL${sqlserver ? '' : ' LIMIT 100'}`
+      : null;
+    const active = { historyId: null, deletedAt: null };
     let updated = 0;
     while (updated < expected) {
-      const candidates = await client.aiMessage.findMany({
-        where: { sessionId, historyId: null, deletedAt: null },
-        select: { id: true },
-        take: 100,
-      });
-      if (candidates.length === 0) break;
+      const candidates = candidateSql
+        ? await client.$queryRawUnsafe(candidateSql, sessionId, sessionId)
+        : await client.aiMessage.findMany({
+            where: { sessionId, ...active },
+            select: { id: true },
+            take: 100,
+          });
+      if (!candidates.length) break;
       const batch = await client.aiMessage.updateMany({
-        where: { id: { in: candidates.map((row: any) => row.id) } },
+        where: { id: { in: candidates.map((row: any) => row.id) }, ...active },
         data: { historyId },
       });
-      if (batch.count === 0) break;
+      if (!batch.count) break;
       updated += batch.count;
     }
     if (updated !== expected) throw new Error('active messages changed during archive');
@@ -697,7 +1465,7 @@ export class DatabaseBackend implements StorageBackend {
             maxDate(current?.lastMessageAt, latestActive?.lastMessageAt),
             stats._max.createdAt,
           ),
-          metadata: this.jsonField(metadata),
+          metadata: this.records.jsonField(metadata),
         },
       });
       // A recovery may have created a second active rollup during the failed
@@ -715,7 +1483,7 @@ export class DatabaseBackend implements StorageBackend {
             totalTokens: 0n,
             firstMessageAt: null,
             lastMessageAt: null,
-            metadata: this.jsonField(activeMetadata),
+            metadata: this.records.jsonField(activeMetadata),
           },
         });
       }
@@ -724,11 +1492,20 @@ export class DatabaseBackend implements StorageBackend {
     return historyId;
   }
 
+  private checkArchiveKey(scope: string, sessionId: string): void {
+    // Both VARCHAR unique keys can ignore trailing spaces even under binary collations.
+    if (this.caseInsensitiveSessionCollation && (scope.endsWith(' ') || sessionId.endsWith(' ')))
+      throw new Error(
+        'dsh-storage: archive scope and session ID cannot end in a space on MySQL or SQL Server',
+      );
+  }
+
   async readArchive(scope: string, sessionId: string): Promise<SessionArchiveRecord | null> {
+    this.checkArchiveKey(scope, sessionId);
     const row = await this.client().dshSessionArchive.findUnique({
       where: { scope_sessionId: { scope, sessionId } },
     });
-    if (!row) return null;
+    if (!row || !matchesSessionId(row.sessionId, sessionId) || row.scope !== scope) return null;
     const rawAttachments =
       typeof row.attachments === 'string' ? JSON.parse(row.attachments) : row.attachments;
     const attachments: ArchivedAttachmentEntry[] = Array.isArray(rawAttachments)
@@ -770,63 +1547,60 @@ export class DatabaseBackend implements StorageBackend {
       sizeBytes: BigInt(input.sizeBytes),
       coveredSeq: input.coveredSeq,
       formatGeneration: input.formatGeneration ?? null,
-      attachments: this.jsonField(input.attachments),
+      attachments: this.records.jsonField(input.attachments),
       provenance: input.provenance,
       status: 'committed',
       blockedReason: null,
     };
 
-    if (input.expectedRevision === 0) {
-      // Promote an existing revision=0 blocked placeholder row if one was recorded earlier.
-      const promoted = await client.dshSessionArchive.updateMany({
-        where: { scope: input.scope, sessionId: input.sessionId, revision: 0 },
-        data,
-      });
-      if (promoted.count === 1) {
-        return { committed: true, revision: nextRevision };
-      }
-      try {
-        await client.dshSessionArchive.create({
-          data: {
-            scope: input.scope,
-            sessionId: input.sessionId,
-            ...data,
-          },
-        });
-        return { committed: true, revision: nextRevision };
-      } catch (error: any) {
-        if (error?.code === 'P2002') {
-          return { committed: false, reason: 'conflict' };
-        }
-        throw error;
-      }
+    const key = { scope: input.scope, sessionId: input.sessionId };
+    const result = await this.updateOwnedArchive(client, key, data, input.expectedRevision);
+    if (result === 'updated') return { committed: true, revision: nextRevision };
+    if (result === 'conflict' || input.expectedRevision !== 0)
+      return { committed: false, reason: 'conflict' };
+    try {
+      await this.createOwned(client, 'dshSessionArchive', { data: { ...key, ...data } });
+      return { committed: true, revision: nextRevision };
+    } catch (error: any) {
+      if (error?.code === 'P2002') return { committed: false, reason: 'conflict' };
+      throw error;
     }
+  }
 
+  private async updateOwnedArchive(
+    client: any,
+    key: { scope: string; sessionId: string },
+    data: Record<string, unknown>,
+    revision?: number,
+  ): Promise<'updated' | 'conflict' | 'missing'> {
+    this.checkArchiveKey(key.scope, key.sessionId);
+    let where: typeof key | { id: string } = key;
+    if (this.caseInsensitiveSessionCollation) {
+      const existing = await client.dshSessionArchive.findUnique({
+        where: { scope_sessionId: key },
+        select: { id: true, scope: true, sessionId: true },
+      });
+      if (!existing) return 'missing';
+      if (existing.scope !== key.scope || existing.sessionId !== key.sessionId) return 'conflict';
+      where = { id: existing.id };
+    }
     const updated = await client.dshSessionArchive.updateMany({
-      where: {
-        scope: input.scope,
-        sessionId: input.sessionId,
-        revision: input.expectedRevision,
-      },
+      where: revision === undefined ? where : { ...where, revision },
       data,
     });
-    return updated.count === 1
-      ? { committed: true, revision: nextRevision }
-      : { committed: false, reason: 'conflict' };
+    if (updated.count === 1) return 'updated';
+    return this.caseInsensitiveSessionCollation ? 'conflict' : 'missing';
   }
 
   async recordArchiveBlocked(scope: string, sessionId: string, reason: string): Promise<void> {
     const client = this.client();
-    // Preserve any existing committed status & object pointers; only record the blocked reason.
-    const updated = await client.dshSessionArchive.updateMany({
-      where: { scope, sessionId },
-      data: { blockedReason: reason },
-    });
-    if (updated.count > 0) return;
+    const key = { scope, sessionId };
+    const data = { blockedReason: reason };
+    if ((await this.updateOwnedArchive(client, key, data)) !== 'missing') return;
 
-    // First-sync block before any committed revision exists: persist a revision=0 blocked record.
+    // First-sync block before any committed revision exists.
     try {
-      await client.dshSessionArchive.create({
+      await this.createOwned(client, 'dshSessionArchive', {
         data: {
           scope,
           sessionId,
@@ -844,10 +1618,7 @@ export class DatabaseBackend implements StorageBackend {
       });
     } catch (error: any) {
       if (error?.code === 'P2002') {
-        await client.dshSessionArchive.updateMany({
-          where: { scope, sessionId },
-          data: { blockedReason: reason },
-        });
+        await this.updateOwnedArchive(client, key, data);
         return;
       }
       throw error;
@@ -858,10 +1629,16 @@ export class DatabaseBackend implements StorageBackend {
     client: any,
     input: PruneArchivedMessagesInput,
   ): Promise<{ ok: false; result: PruneArchivedMessagesResult } | ({ ok: true } & PruneContext)> {
+    this.checkArchiveKey(input.scope, input.sessionId);
     const archiveRow = await client.dshSessionArchive.findUnique({
       where: { scope_sessionId: { scope: input.scope, sessionId: input.sessionId } },
     });
-    if (archiveRow?.status !== 'committed' || !archiveRow.objectKey) {
+    if (
+      archiveRow?.status !== 'committed' ||
+      !archiveRow.objectKey ||
+      !matchesSessionId(archiveRow.sessionId, input.sessionId) ||
+      (archiveRow.scope !== undefined && archiveRow.scope !== input.scope)
+    ) {
       return {
         ok: false,
         result: { prunedCount: 0, cleanupWatermark: null, skippedReason: 'not-committed' },
@@ -916,19 +1693,27 @@ export class DatabaseBackend implements StorageBackend {
     // Confirm exact (compactionId, seq) checkpoint durability in SQL before pruning active rows.
     let hasVerifiedCheckpoint = false;
     if (cp !== null) {
-      const checkpoints =
-        (await client.aiMessage.findMany({
-          where: {
-            sessionId: input.sessionId,
-            historyId: null,
-            deletedAt: null,
-            type: 'utility_compressor',
-          },
-          select: { id: true, metadata: true },
-        })) ?? [];
+      const checkpoints = this.caseInsensitiveSessionCollation
+        ? await client.$queryRawUnsafe(
+            `SELECT id, session_id AS sessionId, metadata FROM ${this.schema}ai_messages
+           WHERE ${this.exactSessionSqlPredicate()} AND history_id IS NULL
+             AND deleted_at IS NULL AND type = 'utility_compressor'`,
+            input.sessionId,
+            input.sessionId,
+          )
+        : ((await client.aiMessage.findMany({
+            where: {
+              sessionId: input.sessionId,
+              historyId: null,
+              deletedAt: null,
+              type: 'utility_compressor',
+            },
+            select: { id: true, sessionId: true, metadata: true },
+          })) ?? []);
       hasVerifiedCheckpoint = checkpoints.some((row: any) => {
+        if (!matchesSessionId(row.sessionId, input.sessionId)) return false;
         const meta = metadataOf(row.metadata);
-        const cpId = typeof meta.id === 'string' && meta.id ? meta.id : row.id;
+        const cpId = this.records.decodeLogicalId(storedLogicalIdOf(meta), row.id);
         return cpId === cp.compactionId && meta.seq === cp.seq;
       });
     }
@@ -968,19 +1753,102 @@ export class DatabaseBackend implements StorageBackend {
   }
 
   private async findInProgressHistoryId(tx: any, sessionId: string): Promise<string | null> {
-    const latestLinked = await tx.aiMessage.findFirst({
-      where: { sessionId, historyId: { not: null }, deletedAt: null },
-      orderBy: [{ updatedAt: 'desc' }, { id: 'desc' }],
-      select: { historyId: true },
-    });
-    if (!latestLinked?.historyId) return null;
-    const candidate = await tx.aiChatHistory.findFirst({
-      where: { id: latestLinked.historyId },
-      select: { metadata: true },
-    });
-    return metadataOf(candidate?.metadata)[ARCHIVE_IN_PROGRESS] === true
-      ? (latestLinked.historyId as string)
-      : null;
+    // Replay can refresh any linked message. The active rollup can also carry
+    // the marker after a retry, so resume only the history with attached rows.
+    const provider = this.config.provider;
+    const sqlserver = provider === 'sqlserver';
+    const marker = {
+      sqlite: `json_type(CASE WHEN json_valid(metadata) THEN metadata END, '$."${ARCHIVE_IN_PROGRESS}"') = 'true'`,
+      postgresql: `metadata::jsonb->'${ARCHIVE_IN_PROGRESS}' = 'true'::jsonb`,
+      mysql: `JSON_TYPE(JSON_EXTRACT(metadata, '$."${ARCHIVE_IN_PROGRESS}"')) = 'BOOLEAN'
+        AND JSON_CONTAINS(metadata, 'true', '$."${ARCHIVE_IN_PROGRESS}"') = 1`,
+      sqlserver: `JSON_VALUE(CASE WHEN ISJSON(metadata) = 1 THEN metadata END,
+        '$."${ARCHIVE_IN_PROGRESS}"') COLLATE Latin1_General_100_BIN2 = N'true'`,
+    }[provider];
+    // An interrupted batch may have linked only sibling rows. Check both owners.
+    const session = sqlserver ? '@P1' : provider === 'postgresql' ? '$1' : '?';
+    const historyOwner = sqlserver
+      ? 'CAST(CAST(h.session_id AS NVARCHAR(MAX)) AS VARBINARY(MAX)) = CAST(CAST(@P2 AS NVARCHAR(MAX)) AS VARBINARY(MAX))'
+      : 'BINARY h.session_id = BINARY ?';
+    const linkedSession = this.caseInsensitiveSessionCollation
+      ? ` AND (${historyOwner} OR (${this.exactSessionSqlPredicate()}))`
+      : '';
+    const sql = `SELECT ${sqlserver ? 'TOP 1 metadata, ' : ''}id, session_id FROM ${this.schema}ai_chat_histories h
+      WHERE session_id = ${session} AND deleted_at IS NULL AND ${marker}
+        AND EXISTS (SELECT 1 FROM ${this.schema}ai_messages m WHERE m.history_id = h.id AND m.deleted_at IS NULL${linkedSession})${sqlserver ? '' : ' LIMIT 1'}`;
+    const params =
+      provider === 'mysql'
+        ? [sessionId, sessionId, sessionId, sessionId]
+        : sqlserver
+          ? [sessionId, sessionId]
+          : [sessionId];
+    const [candidate] = await tx.$queryRawUnsafe(sql, ...params);
+    if (!candidate) return null;
+    // JSON_VALUE also returns 'true' for a string. Never resume from a non-boolean.
+    if (sqlserver && metadataOf(candidate.metadata)[ARCHIVE_IN_PROGRESS] !== true)
+      throw new Error('dsh-storage: invalid archive marker');
+    const historyId = candidate.id as string;
+    if (candidate.session_id !== sessionId) {
+      throw new Error('dsh-storage: in-progress archive history is owned by a different session');
+    }
+    // Older case-insensitive batches could link another session's messages
+    // to this history. Never resume or finalize a mixed archive.
+    const foreign = this.caseInsensitiveSessionCollation
+      ? (
+          await tx.$queryRawUnsafe(
+            `SELECT ${sqlserver ? 'TOP 1 ' : ''}id FROM ${this.schema}ai_messages
+           WHERE NOT (${this.exactSessionSqlPredicate()})
+             AND history_id = ${sqlserver ? '@P3' : '?'} AND deleted_at IS NULL${sqlserver ? '' : ' LIMIT 1'}`,
+            sessionId,
+            sessionId,
+            historyId,
+          )
+        )[0]
+      : await tx.aiMessage.findFirst({
+          where: { historyId, deletedAt: null, sessionId: { not: sessionId } },
+          select: { id: true },
+        });
+    if (foreign)
+      throw new Error(
+        'dsh-storage: interrupted archive contains messages from a different session',
+      );
+    return historyId;
+  }
+
+  private readPrunePage(client: any, sessionId: string, batchSize: number, cursorId?: string) {
+    if (!this.caseInsensitiveSessionCollation) {
+      return client.aiMessage.findMany({
+        where: {
+          sessionId,
+          deletedAt: null,
+          ...(cursorId ? { id: { gt: cursorId } } : {}),
+        },
+        select: {
+          id: true,
+          sessionId: true,
+          historyId: true,
+          type: true,
+          metadata: true,
+          toolCalls: true,
+          updatedAt: true,
+        },
+        orderBy: { id: 'asc' },
+        take: batchSize,
+      });
+    }
+    const sqlserver = this.config.provider === 'sqlserver';
+    if (!Number.isSafeInteger(batchSize) || batchSize < 1)
+      throw new RangeError('Invalid prune batch size');
+    const cursor = cursorId === undefined ? '' : `AND id > ${sqlserver ? '@P3' : '?'}`;
+    return client.$queryRawUnsafe(
+      `SELECT ${sqlserver ? `TOP ${batchSize} ` : ''}id, session_id AS sessionId, history_id AS historyId,
+        type, metadata, tool_calls AS toolCalls, updated_at AS updatedAt
+       FROM ${this.schema}ai_messages WHERE ${this.exactSessionSqlPredicate()} AND deleted_at IS NULL ${cursor}
+       ORDER BY id ASC${sqlserver ? '' : ` LIMIT ${batchSize}`}`,
+      sessionId,
+      sessionId,
+      ...(cursorId === undefined ? [] : [cursorId]),
+    );
   }
 
   private async forEachMessagePage(
@@ -991,27 +1859,11 @@ export class DatabaseBackend implements StorageBackend {
   ): Promise<void> {
     let cursorId: string | undefined;
     while (true) {
-      const page =
-        (await client.aiMessage.findMany({
-          where: {
-            sessionId,
-            deletedAt: null,
-            ...(cursorId ? { id: { gt: cursorId } } : {}),
-          },
-          select: {
-            id: true,
-            historyId: true,
-            type: true,
-            metadata: true,
-            toolCalls: true,
-            updatedAt: true,
-          },
-          orderBy: { id: 'asc' },
-          take: batchSize,
-        })) ?? [];
+      const page = (await this.readPrunePage(client, sessionId, batchSize, cursorId)) ?? [];
       if (page.length === 0) break;
       cursorId = page.at(-1).id as string;
-      const keepGoing = await onPage(page);
+      const exactPage = page.filter((row: any) => matchesSessionId(row.sessionId, sessionId));
+      const keepGoing = exactPage.length > 0 ? await onPage(exactPage) : true;
       if (!keepGoing || page.length < batchSize) break;
     }
   }
@@ -1045,20 +1897,19 @@ export class DatabaseBackend implements StorageBackend {
       }
     }
 
+    const logicalId = this.records.decodeLogicalId(storedLogicalIdOf(meta), row.id);
     if (row.type === 'utility_compressor') {
-      const cpId = typeof meta.id === 'string' && meta.id ? meta.id : row.id;
-      if (ctx.verifiedCheckpoints.get(cpId) !== seq) {
+      if (ctx.verifiedCheckpoints.get(logicalId) !== seq) {
         return { kind: 'divergent' };
       }
     } else {
-      const logicalId = typeof meta.id === 'string' && meta.id ? meta.id : row.id;
       if (ctx.verifiedById.get(logicalId) !== seq) {
         return { kind: 'divergent' };
       }
       if (row.type === 'model') {
         const parsedCalls = parseToolCalls(row.toolCalls);
-        if (!parsedCalls.ok) return { kind: 'divergent' };
-        for (const call of parsedCalls.calls) {
+        if (!parsedCalls) return { kind: 'divergent' };
+        for (const call of parsedCalls) {
           if (
             call &&
             typeof call === 'object' &&
@@ -1085,9 +1936,25 @@ export class DatabaseBackend implements StorageBackend {
         id: row.id as string,
         historyId: (row.historyId as string | null) ?? null,
         type: String(row.type ?? ''),
-        updatedAt: row.updatedAt instanceof Date ? row.updatedAt : null,
+        updatedAt: toDate(row.updatedAt),
       },
     };
+  }
+
+  // With foundRows=false, an UPDATE used only for locking or a watermark
+  // replay can match a row without changing any stored value.
+  private async updateManifest(
+    client: any,
+    where: Record<string, unknown>,
+    data: Record<string, unknown>,
+  ) {
+    const { count } = await client.dshSessionArchive.updateMany({ where, data });
+    return (
+      count === 1 ||
+      (count === 0 &&
+        this.config.provider === 'mysql' &&
+        (await client.dshSessionArchive.count({ where: { ...where, ...data } })) === 1)
+    );
   }
 
   private async executePruneBatch(
@@ -1128,8 +1995,9 @@ export class DatabaseBackend implements StorageBackend {
       return await client.$transaction(async (tx: any) => {
         // Acquire an exclusive row-level write lock on the committed archive manifest so a
         // concurrent revision commit cannot interleave with this deletion batch under READ COMMITTED.
-        const locked = await tx.dshSessionArchive.updateMany({
-          where: {
+        const locked = await this.updateManifest(
+          tx,
+          {
             scope: ctx.scope,
             sessionId: ctx.sessionId,
             revision: ctx.expectedRevision,
@@ -1137,9 +2005,9 @@ export class DatabaseBackend implements StorageBackend {
             objectKey: ctx.archiveRow.objectKey,
             coveredSeq: ctx.committedCoveredSeq,
           },
-          data: { updatedAt: new Date() },
-        });
-        if (locked.count !== 1) {
+          { updatedAt: new Date() },
+        );
+        if (!locked) {
           const currentArchive = await tx.dshSessionArchive.findUnique({
             where: { scope_sessionId: { scope: ctx.scope, sessionId: ctx.sessionId } },
             select: { cleanupWatermark: true },
@@ -1156,16 +2024,26 @@ export class DatabaseBackend implements StorageBackend {
         const lockedModelUpdatedAt = new Map<string, Date>();
         if (modelRows.length > 0) {
           const modelIds = modelRows.map((r) => r.id);
-          const lockedModels = await tx.aiMessage.updateMany({
-            where: rowPredicate(modelRows),
-            data: { updatedAt: new Date() },
-          });
-          if (lockedModels?.count !== undefined && lockedModels.count !== modelRows.length) {
-            throw new PruneRollbackError();
+          const mysql = this.config.provider === 'mysql';
+          const where = rowPredicate(modelRows);
+          if (mysql) {
+            // TIMESTAMP(0) can stay unchanged. Lock by PK, then recheck
+            // every original guard when reading the locked payload.
+            await tx.$queryRawUnsafe(
+              `SELECT id FROM ai_messages WHERE id IN (${modelIds.map(() => '?').join(',')}) FOR UPDATE`,
+              ...modelIds,
+            );
+          } else {
+            const lockedModels = await tx.aiMessage.updateMany({
+              where,
+              data: { updatedAt: new Date() },
+            });
+            if (lockedModels?.count !== undefined && lockedModels.count !== modelRows.length)
+              throw new PruneRollbackError();
           }
           const freshModels =
             (await tx.aiMessage.findMany({
-              where: { id: { in: modelIds }, deletedAt: null },
+              where: mysql ? where : { id: { in: modelIds }, deletedAt: null },
               select: {
                 id: true,
                 historyId: true,
@@ -1219,16 +2097,17 @@ export class DatabaseBackend implements StorageBackend {
             if (!markedHistories.has(hid) && !inProgressHistories.has(hid)) {
               const hist = await tx.aiChatHistory.findFirst({
                 where: { id: hid },
-                select: { id: true, metadata: true },
+                select: { id: true, sessionId: true, metadata: true },
               });
-              if (hist && metadataOf(hist.metadata)[ARCHIVE_IN_PROGRESS] === true) {
+              if (!hist || hist.sessionId !== ctx.sessionId) throw new PruneRollbackError();
+              if (metadataOf(hist.metadata)[ARCHIVE_IN_PROGRESS] === true) {
                 inProgressHistories.add(hid);
               } else {
-                if (hist && !isArchivedHistory(hist.metadata)) {
+                if (!isArchivedHistory(hist.metadata)) {
                   await tx.aiChatHistory.update({
                     where: { id: hist.id },
                     data: {
-                      metadata: this.jsonField({
+                      metadata: this.records.jsonField({
                         ...metadataOf(hist.metadata),
                         [ARCHIVED_HISTORY_KEY]: true,
                       }),
@@ -1347,7 +2226,10 @@ export class DatabaseBackend implements StorageBackend {
           }
           prunedCount += batchResult.count;
           if (batchResult.skippedInProgress) skippedInProgress = true;
-          if (batchResult.concurrentMutation) concurrentMutation = true;
+          if (batchResult.concurrentMutation) {
+            concurrentMutation = true;
+            return false;
+          }
         }
         return true;
       });
@@ -1366,8 +2248,9 @@ export class DatabaseBackend implements StorageBackend {
       };
     }
 
-    const updated = await client.dshSessionArchive.updateMany({
-      where: {
+    const updated = await this.updateManifest(
+      client,
+      {
         scope: check.scope,
         sessionId: check.sessionId,
         revision: check.expectedRevision,
@@ -1375,9 +2258,9 @@ export class DatabaseBackend implements StorageBackend {
         objectKey: check.archiveRow.objectKey,
         coveredSeq: check.committedCoveredSeq,
       },
-      data: { cleanupWatermark: check.committedCoveredSeq },
-    });
-    if (updated.count !== 1) {
+      { cleanupWatermark: check.committedCoveredSeq },
+    );
+    if (!updated) {
       const latest = await client.dshSessionArchive.findUnique({
         where: { scope_sessionId: { scope: check.scope, sessionId: check.sessionId } },
         select: { cleanupWatermark: true },
@@ -1393,7 +2276,15 @@ export class DatabaseBackend implements StorageBackend {
   }
 
   async close(): Promise<void> {
+    this.closeToken++;
     this.activeRollupIds.clear();
-    await this.prisma?.$disconnect?.();
+    const inFlight = this.initPromise;
+    this.initPromise = null;
+    const prisma = this.prisma;
+    this.prisma = null;
+    if (inFlight) {
+      await inFlight.catch(() => {});
+    }
+    await prisma?.$disconnect?.();
   }
 }

@@ -58,8 +58,17 @@ import {
   type SyncSessionOutcome,
 } from './archive/worker.js';
 import { BackendRouter, normalizeScope, scopedSessionKey } from './backend-router.js';
-import { DatabaseBackend, type DatabaseProvider } from './backends/database.js';
+import {
+  createDatabaseBackend,
+  type DatabaseBackendAdapterOptions,
+  type DatabaseBackendBaseOptions,
+  type DatabaseBackendConfig,
+  type DatabaseBackendOptions,
+  type DatabaseBackendUrlOptions,
+  type DatabaseProvider,
+} from './backends/database.js';
 import { compressionSnapshot } from './compaction.js';
+import { replayAssistant } from './message-results.js';
 import { mergeToolResult, projectEvent, toolResultCallId, usageSampleOf } from './projector.js';
 import { SessionScopeRegistry } from './scope-registry.js';
 import type {
@@ -79,6 +88,7 @@ import type {
   VerifiedCompactionCheckpoint,
   VerifiedToolResult,
 } from './types.js';
+import { staleMessageCode, toolWrite } from './types.js';
 
 export type {
   ArchiveDestination,
@@ -86,6 +96,12 @@ export type {
   ArchivePluginConfig,
   CommitArchiveInput,
   CommitArchiveResult,
+  DatabaseBackendAdapterOptions,
+  DatabaseBackendBaseOptions,
+  DatabaseBackendConfig,
+  DatabaseBackendOptions,
+  DatabaseBackendUrlOptions,
+  DatabaseProvider,
   DshArchiveResolverService,
   DshStorageResolverService,
   EnsureLocalAttachmentResult,
@@ -117,6 +133,7 @@ export type {
   VerifiedCompactionCheckpoint,
   VerifiedToolResult,
 };
+export { createDatabaseBackend };
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -141,6 +158,7 @@ export const Config = Schema.object({
       'sqlite',
     ),
     url: Schema.string().role('secret').default(''),
+    legacyMessageIds: Schema.boolean().default(false),
   }),
   archive: Schema.object({
     enabled: Schema.boolean().default(false),
@@ -206,7 +224,12 @@ export const Config = Schema.object({
 
 export interface StoragePluginConfig {
   enabled: boolean;
-  database: { enabled: boolean; provider: DatabaseProvider; url: string };
+  database: {
+    enabled: boolean;
+    provider: DatabaseProvider;
+    url: string;
+    legacyMessageIds?: boolean;
+  };
   archive?: Partial<Omit<ArchivePluginConfig, 's3' | 'triggers' | 'retention'>> & {
     persistenceRoot?: string;
     s3?: Partial<S3ArchiveConfig>;
@@ -298,7 +321,7 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
   if (!config.enabled) return;
 
   const resolver = ctx.get('dshStorageResolver') as DshStorageResolverService | undefined;
-  const hasFixedDatabase = Boolean(config.database.enabled && config.database.url);
+  const hasFixedDatabase = Boolean(config.database.enabled && config.database.url.trim());
   if (!resolver && !hasFixedDatabase) return;
 
   const archiveEnabled = Boolean(config.archive?.enabled);
@@ -325,9 +348,10 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
     resolver,
     fixedBackend: resolver
       ? undefined
-      : new DatabaseBackend({
+      : createDatabaseBackend({
           provider: config.database.provider,
           url: config.database.url,
+          ...(config.database.legacyMessageIds ? { legacyMessageIds: true } : {}),
         }),
     track,
   });
@@ -464,60 +488,85 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
   const requiresScope = router.isDynamic || Boolean(destinationRouter?.isDynamic);
   const scopeRegistry = new SessionScopeRegistry(requiresScope, resolver);
 
-  function rememberToolCalls(scopedKey: string, row: MessageRow | null): void {
-    if (row?.type !== 'model' || !Array.isArray(row.toolCalls)) return;
-    for (const call of row.toolCalls) {
-      if (typeof call?.id !== 'string') continue;
-      const calls = toolCallMessages.get(scopedKey) ?? new Map<string, string>();
-      // Bound each session's cache; Map iteration evicts the oldest insertion first.
-      if (!calls.has(call.id) && calls.size >= TOOL_CALL_CACHE_LIMIT) {
-        const oldest = calls.keys().next().value;
-        if (oldest !== undefined) calls.delete(oldest);
-      }
-      calls.set(call.id, row.id);
-      toolCallMessages.set(scopedKey, calls);
+  function rememberToolCall(
+    scopedKey: string,
+    callId: string,
+    messageId: string,
+    fromResult: boolean,
+  ) {
+    const calls = toolCallMessages.get(scopedKey) ?? new Map<string, string>();
+    if (fromResult && calls.has(callId)) return;
+    // Bound each session's cache; Map iteration evicts the oldest insertion first.
+    if (!calls.has(callId) && calls.size >= TOOL_CALL_CACHE_LIMIT) {
+      const oldest = calls.keys().next().value;
+      if (oldest !== undefined) calls.delete(oldest);
     }
+    calls.set(callId, messageId);
+    toolCallMessages.set(scopedKey, calls);
+  }
+
+  function knownMessageId(scopedKey: string, session: any, batch: ToolResultBatch, callId: string) {
+    const cached = toolCallMessages.get(scopedKey)?.get(callId);
+    if (cached || typeof session?.deriveMessages !== 'function') return cached;
+    // Resolve only the current batch (at most 32 IDs), once per restored surface.
+    if (!batch.owners) {
+      const pending = new Set(batch.events.map(toolResultCallId));
+      const owners = new Map<string, string>();
+      const messages = session.deriveMessages();
+      for (let index = messages.length - 1; index >= 0 && pending.size; index--) {
+        const message = messages[index];
+        if (
+          message.role !== 'assistant' ||
+          typeof message.id !== 'string' ||
+          !Array.isArray(message.content)
+        )
+          continue;
+        for (const block of message.content) {
+          if (block?.type === 'tool-call' && pending.delete(block.id))
+            owners.set(block.id, message.id);
+        }
+      }
+      batch.owners = owners;
+    }
+    return batch.owners.get(callId);
   }
 
   async function readToolResultRows(
     backend: StorageBackend,
-    scopedKey: string,
-    session: any,
     sessionId: string,
-    event: any,
+    callId: string,
+    batch: ToolResultBatch,
+    messageId?: string,
   ): Promise<MessageRow[]> {
-    const callId = toolResultCallId(event);
-    if (!callId) return [];
-    let messageId = toolCallMessages.get(scopedKey)?.get(callId);
-    if (!messageId && typeof session?.deriveMessages === 'function') {
-      const messages = session.deriveMessages();
-      for (let index = messages.length - 1; index >= 0; index--) {
-        const message = messages[index];
-        if (
-          message.role === 'assistant' &&
-          typeof message.id === 'string' &&
-          Array.isArray(message.content) &&
-          message.content.some((block: any) => block?.type === 'tool-call' && block.id === callId)
-        ) {
-          messageId = message.id;
-          break;
-        }
-      }
-    }
     if (messageId) {
-      const rows = await backend.readMessages(sessionId, messageId);
-      if (
-        rows.some(
-          (row) =>
-            Array.isArray(row.toolCalls) && row.toolCalls.some((call) => call?.id === callId),
-        )
-      )
-        return rows;
+      const matches = (row: MessageRow) =>
+        row.sessionId === sessionId &&
+        row.id === messageId &&
+        row.type === 'model' &&
+        Array.isArray(row.toolCalls) &&
+        row.toolCalls.some((call) => call?.id === callId);
+      const isActiveOwner = (row: MessageRow) => row.historyId == null && matches(row);
+      const rows = await backend.readMessages(sessionId, messageId, { toolCallId: callId });
+      const active = rows.find(isActiveOwner);
+      if (active) return [active];
+      if (backend.authoritativeToolLookup || rows.some(matches)) return [];
+
+      // Older resolvers may only index calls separately. A reused call ID
+      // must never redirect a result to a different logical message.
+      const candidates = await backend.readToolCallMessages(sessionId, callId);
+      const owner = candidates.find(isActiveOwner);
+      return owner ? [owner] : [];
     }
     // Cold resume and eviction fall back to bounded database candidate pages.
-    const rows = await backend.readToolCallMessages(sessionId, callId);
-    for (const row of rows) rememberToolCalls(scopedKey, row);
-    return rows;
+    const rows =
+      batch.events.length === 1
+        ? await backend.readToolCallMessages(sessionId, callId)
+        : await backend.readToolCallMessages(
+            sessionId,
+            callId,
+            new Set(batch.events.map(toolResultCallId).filter((id): id is string => !!id)),
+          );
+    return rows.filter((row) => row.sessionId === sessionId && row.historyId == null);
   }
 
   // Per-(scope, session) serialization: all event processing for one session runs
@@ -527,7 +576,41 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
   // stored row before any write (resume: constructor seeds are not re-emitted,
   // so history must come from the database, not from zero).
   const chains = new Map<string, Promise<void>>();
-  type ToolResultBatch = { events: any[]; index: number };
+  type ToolResultBatch = { events: any[]; index: number; owners?: Map<string, string> };
+  // Keep the original snapshot through both attempts. A new lookup could
+  // overwrite the winning result or redirect the write to another owner.
+  async function recoverToolBatch(
+    backend: StorageBackend,
+    session: SessionRow,
+    batch: ToolResultBatch,
+    end: number,
+    stored: MessageRow[],
+    failure: Error,
+  ) {
+    const excluded = new Set<string>();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      console.error('[dsh-storage] mirror task error:', failure);
+      if ('conflicts' in failure && failure.conflicts instanceof Set)
+        for (const id of failure.conflicts) excluded.add(id);
+      let retry: MessageRow | null = null;
+      for (let i = batch.index; i <= end; i++) {
+        const event = batch.events[i];
+        const id = toolResultCallId(event);
+        if (id && !excluded.has(id)) retry = mergeToolResult(event, retry ? [retry] : stored);
+      }
+      if (!retry) return;
+      try {
+        await backend.upsertEvent(retry, session);
+        return;
+      } catch (error) {
+        failure = error instanceof Error ? error : new Error(String(error));
+      }
+    }
+    // Exhausted groups are terminal. Resubmitting individual events against
+    // new snapshots would bypass conflict rejection.
+    console.error('[dsh-storage] mirror task error:', failure);
+  }
+
   const toolBatches = new Map<string, ToolResultBatch>();
 
   function enqueue(scopedKey: string, task: () => Promise<void>): void {
@@ -823,12 +906,14 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       if (row && session.header?.createdAt !== undefined) {
         row.metadata = { ...row.metadata, sessionCreatedAt: session.header.createdAt };
       }
-      const storedRows =
-        event?.type === 'tool/result'
-          ? await readToolResultRows(backend, scopedKey, session, sessionId, event)
-          : row
-            ? await backend.readMessages(sessionId, row.id)
-            : [];
+      const resultId = batch && toolResultCallId(event);
+      const knownOwner =
+        resultId && batch ? knownMessageId(scopedKey, session, batch, resultId) : undefined;
+      const storedRows = resultId
+        ? await readToolResultRows(backend, sessionId, resultId, batch, knownOwner)
+        : row
+          ? await backend.readMessages(sessionId, row.id)
+          : [];
       let processedThrough = batch?.index;
       if (event?.type === 'tool/result') {
         row = mergeToolResult(event, storedRows);
@@ -840,8 +925,12 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
         ) {
           const following = batch.events[processedThrough + 1];
           const callId = toolResultCallId(following);
+          const owner = callId && knownMessageId(scopedKey, session, batch, callId);
           if (
             !callId ||
+            ((knownOwner || owner) && owner !== row.id) ||
+            row[toolWrite]?.newer?.has(callId) ||
+            row[toolWrite]?.separate?.has(callId) ||
             !Array.isArray(row.toolCalls) ||
             !row.toolCalls.some((call: any) => call?.id === callId)
           )
@@ -852,38 +941,7 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       }
       const existing = row && storedRows.find((storedRow) => storedRow.id === row?.id);
       if (event?.type === 'assistant/message' && row && existing) {
-        if (Array.isArray(row.toolCalls)) {
-          row.toolCalls = row.toolCalls.map((call: any) => {
-            const previous = Array.isArray(existing.toolCalls)
-              ? existing.toolCalls.find((storedCall: any) => storedCall?.id === call?.id)
-              : undefined;
-            return previous && 'result' in previous
-              ? {
-                  ...call,
-                  result: previous.result,
-                  ...(previous.error ? { error: previous.error } : {}),
-                }
-              : call;
-          });
-        }
-        const existingAttachments = Array.isArray(existing.metadata?.attachments)
-          ? (existing.metadata.attachments as TypedAttachmentRef[])
-          : [];
-        if (existingAttachments.length > 0) {
-          const currentAttachments = Array.isArray(row.metadata?.attachments)
-            ? (row.metadata.attachments as TypedAttachmentRef[])
-            : [];
-          const seen = new Set(currentAttachments.map((a) => `${a.kind}:${a.ref.attachmentId}`));
-          const mergedAttachments = [...currentAttachments];
-          for (const item of existingAttachments) {
-            const k = `${item.kind}:${item.ref.attachmentId}`;
-            if (!seen.has(k)) {
-              seen.add(k);
-              mergedAttachments.push(item);
-            }
-          }
-          row.metadata = { ...(row.metadata ?? {}), attachments: mergedAttachments };
-        }
+        row = replayAssistant(row, existing);
       }
       if (!row && event?.type === 'tool/result') {
         console.error('[dsh-storage] no matching model tool call for result');
@@ -939,12 +997,47 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
           lastMessageAt: accum.lastMessageAt ?? null,
           ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
         };
-        await backend.upsertEvent(row, sessionRow);
+        try {
+          await backend.upsertEvent(
+            row,
+            sessionRow,
+            event.type === 'assistant/message' ? (existing ?? null) : undefined,
+          );
+        } catch (error) {
+          if (
+            !batch ||
+            processedThrough === undefined ||
+            processedThrough <= batch.index ||
+            !(error instanceof Error) ||
+            !('code' in error) ||
+            error.code !== staleMessageCode
+          )
+            throw error;
+          await recoverToolBatch(backend, sessionRow, batch, processedThrough, storedRows, error);
+          batch.index = processedThrough;
+          return;
+        }
+      }
+      if (row?.type === 'model' && Array.isArray(row.toolCalls)) {
+        if (
+          batch &&
+          processedThrough !== undefined &&
+          (knownOwner || typeof session?.deriveMessages === 'function')
+        ) {
+          // A cold SQL hit is not proof of ownership for its sibling calls.
+          for (let i = batch.index; i <= processedThrough; i++) {
+            const id = toolResultCallId(batch.events[i]);
+            if (id) rememberToolCall(scopedKey, id, row.id, true);
+          }
+        } else {
+          for (const call of row.toolCalls)
+            if (typeof call?.id === 'string' && !row[toolWrite]?.newer?.has(call.id))
+              rememberToolCall(scopedKey, call.id, row.id, Boolean(batch));
+        }
       }
       // Advance only after commit so a failed merged write cannot skip later results.
       if (batch && processedThrough !== undefined) batch.index = processedThrough;
       sessions.set(scopedKey, accum);
-      rememberToolCalls(scopedKey, row);
     });
   }
 
