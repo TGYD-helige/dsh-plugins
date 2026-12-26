@@ -932,7 +932,7 @@ async function scenarioMain({
 
   let hookPatch = '';
   if (hook) {
-    const version = envOr(process.env.DSH_CLI_VERSION, '0.3.0-rc.4');
+    const version = envOr(process.env.DSH_CLI_VERSION, '0.3.0-rc.5');
     run(
       dsh,
       [
