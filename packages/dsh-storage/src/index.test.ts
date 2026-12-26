@@ -501,15 +501,15 @@ describe('dsh-storage plugin', () => {
         id: 'm',
         type: 'model',
         content: 'old',
-        toolCalls: [{ id: 'late' }, { id: 'shared' }],
-        [Symbol.for('@amaster.ai/dsh-storage/singleToolResult')]: true,
+        toolCalls: [{ id: 'late' }, { id: 'late2' }, { id: 'shared' }],
+        [Symbol.for('@amaster.ai/dsh-storage/separateToolCalls')]: new Set(['shared']),
       },
     ]);
     backend.readMessages.mockResolvedValue([
       { id: 'm', type: 'model', content: 'current', toolCalls: [{ id: 'shared' }] },
     ]);
     const session = { id: 's' };
-    for (const toolCallId of ['late', 'shared']) {
+    for (const toolCallId of ['late', 'late2', 'shared']) {
       ctx.events.emit(
         'session/event',
         session,
@@ -517,6 +517,9 @@ describe('dsh-storage plugin', () => {
       );
     }
     await ctx.events.parallel('session/flush', session);
+    expect(
+      backend.upsertEvent.mock.calls[0][0].toolCalls.map((call: any) => call.result?.toolCallId),
+    ).toEqual(['late', 'late2', undefined]);
     expect(backend.upsertEvent.mock.calls.map(([row]: any[]) => row.content)).toEqual([
       'old',
       'current',

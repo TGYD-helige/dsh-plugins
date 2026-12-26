@@ -21,7 +21,7 @@ import {
   extractAttachmentRefsFromContent,
   type TypedAttachmentRef,
 } from './archive/attachments.js';
-import type { MessageRow } from './types.js';
+import { type MessageRow, mergedToolResult } from './types.js';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -208,6 +208,7 @@ export function mergeToolResult(event: any, rows: MessageRow[]): MessageRow | nu
   }
   return {
     ...model,
+    [mergedToolResult]: true,
     ...(mergedMetadata ? { metadata: mergedMetadata } : {}),
     toolCalls: (model.toolCalls as any[]).map((call) =>
       call?.id === callId

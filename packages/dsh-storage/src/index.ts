@@ -87,7 +87,7 @@ import type {
   VerifiedCompactionCheckpoint,
   VerifiedToolResult,
 } from './types.js';
-import { singleToolResult } from './types.js';
+import { separateToolCalls } from './types.js';
 
 export type {
   ArchiveDestination,
@@ -862,13 +862,13 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
           row &&
           batch &&
           processedThrough !== undefined &&
-          processedThrough + 1 < batch.events.length &&
-          !(singleToolResult in row)
+          processedThrough + 1 < batch.events.length
         ) {
           const following = batch.events[processedThrough + 1];
           const callId = toolResultCallId(following);
           if (
             !callId ||
+            row[separateToolCalls]?.has(callId) ||
             !Array.isArray(row.toolCalls) ||
             !row.toolCalls.some((call: any) => call?.id === callId)
           )

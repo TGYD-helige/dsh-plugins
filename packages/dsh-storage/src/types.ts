@@ -8,10 +8,14 @@
 
 // Internal hint for rows whose other calls may have a different write target.
 // Never serialized into the host's message metadata.
-export const singleToolResult = Symbol.for('@amaster.ai/dsh-storage/singleToolResult');
+export const separateToolCalls = Symbol.for('@amaster.ai/dsh-storage/separateToolCalls');
+
+export const mergedToolResult = Symbol.for('@amaster.ai/dsh-storage/mergedToolResult');
 
 /** One row in `ai_messages`. */
 export interface MessageRow {
+  readonly [mergedToolResult]?: true;
+  readonly [separateToolCalls]?: ReadonlySet<string>;
   id: string;
   sessionId: string;
   historyId: string | null;

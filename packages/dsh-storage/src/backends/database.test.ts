@@ -2636,6 +2636,17 @@ describe('DatabaseBackend', () => {
     expect(prisma.aiMessage.deleteMany).not.toHaveBeenCalled();
   });
 
+  it('rejects an event with a different rollup owner before any writes', async () => {
+    await backend.init();
+    await expect(
+      backend.upsertEvent(messageRow, {
+        ...sessionRow,
+        sessionId: messageRow.sessionId.toUpperCase(),
+      }),
+    ).rejects.toThrow(/different sessions/);
+    expect(prismaMock.instances[0].$transaction).not.toHaveBeenCalled();
+  });
+
   it('fails closed in archiveSession when an in-progress history belongs to a different session', async () => {
     await backend.init();
     const prisma = prismaMock.instances[0];
