@@ -575,35 +575,41 @@ export class DatabaseBackend implements StorageBackend {
     row: ToolSourceRow,
     previous?: ToolSourceRow | null,
   ): Promise<void> {
-    try {
-      await this.writeSnapshot(client, row, previous);
-    } catch (error) {
-      const source = row[toolSource];
-      if (!(error instanceof StaleMessage) || !source || !row[toolWrite]) throw error;
-      // Retry once on the same physical row. Never rediscover by call ID.
-      const current = await client.aiMessage.findFirst({
-        where: {
-          id: source.id,
-          sessionId: row.sessionId,
-          historyId: null,
-          deletedAt: null,
-          type: 'model',
-        },
-        omit: { thoughts: true, tokens: true },
-      });
-      if (!current || current.id !== source.id || current.sessionId !== source.sessionId)
-        throw error;
-      const metadata = metadataOf(current.metadata);
-      const logicalId = this.records.decodeLogicalId(storedLogicalIdOf(metadata), current.id);
-      if (logicalId !== source.logicalId) throw error;
-      const fresh = this.decodeMessage(current, metadata, logicalId, true);
-      const retry = rebaseResults(parseToolCalls(source.toolCalls), source.metadata, row, fresh);
-      if (!retry) throw error;
-      if (retry instanceof Set) {
-        error.conflicts = retry;
-        throw error;
+    let candidate = row;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await this.writeSnapshot(client, candidate, previous);
+        return;
+      } catch (error) {
+        const source = row[toolSource];
+        if (attempt >= 2 || !(error instanceof StaleMessage) || !source || !row[toolWrite])
+          throw error;
+        // A replay and a sibling result may both win before this write.
+        // Always rebase the original delta onto the same physical owner.
+        const current = await client.aiMessage.findFirst({
+          where: {
+            id: source.id,
+            sessionId: row.sessionId,
+            historyId: null,
+            deletedAt: null,
+            type: 'model',
+          },
+          omit: { thoughts: true, tokens: true },
+        });
+        if (!current || current.id !== source.id || current.sessionId !== source.sessionId)
+          throw error;
+        const metadata = metadataOf(current.metadata);
+        const logicalId = this.records.decodeLogicalId(storedLogicalIdOf(metadata), current.id);
+        if (logicalId !== source.logicalId) throw error;
+        const fresh = this.decodeMessage(current, metadata, logicalId, true);
+        const retry = rebaseResults(parseToolCalls(source.toolCalls), source.metadata, row, fresh);
+        if (!retry) throw error;
+        if (retry instanceof Set) {
+          error.conflicts = retry;
+          throw error;
+        }
+        candidate = retry;
       }
-      await this.writeSnapshot(client, retry);
     }
   }
 
@@ -1131,12 +1137,19 @@ export class DatabaseBackend implements StorageBackend {
     };
   }
 
-  private async writeSession(client: any, row: SessionRow): Promise<void> {
+  private async writeSession(
+    client: any,
+    row: SessionRow,
+    mode: 'upsert' | 'seed' = 'upsert',
+  ): Promise<void> {
     // Find-then-write is race-free because the plugin serializes event
     // processing per session (see the per-session chain in index.ts). The
     // cuid primary key matches the source project and early-scaffold rows,
     // so existing data is continued, never duplicated.
     const [existing] = await this.findActiveRollups(client, row.sessionId, { onlyFirst: true });
+    // Tool results carry no usage, title or count delta. Their cached rollup
+    // may predate an independent replay, including on a successful retry.
+    if (existing && mode === 'seed') return;
     let cleanMetadata = row.metadata;
     if (cleanMetadata && ARCHIVED_HISTORY_KEY in cleanMetadata) {
       const { [ARCHIVED_HISTORY_KEY]: _omitted, ...rest } = cleanMetadata;
@@ -1179,7 +1192,7 @@ export class DatabaseBackend implements StorageBackend {
     const commit = async (tx: any) => {
       if (replay) await this.writeReplay(tx, message, previous);
       else if (message) await this.writeMessage(tx, message, previous);
-      await this.writeSession(tx, session);
+      await this.writeSession(tx, session, message?.[toolWrite] ? 'seed' : 'upsert');
     };
     const client = this.client();
     if (!replay) {

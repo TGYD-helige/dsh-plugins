@@ -75,7 +75,20 @@ it('recovers results for surviving calls without reviving a removed call', () =>
 
 it('allows only completion on the same assistant projection', () => {
   const initial = model([a, b], 'A');
-  const fresh = { ...initial, toolCalls: [done, b], metadata: model([], 'B').metadata };
+  const first = { kind: 'file', ref: { attachmentId: 'A' } };
+  const second = { kind: 'file', ref: { attachmentId: 'B' } };
+  const fresh = { ...initial, toolCalls: [done, b], metadata: { attachments: [first, second] } };
+  const renamed = { kind: 'file', ref: { attachmentId: 'A', name: 'updated' } };
+  expect(canReplayAssistant(initial, { ...initial, metadata: { attachments: [renamed] } })).toBe(
+    false,
+  );
+  expect(
+    canReplayAssistant(initial, { ...fresh, metadata: { attachments: [renamed, second] } }),
+  ).toBe(false);
+  expect(canReplayAssistant(initial, { ...fresh, metadata: { attachments: [second] } })).toBe(
+    false,
+  );
+  expect(canReplayAssistant(initial, { ...initial, metadata: fresh.metadata })).toBe(false);
   expect(canReplayAssistant(initial, fresh)).toBe(true);
   expect(replayAssistant({ ...initial, content: 'new' }, fresh)).toMatchObject({
     content: 'new',
@@ -89,4 +102,39 @@ it('allows only completion on the same assistant projection', () => {
   expect(canReplayAssistant(fresh, { ...fresh, toolCalls: [{ ...done, result: 3 }, b] })).toBe(
     false,
   );
+});
+
+it('rebases only new attachment references onto the latest projection', () => {
+  const removed = { kind: 'file', ref: { attachmentId: 'old' } };
+  const kept = { kind: 'file', ref: { attachmentId: 'kept', name: 'current' } };
+  const added = { kind: 'image', ref: { attachmentId: 'kept' } };
+  const original = { source: 'old', interrupted: true, attachments: [removed] };
+  const pending = {
+    ...model([done, b], 'unused'),
+    metadata: {
+      ...original,
+      attachments: [
+        removed,
+        { ...kept, ref: { attachmentId: 'kept', name: 'stale' } },
+        added,
+        added,
+      ],
+    },
+  };
+  const fresh = {
+    ...model([a, other], 'unused'),
+    content: 'fresh',
+    metadata: { source: 'new', seq: 12, attachments: [kept] },
+  };
+  expect(rebaseResults([a, b], original, pending, fresh)).toEqual({
+    ...fresh,
+    toolCalls: [done, other],
+    metadata: { ...fresh.metadata, attachments: [kept, added] },
+  });
+  expect(
+    rebaseResults([a, b], original, pending, {
+      ...fresh,
+      toolCalls: [{ ...a, result: 'winner' }, other],
+    }),
+  ).toEqual(new Set(['a']));
 });

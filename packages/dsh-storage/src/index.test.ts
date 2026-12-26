@@ -632,12 +632,23 @@ describe('dsh-storage plugin', () => {
       ctx.events.emit(
         'session/event',
         session,
-        ev('tool/result', { message: { toolCallId, content: [{ type: 'text', text }] } }),
+        ev('tool/result', {
+          message: {
+            toolCallId,
+            content: [
+              { type: 'text', text },
+              { type: 'file', attachment: { attachmentId: toolCallId, name: text, bytes: 1 } },
+            ],
+          },
+        }),
       );
     await ctx.events.parallel('session/flush', session);
     expect(backend.upsertMessage).toHaveBeenCalledTimes(1);
+    expect(backend.upsertMessage.mock.calls[0][0].metadata.attachments).toMatchObject([
+      { kind: 'file', ref: { attachmentId: 'a' } },
+    ]);
     expect(backend.upsertMessage.mock.calls[0][0].toolCalls).toMatchObject([
-      { id: 'a', result: { toolCallId: 'a', content: [{ text: 'last' }] } },
+      { id: 'a', result: { toolCallId: 'a', content: [{ text: 'last' }, { type: 'file' }] } },
       { id: 'b' },
     ]);
     expect(backend.readToolCallMessages).toHaveBeenCalledTimes(1);

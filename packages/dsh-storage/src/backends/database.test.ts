@@ -163,6 +163,43 @@ describe('DatabaseBackend', () => {
       expect(query).toContain('FROM [tenant]]?a].ai_messages');
   });
 
+  it.each([true, false])(
+    'bounds repeated races on one physical tool owner (last write succeeds: %s)',
+    async (succeeds) => {
+      backend = new DatabaseBackend({ provider: 'postgresql', url: 'postgresql://localhost/test' });
+      await backend.init();
+      const prisma = prismaMock.instances[0];
+      const id = createHash('sha256').update('message s1\0m1').digest('hex').slice(0, 36);
+      const stored = {
+        ...messageRow,
+        id,
+        type: 'model',
+        metadata: { id: 'm1' },
+        toolCalls: [{ id: 'c' }, { id: 'd' }],
+      };
+      prisma.aiMessage.findMany.mockResolvedValue([stored]);
+      const [row] = await backend.readMessages('s1', 'm1', { toolCallId: 'c' });
+      row.toolCalls = [{ id: 'c', result: 'mine' }, { id: 'd' }];
+      prisma.aiMessage.findFirst
+        .mockResolvedValueOnce({ ...stored, metadata: { id: 'm1', seq: 2 } })
+        .mockResolvedValue({ ...stored, toolCalls: [{ id: 'c' }, { id: 'd', result: 'theirs' }] });
+      prisma.aiMessage.updateMany
+        .mockResolvedValueOnce({ count: 0 })
+        .mockResolvedValueOnce({ count: 0 })
+        .mockResolvedValue({ count: succeeds ? 1 : 0 });
+      const work = backend.upsertEvent(row, sessionRow);
+      if (succeeds) await work;
+      else await expect(work).rejects.toThrow(/source changed/);
+      expect(prisma.aiMessage.findFirst).toHaveBeenCalledTimes(2);
+      expect(prisma.aiMessage.updateMany).toHaveBeenCalledTimes(3);
+      expect(prisma.aiMessage.updateMany.mock.calls[2][0].data.toolCalls).toEqual([
+        { id: 'c', result: 'mine' },
+        { id: 'd', result: 'theirs' },
+      ]);
+      expect(prisma.aiChatHistory.create).toHaveBeenCalledTimes(succeeds ? 1 : 0);
+    },
+  );
+
   it('accepts a zero-change MySQL replay only when the guarded row still matches', async () => {
     backend = new DatabaseBackend({
       provider: 'mysql',

@@ -2,11 +2,19 @@ import { isDeepStrictEqual } from 'node:util';
 import type { TypedAttachmentRef } from './archive/attachments.js';
 import type { MessageRow } from './types.js';
 
-export function mergeAttachments(current: unknown, added: readonly TypedAttachmentRef[]) {
+const attachmentKey = (item: TypedAttachmentRef) => `${item.kind}:${item.ref.attachmentId}`;
+
+export function mergeAttachments(
+  current: unknown,
+  added: readonly TypedAttachmentRef[],
+  baseline?: unknown,
+) {
   const combined: TypedAttachmentRef[] = Array.isArray(current) ? [...current] : [];
-  const seen = new Set(combined.map((a) => `${a.kind}:${a.ref.attachmentId}`));
+  const seen = new Set(combined.map(attachmentKey));
+  // On retry, a reference carried over from the initial snapshot is not an addition.
+  if (Array.isArray(baseline)) for (const item of baseline) seen.add(attachmentKey(item));
   for (const item of added) {
-    const key = `${item.kind}:${item.ref.attachmentId}`;
+    const key = attachmentKey(item);
     if (!seen.has(key)) {
       seen.add(key);
       combined.push(item);
@@ -80,6 +88,7 @@ export function canReplayAssistant(previous: MessageRow, fresh: MessageRow) {
     !isDeepStrictEqual(projection(previous), projection(fresh))
   )
     return false;
+  let completed = false;
   for (const [index, call] of before.entries()) {
     const current = after[index];
     if (typeof call?.id !== 'string' || !current) return false;
@@ -87,8 +96,19 @@ export function canReplayAssistant(previous: MessageRow, fresh: MessageRow) {
     const { result, error, ...identity } = current;
     if ((result === undefined && error === undefined) || !isDeepStrictEqual(call, identity))
       return false;
+    completed = true;
   }
-  return true;
+  // A concurrent completion may append references, never replace or remove
+  // an existing one. Reject attachment-only edits from another projection.
+  const original = previous.metadata?.attachments ?? [];
+  const current = fresh.metadata?.attachments ?? [];
+  if (!completed) return isDeepStrictEqual(original, current);
+  return (
+    Array.isArray(original) &&
+    Array.isArray(current) &&
+    original.length <= current.length &&
+    original.every((item, i) => isDeepStrictEqual(item, current[i]))
+  );
 }
 
 // Only independent result changes commute. A replay that replaces a call,
@@ -139,16 +159,18 @@ export function rebaseResults(
       conflicts.add(call.id);
   }
   if (!hasOutcome) return;
-  // Ownership has been checked by the backend. A replay can normalize
-  // metadata.id or advance the event sequence without changing a call.
-  const { attachments: previous, id: _oldId, seq: _oldSeq, ...prior } = original;
-  const { attachments, id: _id, seq: _seq, ...latest } = fresh.metadata ?? {};
-  if (!isDeepStrictEqual(prior, latest)) return;
   if (conflicts.size) return conflicts;
+  // The backend verified the physical owner. Keep the latest projection
+  // and apply only attachment additions from these results.
   const added = pending.metadata?.attachments;
   const row = { ...fresh, toolCalls: merged };
-  if (Array.isArray(added) && !isDeepStrictEqual(previous, added))
-    row.metadata = { ...fresh.metadata, attachments: mergeAttachments(attachments, added) };
+  if (Array.isArray(added) && !isDeepStrictEqual(original.attachments, added)) {
+    const current = fresh.metadata?.attachments;
+    if (current != null && !Array.isArray(current)) return;
+    const attachments = mergeAttachments(current, added, original.attachments);
+    if (attachments.length !== (current?.length ?? 0))
+      row.metadata = { ...fresh.metadata, attachments };
+  }
   return row;
 }
 

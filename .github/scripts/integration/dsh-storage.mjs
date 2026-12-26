@@ -2206,6 +2206,67 @@ async function backendOnlyLeg(dbProvider) {
         'conflicting write changed rollup',
       );
 
+      // Reverse the race: projection and another call commit after result lookup.
+      const race = { ...dual, sessionId: 'attachment-race', metadata: { interrupted: true } };
+      await backend.upsertMessage(race);
+      const delayed = mergeToolResult(
+        resultEvent,
+        await backend.readToolCallMessages(race.sessionId, 'c1'),
+      );
+      const file = { attachmentId: 'file-2', name: 'two.txt', bytes: 4 };
+      const sibling = mergeToolResult(
+        {
+          type: 'tool/result',
+          data: { message: { toolCallId: 'c2', content: [{ type: 'file', attachment: file }] } },
+        },
+        await legGuard.readToolCallMessages(race.sessionId, 'c2'),
+      );
+      const [prior] = await legGuard.readMessages(race.sessionId, race.id);
+      const stale = { ...dualSession, sessionId: race.sessionId, title: 'old' };
+      const latest = {
+        ...stale,
+        title: 'replayed',
+        totalTokens: 100,
+        messageCount: 3,
+        metadata: { revision: 2 },
+      };
+      await legGuard.upsertEvent(
+        { ...race, content: 'latest', metadata: { source: 'replayed', seq: 5 } },
+        latest,
+        prior,
+      );
+      if (dbProvider === 'postgresql') {
+        await Promise.all([
+          legGuard.upsertEvent(sibling, stale),
+          backend.upsertEvent(delayed, stale),
+        ]);
+      } else {
+        await legGuard.upsertEvent(sibling, stale);
+        await backend.upsertEvent(delayed, stale);
+      }
+      await backend.upsertEvent(delayed, stale);
+      const preserved = await backend.readSession(race.sessionId);
+      assert(
+        preserved.title === latest.title &&
+          preserved.totalTokens === latest.totalTokens &&
+          preserved.messageCount === latest.messageCount,
+        'delayed result overwrote newer rollup',
+      );
+      deepStrictEqual(preserved.metadata, latest.metadata);
+      const [combined] = await backend.readMessages(race.sessionId, race.id);
+      assert(combined.content === 'latest');
+      combined.metadata.attachments.sort((a, b) => a.kind.localeCompare(b.kind));
+      deepStrictEqual(combined.metadata, {
+        id: race.id,
+        source: 'replayed',
+        seq: 5,
+        attachments: [{ kind: 'file', ref: file }, ...delayed.metadata.attachments],
+      });
+      deepStrictEqual(
+        combined.toolCalls.map((call) => call.result.toolCallId),
+        ['c1', 'c2'],
+      );
+
       // A result delivered after the assistant snapshot must survive replay.
       for (const writer of [backend, legGuard]) {
         const sessionId = writer === backend ? 'replay-default' : 'replay-legacy';
@@ -2271,7 +2332,11 @@ async function backendOnlyLeg(dbProvider) {
       );
       assert(withAttachment?.metadata?.attachments?.length, 'missing result attachment');
       await legGuard.upsertMessage({ ...emptyMeta, metadata: { source: 'new' } });
-      await rejects(() => legGuard.upsertMessage(withAttachment), /active model/i);
+      await legGuard.upsertMessage(withAttachment);
+      const [mergedLegacy] = await legGuard.readMessages(emptyMeta.sessionId, emptyMeta.id);
+      assert(mergedLegacy.metadata.source === 'new');
+      deepStrictEqual(mergedLegacy.metadata.attachments, withAttachment.metadata.attachments);
+      assert(mergedLegacy.toolCalls[0].result.toolCallId === 'c1');
 
       await legGuard.archiveSession(emptyMeta.sessionId);
       const [archivedRaw] = await legGuard.readMessages(emptyMeta.sessionId, emptyMeta.id);
