@@ -49,6 +49,48 @@ export function replayCalls(stored: unknown, incoming: unknown) {
   return calls;
 }
 
+export function replayAssistant(row: MessageRow, stored: MessageRow): MessageRow {
+  const attachments = stored.metadata?.attachments;
+  return {
+    ...row,
+    toolCalls: replayCalls(stored.toolCalls, row.toolCalls),
+    ...(Array.isArray(attachments) && attachments.length
+      ? {
+          metadata: {
+            ...row.metadata,
+            attachments: mergeAttachments(row.metadata?.attachments, attachments),
+          },
+        }
+      : {}),
+  };
+}
+
+// Replay may race a tool completion, never another projection or an archive.
+export function canReplayAssistant(previous: MessageRow, fresh: MessageRow) {
+  const projection = (row: MessageRow) => {
+    const { attachments, ...metadata } = row.metadata ?? {};
+    return [row.content, row.createdAt, row.model, row.agentId, row.tokens, row.thoughts, metadata];
+  };
+  const before = previous.toolCalls ?? [];
+  const after = fresh.toolCalls ?? [];
+  if (
+    !Array.isArray(before) ||
+    !Array.isArray(after) ||
+    before.length !== after.length ||
+    !isDeepStrictEqual(projection(previous), projection(fresh))
+  )
+    return false;
+  for (const [index, call] of before.entries()) {
+    const current = after[index];
+    if (typeof call?.id !== 'string' || !current) return false;
+    if (isDeepStrictEqual(call, current)) continue;
+    const { result, error, ...identity } = current;
+    if ((result === undefined && error === undefined) || !isDeepStrictEqual(call, identity))
+      return false;
+  }
+  return true;
+}
+
 // Only independent result changes commute. A replay that replaces a call,
 // changes its arguments or edits the same result needs explicit reconciliation.
 export function rebaseResults(
@@ -63,36 +105,50 @@ export function rebaseResults(
     !Array.isArray(before) ||
     !Array.isArray(next) ||
     !Array.isArray(current) ||
-    before.length !== next.length ||
-    current.length !== next.length
+    before.length !== next.length
   )
     return;
+  // A concurrent replay may reorder calls or remove an unrelated pending one.
+  // Match changed calls by unique ID while retaining the fresh array order.
+  const positions = new Map<string, number>();
+  for (const [i, call] of current.entries()) {
+    if (typeof call?.id !== 'string' || positions.has(call.id)) return;
+    positions.set(call.id, i);
+  }
   const merged = [...current];
   const conflicts = new Set<string>();
+  const seen = new Set<string>();
   let hasOutcome = false;
   for (const [i, call] of before.entries()) {
-    if (typeof call?.id !== 'string' || !current[i] || !next[i]) return;
-    const { result: _result, error: _error, ...identity } = call;
-    const { result: _current, error: _currentError, ...stored } = current[i];
-    if (!isDeepStrictEqual(identity, stored)) return;
+    if (typeof call?.id !== 'string' || seen.has(call.id) || !next[i]) return;
+    seen.add(call.id);
     if (isDeepStrictEqual(call, next[i])) continue;
-    const { result: _next, error: _nextError, ...proposed } = next[i];
+    const { result: _result, error: _error, ...identity } = call;
+    const { result, error, ...proposed } = next[i];
     if (!isDeepStrictEqual(identity, proposed)) return;
     hasOutcome = true;
-    if (isDeepStrictEqual(_next, _current) && isDeepStrictEqual(_nextError, _currentError))
+    const position = positions.get(call.id);
+    if (position === undefined) {
+      conflicts.add(call.id);
       continue;
-    if (isDeepStrictEqual(call, current[i])) merged[i] = next[i];
-    else conflicts.add(call.id);
+    }
+    const { result: storedResult, error: storedError, ...stored } = current[position];
+    if (!isDeepStrictEqual(identity, stored)) conflicts.add(call.id);
+    else if (isDeepStrictEqual(call, current[position])) merged[position] = next[i];
+    else if (!isDeepStrictEqual(result, storedResult) || !isDeepStrictEqual(error, storedError))
+      conflicts.add(call.id);
   }
   if (!hasOutcome) return;
-  const { attachments: previous, ...prior } = original;
-  const { attachments, ...latest } = fresh.metadata ?? {};
+  // Ownership has been checked by the backend. A replay can normalize
+  // metadata.id or advance the event sequence without changing a call.
+  const { attachments: previous, id: _oldId, seq: _oldSeq, ...prior } = original;
+  const { attachments, id: _id, seq: _seq, ...latest } = fresh.metadata ?? {};
   if (!isDeepStrictEqual(prior, latest)) return;
   if (conflicts.size) return conflicts;
   const added = pending.metadata?.attachments;
   const row = { ...fresh, toolCalls: merged };
   if (Array.isArray(added) && !isDeepStrictEqual(previous, added))
-    row.metadata = { ...latest, attachments: mergeAttachments(attachments, added) };
+    row.metadata = { ...fresh.metadata, attachments: mergeAttachments(attachments, added) };
   return row;
 }
 

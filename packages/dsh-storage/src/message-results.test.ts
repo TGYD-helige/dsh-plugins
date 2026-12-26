@@ -1,5 +1,11 @@
 import { expect, it } from 'vitest';
-import { rebaseResults, reconcileCalls, replayCalls } from './message-results.js';
+import {
+  canReplayAssistant,
+  rebaseResults,
+  reconcileCalls,
+  replayAssistant,
+  replayCalls,
+} from './message-results.js';
 import type { MessageRow } from './types.js';
 
 const a = { id: 'a' };
@@ -51,4 +57,36 @@ it('reconciles compatible rollback rows and rejects duplicate, unmatched or dive
   expect(() => reconcileCalls([a, b], [b, b])).toThrow(/Unmatched/);
   expect(() => reconcileCalls([a], [b])).toThrow(/Unmatched/);
   expect(() => reconcileCalls([done], [{ ...a, result: 2 }])).toThrow(/Conflicting/);
+});
+
+it('recovers results for surviving calls without reviving a removed call', () => {
+  const before = [a, b, { id: 'c' }];
+  const fresh = model([b, a], 'B');
+  fresh.metadata = { ...fresh.metadata, id: 'm', seq: 2 };
+  expect(
+    rebaseResults(before, { seq: 1 }, model([done, other, { id: 'c' }], 'A'), fresh),
+  ).toMatchObject({
+    toolCalls: [other, done],
+  });
+  expect(
+    rebaseResults(before, {}, model([done, other, { id: 'c' }], 'A'), model([b], 'B')),
+  ).toEqual(new Set(['a']));
+});
+
+it('allows only completion on the same assistant projection', () => {
+  const initial = model([a, b], 'A');
+  const fresh = { ...initial, toolCalls: [done, b], metadata: model([], 'B').metadata };
+  expect(canReplayAssistant(initial, fresh)).toBe(true);
+  expect(replayAssistant({ ...initial, content: 'new' }, fresh)).toMatchObject({
+    content: 'new',
+    toolCalls: [done, b],
+    metadata: { attachments: [{ ref: { attachmentId: 'A' } }, { ref: { attachmentId: 'B' } }] },
+  });
+  expect(canReplayAssistant(initial, { ...fresh, content: 'competing' })).toBe(false);
+  expect(
+    canReplayAssistant(initial, { ...fresh, toolCalls: [{ ...done, name: 'different' }, b] }),
+  ).toBe(false);
+  expect(canReplayAssistant(fresh, { ...fresh, toolCalls: [{ ...done, result: 3 }, b] })).toBe(
+    false,
+  );
 });

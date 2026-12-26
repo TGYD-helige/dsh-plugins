@@ -68,7 +68,7 @@ import {
   type DatabaseProvider,
 } from './backends/database.js';
 import { compressionSnapshot } from './compaction.js';
-import { mergeAttachments, replayCalls } from './message-results.js';
+import { replayAssistant } from './message-results.js';
 import { mergeToolResult, projectEvent, toolResultCallId, usageSampleOf } from './projector.js';
 import { SessionScopeRegistry } from './scope-registry.js';
 import type {
@@ -577,6 +577,40 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
   // so history must come from the database, not from zero).
   const chains = new Map<string, Promise<void>>();
   type ToolResultBatch = { events: any[]; index: number; owners?: Map<string, string> };
+  // Keep the original snapshot through both attempts. A new lookup could
+  // overwrite the winning result or redirect the write to another owner.
+  async function recoverToolBatch(
+    backend: StorageBackend,
+    session: SessionRow,
+    batch: ToolResultBatch,
+    end: number,
+    stored: MessageRow[],
+    failure: Error,
+  ) {
+    const excluded = new Set<string>();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      console.error('[dsh-storage] mirror task error:', failure);
+      if ('conflicts' in failure && failure.conflicts instanceof Set)
+        for (const id of failure.conflicts) excluded.add(id);
+      let retry: MessageRow | null = null;
+      for (let i = batch.index; i <= end; i++) {
+        const event = batch.events[i];
+        const id = toolResultCallId(event);
+        if (id && !excluded.has(id)) retry = mergeToolResult(event, retry ? [retry] : stored);
+      }
+      if (!retry) return;
+      try {
+        await backend.upsertEvent(retry, session);
+        return;
+      } catch (error) {
+        failure = error instanceof Error ? error : new Error(String(error));
+      }
+    }
+    // Exhausted groups are terminal. Resubmitting individual events against
+    // new snapshots would bypass conflict rejection.
+    console.error('[dsh-storage] mirror task error:', failure);
+  }
+
   const toolBatches = new Map<string, ToolResultBatch>();
 
   function enqueue(scopedKey: string, task: () => Promise<void>): void {
@@ -907,13 +941,7 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       }
       const existing = row && storedRows.find((storedRow) => storedRow.id === row?.id);
       if (event?.type === 'assistant/message' && row && existing) {
-        row.toolCalls = replayCalls(existing.toolCalls, row.toolCalls);
-        const attachments = existing.metadata?.attachments;
-        if (Array.isArray(attachments) && attachments.length)
-          row.metadata = {
-            ...row.metadata,
-            attachments: mergeAttachments(row.metadata?.attachments, attachments),
-          };
+        row = replayAssistant(row, existing);
       }
       if (!row && event?.type === 'tool/result') {
         console.error('[dsh-storage] no matching model tool call for result');
@@ -985,19 +1013,8 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
             error.code !== staleMessageCode
           )
             throw error;
-          // Never adopt a competing write as our baseline. Retry the
-          // independent calls together, preserving event and attachment order.
-          const start = batch.index;
+          await recoverToolBatch(backend, sessionRow, batch, processedThrough, storedRows, error);
           batch.index = processedThrough;
-          if (!('conflicts' in error) || !(error.conflicts instanceof Set)) throw error;
-          console.error('[dsh-storage] mirror task error:', error);
-          let retry: MessageRow | null = null;
-          for (let i = start; i <= processedThrough; i++) {
-            const item = batch.events[i];
-            if (!error.conflicts.has(toolResultCallId(item)))
-              retry = mergeToolResult(item, retry ? [retry] : storedRows);
-          }
-          if (retry) await backend.upsertEvent(retry, sessionRow);
           return;
         }
       }

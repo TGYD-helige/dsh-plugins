@@ -112,6 +112,39 @@ describe('DatabaseBackend', () => {
     expect(prisma.$connect).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['once', 'persistent', 'other'])(
+    'bounds transaction retries during assistant replay (%s)',
+    async (mode) => {
+      await backend.init();
+      const prisma = prismaMock.instances[0];
+      const model = { ...messageRow, type: 'model', toolCalls: [{ id: 'c' }] };
+      const id = createHash('sha256').update('message s1\0m1').digest('hex').slice(0, 36);
+      const stored = { ...model, id, metadata: { id: model.id } };
+      prisma.aiMessage.findMany.mockResolvedValue([stored]);
+      const [snapshot] = await backend.readMessages('s1', 'm1');
+      const failure = Object.assign(new Error('transaction aborted'), {
+        code: mode === 'other' ? 'P2028' : 'P2034',
+      });
+      prisma.aiMessage.updateMany.mockImplementationOnce(async () => {
+        prisma.aiMessage.findMany.mockResolvedValue([
+          { ...stored, toolCalls: [{ id: 'c', result: 'winner' }] },
+        ]);
+        throw failure;
+      });
+      if (mode === 'persistent') prisma.aiMessage.updateMany.mockRejectedValue(failure);
+      else prisma.aiMessage.updateMany.mockResolvedValue({ count: 1 });
+      const work = backend.upsertEvent(model, sessionRow, snapshot);
+      if (mode === 'once') {
+        await work;
+        expect(prisma.aiMessage.updateMany.mock.calls[1][0].data.toolCalls).toEqual([
+          { id: 'c', result: 'winner' },
+        ]);
+      } else await expect(work).rejects.toThrow('transaction aborted');
+      expect(prisma.$transaction).toHaveBeenCalledTimes(mode === 'other' ? 1 : 2);
+      expect(prisma.aiChatHistory.create).toHaveBeenCalledTimes(mode === 'once' ? 1 : 0);
+    },
+  );
+
   it('reserves SQL Server keys and scans in the schema reported by the connected adapter', async () => {
     const adapter = {
       provider: 'sqlserver',

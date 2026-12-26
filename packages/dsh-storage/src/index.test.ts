@@ -645,6 +645,58 @@ describe('dsh-storage plugin', () => {
     expect(log).toHaveBeenCalledWith('[dsh-storage] mirror task error:', conflict);
   });
 
+  it.each(['unknown', 'transient', 'persistent', 'second conflict'])(
+    'bounds stale batch recovery on %s failure',
+    async (mode) => {
+      apply(ctx, enabledConfig);
+      const backend = backends.instances[0];
+      const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+      onTestFinished(() => {
+        log.mockRestore();
+      });
+      const session = { id: 's' };
+      const row = {
+        id: 'm',
+        sessionId: 's',
+        type: 'model',
+        toolCalls: ['a', 'b', 'c'].map((id) => ({ id })),
+      };
+      backend.readToolCallMessages.mockResolvedValue([row]);
+      const stale = (id?: string) =>
+        Object.assign(new Error('stale'), {
+          code: 'DSH_STORAGE_STALE_MESSAGE',
+          conflicts: id ? new Set([id]) : undefined,
+        });
+      const attempts: string[][] = [];
+      backend.upsertEvent.mockImplementation(async (message: any) => {
+        const ids = message.toolCalls
+          .filter((call: any) => call.result)
+          .map((call: any) => call.id);
+        attempts.push(ids);
+        if (attempts.length === 1) throw stale(mode === 'unknown' ? undefined : 'b');
+        if (mode === 'second conflict' && attempts.length === 2) throw stale('a');
+        if (mode === 'persistent' || (mode === 'transient' && attempts.length === 2))
+          throw new Error('write unavailable');
+        await backend.upsertMessage(message);
+      });
+      for (const toolCallId of ['a', 'b', 'c'])
+        ctx.events.emit(
+          'session/event',
+          session,
+          ev('tool/result', { message: { toolCallId, content: [] } }),
+        );
+      await ctx.events.parallel('session/flush', session);
+      const eligible = mode === 'unknown' ? ['a', 'b', 'c'] : ['a', 'c'];
+      expect(attempts).toEqual([
+        ['a', 'b', 'c'],
+        eligible,
+        ...(mode === 'unknown' ? [] : [mode === 'second conflict' ? ['c'] : eligible]),
+      ]);
+      expect(backend.upsertMessage).toHaveBeenCalledTimes(mode === 'persistent' ? 0 : 1);
+      expect(log).toHaveBeenCalled();
+    },
+  );
+
   it('keeps message groups ordered and continues after a failed merged write', async () => {
     apply(ctx, enabledConfig);
     const backend = backends.instances[0];

@@ -15,7 +15,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
 import { isDeepStrictEqual } from 'node:util';
-import { rebaseResults } from '../message-results.js';
+import { canReplayAssistant, rebaseResults, replayAssistant } from '../message-results.js';
 import type {
   ArchivedAttachmentEntry,
   CommitArchiveInput,
@@ -733,6 +733,15 @@ export class DatabaseBackend implements StorageBackend {
     messageId: string,
     lookup?: { toolCallId: string },
   ): Promise<MessageRow[]> {
+    return this.readSnapshot(this.client(), sessionId, messageId, lookup);
+  }
+
+  private readSnapshot(
+    client: any,
+    sessionId: string,
+    messageId: string,
+    lookup?: { toolCallId: string },
+  ) {
     const filter = lookup ? { historyId: null, type: 'model' } : {};
     const hashedId = messageKey(sessionId, messageId);
     const checkLegacy =
@@ -752,6 +761,7 @@ export class DatabaseBackend implements StorageBackend {
         toolCallId: lookup?.toolCallId,
         take: checkLegacy ? 2 : 1,
       },
+      client,
     );
   }
 
@@ -909,10 +919,11 @@ export class DatabaseBackend implements StorageBackend {
       toolCallId?: string;
       take?: number;
     },
+    client = this.client(),
   ): Promise<MessageRow[]> {
     const toolLookup = where.type === 'model';
     const rows =
-      (await this.client().aiMessage.findMany({
+      (await client.aiMessage.findMany({
         where,
         ...(toolLookup ? { omit: { thoughts: true, tokens: true } } : {}),
         orderBy: { createdAt: 'asc' },
@@ -1164,12 +1175,55 @@ export class DatabaseBackend implements StorageBackend {
   ): Promise<void> {
     if (message && message.sessionId !== session.sessionId)
       throw new Error('dsh-storage: message and rollup belong to different sessions');
-    await this.client().$transaction(
-      async (tx: any) => {
-        if (message) await this.writeMessage(tx, message, previous);
-        await this.writeSession(tx, session);
-      },
-      this.config.provider === 'mysql' ? { isolationLevel: 'ReadCommitted' } : undefined,
+    const replay = message && previous && !message[toolWrite];
+    const commit = async (tx: any) => {
+      if (replay) await this.writeReplay(tx, message, previous);
+      else if (message) await this.writeMessage(tx, message, previous);
+      await this.writeSession(tx, session);
+    };
+    const client = this.client();
+    if (!replay) {
+      await client.$transaction(
+        commit,
+        this.config.provider === 'mysql' ? { isolationLevel: 'ReadCommitted' } : undefined,
+      );
+      return;
+    }
+    // A writer may finish after the serializable read but before UPDATE.
+    // Only retry an explicitly rolled-back transaction, never an ambiguous commit.
+    const options = { isolationLevel: 'Serializable' };
+    try {
+      await client.$transaction(commit, options);
+    } catch (error) {
+      if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 'P2034')
+        throw error;
+      await client.$transaction(commit, options);
+    }
+  }
+
+  // Only an existing assistant replay needs a full projection comparison.
+  // The serializable transaction keeps the verified row stable through the
+  // update, including fields whose SQL equality is case insensitive.
+  private async writeReplay(client: any, row: MessageRow, previous: ToolSourceRow) {
+    const source = previous[toolSource];
+    if (!source) throw new Error('dsh-storage: original assistant snapshot required for replay');
+    if (source.logicalId !== row.id || source.sessionId !== row.sessionId || row.type !== 'model')
+      throw new Error('dsh-storage: source does not match message');
+    if (source.historyId != null)
+      return this.writeSnapshot(client, replayAssistant(row, previous), previous);
+    const [fresh]: ToolSourceRow[] = await this.readSnapshot(client, row.sessionId, row.id);
+    if (
+      !fresh ||
+      fresh[toolSource]?.id !== source.id ||
+      fresh.historyId != null ||
+      !canReplayAssistant(previous, fresh)
+    )
+      throw new Error('dsh-storage: assistant source changed after lookup');
+    await this.updateOwnedMessage(
+      client,
+      source.id,
+      row.sessionId,
+      this.toDbData(replayAssistant(row, fresh)),
     );
   }
 

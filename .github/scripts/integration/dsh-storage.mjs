@@ -2206,6 +2206,44 @@ async function backendOnlyLeg(dbProvider) {
         'conflicting write changed rollup',
       );
 
+      // A result delivered after the assistant snapshot must survive replay.
+      for (const writer of [backend, legGuard]) {
+        const sessionId = writer === backend ? 'replay-default' : 'replay-legacy';
+        const model = { ...dual, sessionId };
+        await writer.upsertMessage(model);
+        const [snapshot] = await writer.readMessages(sessionId, model.id);
+        const completed = mergeToolResult(
+          resultEvent,
+          await backend.readToolCallMessages(sessionId, 'c1'),
+        );
+        await backend.upsertMessage(completed);
+        await writer.upsertEvent(
+          { ...model, content: 'replayed' },
+          { ...dualSession, sessionId, totalTokens: 17 },
+          snapshot,
+        );
+        const [after] = await writer.readMessages(sessionId, model.id);
+        assert(after.content === 'replayed' && after.toolCalls[0].result.toolCallId === 'c1');
+        deepStrictEqual(after.metadata.attachments, completed.metadata.attachments);
+        assert((await writer.readSession(sessionId)).totalTokens === 17);
+        const rollup = { ...dualSession, sessionId, totalTokens: 18 };
+        await writer.upsertEvent({ ...model, content: 'winner' }, rollup, after);
+        const [winner] = await writer.readMessages(sessionId, model.id);
+        deepStrictEqual(winner.toolCalls, after.toolCalls);
+        deepStrictEqual(winner.metadata.attachments, after.metadata.attachments);
+        await rejects(
+          () =>
+            writer.upsertEvent(
+              { ...model, content: 'stale' },
+              { ...rollup, totalTokens: 99 },
+              after,
+            ),
+          /source changed/,
+        );
+        assert((await writer.readMessages(sessionId, model.id))[0].content === 'winner');
+        assert((await writer.readSession(sessionId)).totalTokens === 18);
+      }
+
       // A legacy row can have SQL NULL metadata until replay adds the model source.
       const emptyMeta = {
         sessionId: 'null-source',
