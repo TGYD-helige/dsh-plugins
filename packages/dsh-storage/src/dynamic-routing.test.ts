@@ -156,6 +156,8 @@ describe('dsh-storage dynamic database resolution', () => {
   it('isolates overlapping session IDs and tool call IDs across different scopes', async () => {
     const backendA = createMockBackend('tenant-a');
     const backendB = createMockBackend('tenant-b');
+    // This legacy resolver only finds tool owners through its separate call index.
+    backendA.readMessages.mockResolvedValue([]);
     const releaseA = vi.fn(async () => {});
     const releaseB = vi.fn(async () => {});
     const resolver: DshStorageResolverService = {
@@ -184,6 +186,11 @@ describe('dsh-storage dynamic database resolution', () => {
       ctx.parallel('session/flush', sessionB as any),
     ]);
 
+    expect(backendA.readToolCallMessages).toHaveBeenCalledExactlyOnceWith(
+      'shared-session',
+      'call-1',
+    );
+    expect(backendB.readToolCallMessages).not.toHaveBeenCalled();
     const rowA = backendA.messages.get('shared-session\0msg-1');
     const rowB = backendB.messages.get('shared-session\0msg-1');
     expect((rowA?.toolCalls as any)?.[0]?.result?.content?.[0]?.text).toBe('result-from-A');

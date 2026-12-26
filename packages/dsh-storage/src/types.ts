@@ -7,6 +7,7 @@
  */
 
 // Shared across separately installed plugin/backend copies, never serialized.
+export const staleMessageCode = 'DSH_STORAGE_STALE_MESSAGE';
 export const toolWrite = Symbol.for('@amaster.ai/dsh-storage/toolWrite');
 
 /** One row in `ai_messages`. */
@@ -54,6 +55,8 @@ export interface StorageBackend {
   init?(): Promise<void>;
   /** Read the stored session row, for seeding the live rollup on resume. */
   readSession?(sessionId: string): Promise<SessionRow | null>;
+  /** A miss from readMessages with toolCallId is final, avoiding an active-call scan. */
+  readonly authoritativeToolLookup?: boolean;
   /** Read a logical message. Only tool-result lookup may skip archived or unreadable calls. */
   readMessages(
     sessionId: string,

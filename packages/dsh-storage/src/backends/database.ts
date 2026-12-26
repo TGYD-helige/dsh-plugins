@@ -28,7 +28,7 @@ import type {
   StorageBackend,
   VerifiedCompactionCheckpoint,
 } from '../types.js';
-import { toolWrite } from '../types.js';
+import { staleMessageCode, toolWrite } from '../types.js';
 import {
   ARCHIVE_IN_PROGRESS,
   DatabaseRecords,
@@ -109,7 +109,10 @@ function toolResultDigest(result: unknown, error: unknown): string {
 
 class PruneRollbackError extends Error {}
 
-class StaleMessage extends Error {}
+class StaleMessage extends Error {
+  readonly code = staleMessageCode;
+  conflicts?: Set<string>;
+}
 
 // Survives mergeToolResult's object spread without entering serialized message data.
 const toolSource = Symbol('toolSource');
@@ -258,6 +261,7 @@ export function createDatabaseBackend(
 export class DatabaseBackend implements StorageBackend {
   private static readonly MAX_ACTIVE_ROLLUP_CACHE = 1024;
   readonly name = 'database';
+  readonly authoritativeToolLookup = true;
   private prisma: any = null;
   private schema = '';
 
@@ -595,6 +599,10 @@ export class DatabaseBackend implements StorageBackend {
       const fresh = this.decodeMessage(current, metadata, logicalId, true);
       const retry = rebaseResults(parseToolCalls(source.toolCalls), source.metadata, row, fresh);
       if (!retry) throw error;
+      if (retry instanceof Set) {
+        error.conflicts = retry;
+        throw error;
+      }
       await this.writeSnapshot(client, retry);
     }
   }

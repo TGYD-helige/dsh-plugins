@@ -18,7 +18,6 @@
  * @module dsh-storage
  */
 
-import { isDeepStrictEqual } from 'node:util';
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-session';
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence';
@@ -69,7 +68,7 @@ import {
   type DatabaseProvider,
 } from './backends/database.js';
 import { compressionSnapshot } from './compaction.js';
-import { mergeAttachments } from './message-results.js';
+import { mergeAttachments, replayCalls } from './message-results.js';
 import { mergeToolResult, projectEvent, toolResultCallId, usageSampleOf } from './projector.js';
 import { SessionScopeRegistry } from './scope-registry.js';
 import type {
@@ -89,7 +88,7 @@ import type {
   VerifiedCompactionCheckpoint,
   VerifiedToolResult,
 } from './types.js';
-import { toolWrite } from './types.js';
+import { staleMessageCode, toolWrite } from './types.js';
 
 export type {
   ArchiveDestination,
@@ -540,25 +539,34 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
     messageId?: string,
   ): Promise<MessageRow[]> {
     if (messageId) {
+      const matches = (row: MessageRow) =>
+        row.sessionId === sessionId &&
+        row.id === messageId &&
+        row.type === 'model' &&
+        Array.isArray(row.toolCalls) &&
+        row.toolCalls.some((call) => call?.id === callId);
+      const isActiveOwner = (row: MessageRow) => row.historyId == null && matches(row);
       const rows = await backend.readMessages(sessionId, messageId, { toolCallId: callId });
-      // readMessages also returns archived rows for redelivery. Only an
-      // active model call can satisfy the same lookup as readToolCallMessages.
-      const active = rows.find(
-        (row) =>
-          row.id === messageId &&
-          row.historyId == null &&
-          row.type === 'model' &&
-          Array.isArray(row.toolCalls) &&
-          row.toolCalls.some((call) => call?.id === callId),
-      );
-      // A call ID may be reused after archival. Never redirect a result
-      // with a known message ID to another message in the session.
-      return active ? [active] : [];
+      const active = rows.find(isActiveOwner);
+      if (active) return [active];
+      if (backend.authoritativeToolLookup || rows.some(matches)) return [];
+
+      // Older resolvers may only index calls separately. A reused call ID
+      // must never redirect a result to a different logical message.
+      const candidates = await backend.readToolCallMessages(sessionId, callId);
+      const owner = candidates.find(isActiveOwner);
+      return owner ? [owner] : [];
     }
     // Cold resume and eviction fall back to bounded database candidate pages.
-    if (batch.events.length === 1) return backend.readToolCallMessages(sessionId, callId);
-    const ids = new Set(batch.events.map(toolResultCallId).filter((id): id is string => !!id));
-    return backend.readToolCallMessages(sessionId, callId, ids);
+    const rows =
+      batch.events.length === 1
+        ? await backend.readToolCallMessages(sessionId, callId)
+        : await backend.readToolCallMessages(
+            sessionId,
+            callId,
+            new Set(batch.events.map(toolResultCallId).filter((id): id is string => !!id)),
+          );
+    return rows.filter((row) => row.sessionId === sessionId && row.historyId == null);
   }
 
   // Per-(scope, session) serialization: all event processing for one session runs
@@ -899,29 +907,7 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       }
       const existing = row && storedRows.find((storedRow) => storedRow.id === row?.id);
       if (event?.type === 'assistant/message' && row && existing) {
-        if (Array.isArray(row.toolCalls)) {
-          const byId = new Map(
-            (Array.isArray(existing.toolCalls) ? existing.toolCalls : []).map((call) => [
-              call?.id,
-              call,
-            ]),
-          );
-          row.toolCalls = row.toolCalls.map((call: any) => {
-            const previous = byId.get(call?.id);
-            if (previous?.result === undefined && previous?.error === undefined) return call;
-            if (
-              (previous.name !== undefined && previous.name !== call.name) ||
-              (previous.arguments !== undefined &&
-                !isDeepStrictEqual(previous.arguments, call.arguments))
-            )
-              throw new Error('dsh-storage: replay changed a completed tool call');
-            return {
-              ...call,
-              ...(previous.result !== undefined ? { result: previous.result } : {}),
-              ...(previous.error !== undefined ? { error: previous.error } : {}),
-            };
-          });
-        }
+        row.toolCalls = replayCalls(existing.toolCalls, row.toolCalls);
         const attachments = existing.metadata?.attachments;
         if (Array.isArray(attachments) && attachments.length)
           row.metadata = {
@@ -983,11 +969,37 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
           lastMessageAt: accum.lastMessageAt ?? null,
           ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
         };
-        await backend.upsertEvent(
-          row,
-          sessionRow,
-          event.type === 'assistant/message' ? (existing ?? null) : undefined,
-        );
+        try {
+          await backend.upsertEvent(
+            row,
+            sessionRow,
+            event.type === 'assistant/message' ? (existing ?? null) : undefined,
+          );
+        } catch (error) {
+          if (
+            !batch ||
+            processedThrough === undefined ||
+            processedThrough <= batch.index ||
+            !(error instanceof Error) ||
+            !('code' in error) ||
+            error.code !== staleMessageCode
+          )
+            throw error;
+          // Never adopt a competing write as our baseline. Retry the
+          // independent calls together, preserving event and attachment order.
+          const start = batch.index;
+          batch.index = processedThrough;
+          if (!('conflicts' in error) || !(error.conflicts instanceof Set)) throw error;
+          console.error('[dsh-storage] mirror task error:', error);
+          let retry: MessageRow | null = null;
+          for (let i = start; i <= processedThrough; i++) {
+            const item = batch.events[i];
+            if (!error.conflicts.has(toolResultCallId(item)))
+              retry = mergeToolResult(item, retry ? [retry] : storedRows);
+          }
+          if (retry) await backend.upsertEvent(retry, sessionRow);
+          return;
+        }
       }
       if (row?.type === 'model' && Array.isArray(row.toolCalls)) {
         if (

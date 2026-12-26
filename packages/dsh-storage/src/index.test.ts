@@ -398,31 +398,40 @@ describe('dsh-storage plugin', () => {
     expect(backend.upsertEvent.mock.calls[0][0].toolCalls[0]).toMatchObject({ id: 'c', error });
   });
 
-  it('rejects replay of a completed ID with different arguments', async () => {
-    apply(ctx, enabledConfig);
-    const backend = backends.instances[0];
-    const session = { id: 's' };
-    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
-    onTestFinished(() => {
-      log.mockRestore();
-    });
-    backend.readMessages.mockResolvedValue([
-      {
-        id: 'a1',
-        type: 'model',
-        toolCalls: [{ id: 'c', name: 'read', arguments: 'old', result: 42 }],
-      },
-    ]);
-    const event = assistantEvent('', undefined, 'a1') as any;
-    event.data.message.content.push({ type: 'tool-call', id: 'c', name: 'read', arguments: 'new' });
-    ctx.events.emit('session/event', session, event);
-    await ctx.events.parallel('session/flush', session);
-    expect(backend.upsertEvent).not.toHaveBeenCalled();
-    expect(log).toHaveBeenCalledWith(
-      '[dsh-storage] mirror task error:',
-      expect.objectContaining({ message: expect.stringContaining('completed tool call') }),
-    );
-  });
+  it.each([{ args: ['new'] }, { args: [] }, { args: ['old', 'old'] }])(
+    'rejects changed, missing or duplicate completed calls (%o)',
+    async ({ args }) => {
+      apply(ctx, enabledConfig);
+      const backend = backends.instances[0];
+      const session = { id: 's' };
+      const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+      onTestFinished(() => {
+        log.mockRestore();
+      });
+      backend.readMessages.mockResolvedValue([
+        {
+          id: 'a1',
+          type: 'model',
+          toolCalls: [{ id: 'c', name: 'read', arguments: 'old', result: 42 }],
+        },
+      ]);
+      const event = assistantEvent('', undefined, 'a1') as any;
+      for (const value of args)
+        event.data.message.content.push({
+          type: 'tool-call',
+          id: 'c',
+          name: 'read',
+          arguments: value,
+        });
+      ctx.events.emit('session/event', session, event);
+      await ctx.events.parallel('session/flush', session);
+      expect(backend.upsertEvent).not.toHaveBeenCalled();
+      expect(log).toHaveBeenCalledWith(
+        '[dsh-storage] mirror task error:',
+        expect.objectContaining({ message: expect.stringContaining('completed tool call') }),
+      );
+    },
+  );
 
   it('preserves a merged result when tool results and the assistant message are redelivered', async () => {
     const rows = new Map<string, any>();
@@ -541,13 +550,14 @@ describe('dsh-storage plugin', () => {
       {
         id: 'm',
         type: 'model',
+        sessionId: 's',
         content: 'old',
         toolCalls: [{ id: 'late' }, { id: 'late2' }, { id: 'shared' }],
         [Symbol.for('@amaster.ai/dsh-storage/toolWrite')]: { separate: new Set(['shared']) },
       },
     ]);
     backend.readMessages.mockResolvedValue([
-      { id: 'm', type: 'model', content: 'current', toolCalls: [{ id: 'shared' }] },
+      { id: 'm', sessionId: 's', type: 'model', content: 'current', toolCalls: [{ id: 'shared' }] },
     ]);
     const session = { id: 's' };
     for (const toolCallId of ['late', 'late2', 'shared']) {
@@ -567,12 +577,80 @@ describe('dsh-storage plugin', () => {
     ]);
   });
 
+  it.each([{ sessionId: 'S' }, { historyId: 'archived' }])(
+    'rejects a cold call from an ineligible row %o',
+    async (fields) => {
+      apply(ctx, enabledConfig);
+      const backend = backends.instances[0];
+      backend.readToolCallMessages.mockResolvedValue([
+        { id: 'a', sessionId: 's', type: 'model', toolCalls: [{ id: 'c' }], ...fields },
+      ]);
+      const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+      onTestFinished(() => {
+        log.mockRestore();
+      });
+      const session = { id: 's' };
+      ctx.events.emit(
+        'session/event',
+        session,
+        ev('tool/result', { message: { toolCallId: 'c', content: [] } }),
+      );
+      await ctx.events.parallel('session/flush', session);
+      expect(backend.upsertEvent).not.toHaveBeenCalled();
+      expect(log).toHaveBeenCalledWith('[dsh-storage] no matching model tool call for result');
+    },
+  );
+
+  it('retries independent results against the original snapshot after a batch conflict', async () => {
+    apply(ctx, enabledConfig);
+    const backend = backends.instances[0];
+    const session = { id: 's' };
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    onTestFinished(() => {
+      log.mockRestore();
+    });
+    const original = {
+      id: 'm',
+      sessionId: 's',
+      type: 'model',
+      toolCalls: [{ id: 'a' }, { id: 'b' }],
+    };
+    backend.readToolCallMessages.mockResolvedValue([original]);
+    const conflict = Object.assign(new Error('stale'), {
+      code: 'DSH_STORAGE_STALE_MESSAGE',
+      conflicts: new Set(['b']),
+    });
+    backend.upsertEvent.mockImplementation(async (row: any) => {
+      if (row.toolCalls[1].result) throw conflict;
+      await backend.upsertMessage(row);
+    });
+    for (const [toolCallId, text] of [
+      ['a', 'first'],
+      ['b', 'conflicting'],
+      ['a', 'last'],
+    ])
+      ctx.events.emit(
+        'session/event',
+        session,
+        ev('tool/result', { message: { toolCallId, content: [{ type: 'text', text }] } }),
+      );
+    await ctx.events.parallel('session/flush', session);
+    expect(backend.upsertMessage).toHaveBeenCalledTimes(1);
+    expect(backend.upsertMessage.mock.calls[0][0].toolCalls).toMatchObject([
+      { id: 'a', result: { toolCallId: 'a', content: [{ text: 'last' }] } },
+      { id: 'b' },
+    ]);
+    expect(backend.readToolCallMessages).toHaveBeenCalledTimes(1);
+    expect(backend.readMessages).not.toHaveBeenCalled();
+    expect(log).toHaveBeenCalledWith('[dsh-storage] mirror task error:', conflict);
+  });
+
   it('keeps message groups ordered and continues after a failed merged write', async () => {
     apply(ctx, enabledConfig);
     const backend = backends.instances[0];
     const rows = new Map<string, any>([
-      ['a', { id: 'a', type: 'model', toolCalls: [{ id: 'c1' }, { id: 'c2' }] }],
-      ['b', { id: 'b', type: 'model', toolCalls: [{ id: 'd1' }] }],
+      ['a', { id: 'a', sessionId: 's1', type: 'model', toolCalls: [{ id: 'c1' }, { id: 'c2' }] }],
+      ['b', { id: 'b', sessionId: 's1', type: 'model', toolCalls: [{ id: 'd1' }] }],
     ]);
     backend.upsertMessage.mockImplementation(async (row: any) => {
       rows.set(row.id, row);
@@ -613,7 +691,12 @@ describe('dsh-storage plugin', () => {
   it('seals pending result groups at an intervening title event', async () => {
     apply(ctx, enabledConfig);
     const backend = backends.instances[0];
-    let row: any = { id: 'a', type: 'model', toolCalls: [{ id: 'c1' }, { id: 'c2' }] };
+    let row: any = {
+      id: 'a',
+      sessionId: 's1',
+      type: 'model',
+      toolCalls: [{ id: 'c1' }, { id: 'c2' }],
+    };
     backend.readToolCallMessages.mockImplementation(async () => [row]);
     backend.readMessages.mockImplementation(async () => [row]);
     backend.upsertMessage.mockImplementation(async (update: any) => {
@@ -678,6 +761,7 @@ describe('dsh-storage plugin', () => {
     backend.readMessages.mockResolvedValue([
       {
         id: 'restored-message',
+        sessionId: 's1',
         type: 'model',
         toolCalls: [{ id: 'restored-call' }],
       },
@@ -706,40 +790,63 @@ describe('dsh-storage plugin', () => {
     expect(backend.readToolCallMessages).not.toHaveBeenCalled();
   });
 
-  it('never redirects a known archived result to an active successor reusing its call ID', async () => {
-    onTestFinished(() => ctx.fiber.dispose());
-    apply(ctx, enabledConfig);
-    const backend = backends.instances[0];
-    const row = {
-      id: 'm',
-      sessionId: 's',
-      type: 'model',
-      historyId: null,
-      content: 'active',
-      toolCalls: [{ id: 'call' }],
-    };
-    backend.readMessages.mockResolvedValue([{ ...row, historyId: 'history', content: 'archived' }]);
-    backend.readToolCallMessages.mockResolvedValue([{ ...row, id: 'successor' }]);
-    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    onTestFinished(() => {
-      errorSpy.mockRestore();
-    });
-    const session = {
-      id: 's',
-      deriveMessages: () => [
-        { role: 'assistant', id: 'm', content: [{ type: 'tool-call', id: 'call' }] },
-      ],
-    };
-    ctx.events.emit(
-      'session/event',
-      session,
-      ev('tool/result', { message: { toolCallId: 'call', content: [] } }),
-    );
-    await ctx.events.parallel('session/flush', session);
-    expect(errorSpy).toHaveBeenCalledWith('[dsh-storage] no matching model tool call for result');
-    expect(backend.readToolCallMessages).not.toHaveBeenCalled();
-    expect(backend.upsertEvent).not.toHaveBeenCalled();
-  });
+  it.each([
+    ['legacy miss', {}, false, true],
+    ['successor', { id: 'successor' }, false, false],
+    ['foreign session', { sessionId: 'other' }, false, false],
+    ['archived candidate', { historyId: 'history' }, false, false],
+    ['wrong call', { toolCalls: [{ id: 'other' }] }, false, false],
+    ['non-model', { type: 'user' }, false, false],
+    ['authoritative miss', {}, true, false],
+    ['known archive', { id: 'successor' }, false, false],
+  ] as const)(
+    'checks tool result ownership on %s',
+    async (scenario, candidate, authoritative, writes) => {
+      onTestFinished(() => ctx.fiber.dispose());
+      apply(ctx, enabledConfig);
+      const backend = backends.instances[0];
+      const row = {
+        id: 'm',
+        sessionId: 's',
+        type: 'model',
+        historyId: null,
+        content: 'active',
+        toolCalls: [{ id: 'call' }],
+      };
+      if (authoritative) backend.authoritativeToolLookup = true;
+      const archived = scenario === 'known archive';
+      backend.readMessages.mockResolvedValue(archived ? [{ ...row, historyId: 'history' }] : []);
+      backend.readToolCallMessages.mockResolvedValue([{ ...row, ...candidate }]);
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      onTestFinished(() => {
+        errorSpy.mockRestore();
+      });
+      const session = {
+        id: 's',
+        deriveMessages: () => [
+          { role: 'assistant', id: 'm', content: [{ type: 'tool-call', id: 'call' }] },
+        ],
+      };
+      ctx.events.emit(
+        'session/event',
+        session,
+        ev('tool/result', { message: { toolCallId: 'call', content: [] } }),
+      );
+      await ctx.events.parallel('session/flush', session);
+      expect(backend.readToolCallMessages).toHaveBeenCalledTimes(authoritative || archived ? 0 : 1);
+      if (writes) {
+        expect(backend.upsertEvent).toHaveBeenCalledTimes(1);
+        expect(backend.upsertEvent.mock.calls[0][0]).toMatchObject({
+          id: 'm',
+          sessionId: 's',
+          toolCalls: [{ id: 'call', result: { toolCallId: 'call' } }],
+        });
+        return;
+      }
+      expect(errorSpy).toHaveBeenCalledWith('[dsh-storage] no matching model tool call for result');
+      expect(backend.upsertEvent).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([false, true])(
     'respects restored ownership when calls overlap (flush between results: %s)',
@@ -747,7 +854,12 @@ describe('dsh-storage plugin', () => {
       onTestFinished(() => ctx.fiber.dispose());
       apply(ctx, enabledConfig);
       const backend = backends.instances[0];
-      const active = { id: 'new', type: 'model', toolCalls: [{ id: 'fresh' }, { id: 'reused' }] };
+      const active = {
+        id: 'new',
+        sessionId: 's',
+        type: 'model',
+        toolCalls: [{ id: 'fresh' }, { id: 'reused' }],
+      };
       const archived = {
         id: 'old',
         type: 'model',
