@@ -1,7 +1,7 @@
 /** Only disposable SQLite files and the explicitly named loopback PostgreSQL fixture. */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -114,14 +114,20 @@ async function benchmark(provider) {
       for (let start = from; start < count; start += 100) {
         const data = Array.from({ length: 100 }, (_, offset) => {
           const index = start + offset;
+          const sessionId = index % 10 === 0 ? target : `${prefix}-noise`;
+          const id = `m${index}`;
+          // Bulk seeding bypasses the backend. Keep the same session-scoped primary key.
           return {
-            id: randomUUID(),
-            sessionId: index % 10 === 0 ? target : `${prefix}-noise`,
+            id: createHash('sha256')
+              .update(`message ${sessionId}\0${id}`)
+              .digest('hex')
+              .slice(0, 36),
+            sessionId,
             type: 'model',
             content: 'x'.repeat(256),
             createdAt: new Date(1700000000000 + index * 1000),
             toolCalls: [{ id: `call-${index}`, name: 'read', arguments: '{}' }],
-            metadata: { id: `m${index}` },
+            metadata: { id },
           };
         });
         if (provider === 'postgresql') await client.aiMessage.createMany({ data });

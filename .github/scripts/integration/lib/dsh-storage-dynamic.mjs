@@ -8,11 +8,12 @@
  *      and S3 archive (PostgreSQL + RustFS), with pruning off -> on + cold restore.
  */
 
-import { ok as assert, deepStrictEqual } from 'node:assert/strict';
-import { mkdirSync, rmSync } from 'node:fs';
+import { ok as assert, deepStrictEqual, rejects } from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { run } from './ci-shared.mjs';
@@ -32,7 +33,8 @@ function pushSchema(provider, url) {
   ]);
 }
 
-async function loadModules() {
+async function loadModules(workDir) {
+  const pkgDir = fileURLToPath(pkgUrl('.'));
   const pkgRequire = createRequire(pkgUrl('package.json'));
   const importFromPkg = (spec) => import(pathToFileURL(pkgRequire.resolve(spec)).href);
   const { CreateBucketCommand, HeadObjectCommand, ListObjectsV2Command, S3Client } =
@@ -45,8 +47,52 @@ async function loadModules() {
   ).default;
   const jsonl = await importFromPkg('@deepseek-ai/dsh-session-persistence-jsonl');
   const { Session } = await importFromPkg('@deepseek-ai/dsh-session-store');
-  const { apply } = await import(pkgUrl('lib/index.js').href);
-  const { DatabaseBackend } = await import(pkgUrl('lib/backends/database.js').href);
+  const adapterPgPath = pkgRequire.resolve('@prisma/adapter-pg');
+  const { PrismaPg } = await import(pathToFileURL(adapterPgPath).href);
+  const pgMod = await import(pathToFileURL(createRequire(adapterPgPath).resolve('pg')).href);
+  const pg = pgMod.default ?? pgMod;
+
+  // Install the packed tarball into an isolated consumer directory and load @amaster.ai/dsh-storage
+  // through its published package.json#exports (no direct checkout lib/ imports).
+  const consumerDir = join(workDir, 'packed-consumer');
+  const installedPkgDir = join(consumerDir, 'node_modules', '@amaster.ai', 'dsh-storage');
+  mkdirSync(installedPkgDir, { recursive: true });
+  let tarballPath = process.env.DSH_PKG_TARBALL ? resolve(process.env.DSH_PKG_TARBALL) : '';
+  if (!tarballPath) {
+    const out = execFileSync('pnpm', ['--dir', pkgDir, 'pack', '--pack-destination', consumerDir], {
+      encoding: 'utf8',
+    });
+    tarballPath = out.trim().split('\n').at(-1).trim();
+  }
+  run('tar', ['-xzf', tarballPath, '-C', installedPkgDir, '--strip-components=1']);
+  writeFileSync(
+    join(consumerDir, 'package.json'),
+    JSON.stringify({ name: 'dsh-storage-packed-consumer', private: true, type: 'module' }),
+  );
+  for (const scope of ['@deepseek-ai', '@prisma', '@aws-sdk']) {
+    const src = join(pkgDir, 'node_modules', scope);
+    if (existsSync(src)) {
+      symlinkSync(src, join(consumerDir, 'node_modules', scope));
+    }
+  }
+  const consumerRequire = createRequire(join(consumerDir, 'package.json'));
+  let blockedPrivateImport = false;
+  try {
+    consumerRequire.resolve('@amaster.ai/dsh-storage/lib/backends/database.js');
+  } catch (error) {
+    blockedPrivateImport = error?.code === 'ERR_PACKAGE_PATH_NOT_EXPORTED';
+  }
+  assert(
+    blockedPrivateImport,
+    'expected private subpath @amaster.ai/dsh-storage/lib/backends/database.js to fail with ERR_PACKAGE_PATH_NOT_EXPORTED',
+  );
+  const publicEntry = consumerRequire.resolve('@amaster.ai/dsh-storage');
+  const { apply, createDatabaseBackend } = await import(pathToFileURL(publicEntry).href);
+  assert(
+    typeof createDatabaseBackend === 'function',
+    'packed @amaster.ai/dsh-storage root must export createDatabaseBackend',
+  );
+
   return {
     CreateBucketCommand,
     HeadObjectCommand,
@@ -58,8 +104,10 @@ async function loadModules() {
     PersistedSessionDataService,
     jsonl,
     Session,
+    PrismaPg,
+    pg,
     apply,
-    DatabaseBackend,
+    createDatabaseBackend,
   };
 }
 
@@ -69,8 +117,16 @@ async function emitEvent(ctx, session, type, data, opts) {
   return ev;
 }
 
-async function readSessionMessages(backend, sessionId) {
-  const rows = await backend.client().aiMessage.findMany({
+// Independent test observers inspect physical rows, including duplicates that
+// the packed consumer's single-message API intentionally hides.
+async function openObserver(provider, url) {
+  const { PrismaClient } = await import(pkgUrl(`lib/generated/${provider}/client.js`).href);
+  const { createAdapter } = await import(pkgUrl('lib/backends/database.js').href);
+  return new PrismaClient({ adapter: await createAdapter({ provider, url }) });
+}
+
+async function readSessionMessages(observer, sessionId) {
+  const rows = await observer.aiMessage.findMany({
     where: { sessionId, deletedAt: null },
     orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
   });
@@ -95,13 +151,14 @@ async function bootSessionContext(mods, { sessionsRoot, withSessionData = true, 
   };
 }
 
-async function verifyDynamicRouting(mods, { sqliteBackend, mysqlBackend, pgBackend }) {
+async function verifyDynamicRouting(mods, { sqliteBackend, mysqlBackend, pgBackend, observers }) {
   const backendsByScope = new Map([
     [
       'scope-sqlite',
       {
         sessionId: 'sess-dyn-sqlite',
         backend: sqliteBackend,
+        observer: observers.sqlite,
         targetId: 'db-sqlite',
         text: 'sqlite-only-payload',
       },
@@ -111,6 +168,7 @@ async function verifyDynamicRouting(mods, { sqliteBackend, mysqlBackend, pgBacke
       {
         sessionId: 'sess-dyn-mysql',
         backend: mysqlBackend,
+        observer: observers.mysql,
         targetId: 'db-mysql',
         text: 'mysql-only-payload',
       },
@@ -120,6 +178,7 @@ async function verifyDynamicRouting(mods, { sqliteBackend, mysqlBackend, pgBacke
       {
         sessionId: 'sess-dyn-pg',
         backend: pgBackend,
+        observer: observers.postgresql,
         targetId: 'db-pg',
         text: 'pg-only-payload',
       },
@@ -184,6 +243,24 @@ async function verifyDynamicRouting(mods, { sqliteBackend, mysqlBackend, pgBacke
     },
   );
 
+  // Also verify overlapping session and message IDs stay isolated across dynamic targets.
+  for (const [scope, entry] of backendsByScope) {
+    const overlapSess = { id: 'shared-overlap-sess' };
+    dynService.bindSession(overlapSess, scope);
+    liveSessions.push(overlapSess);
+    await dynCtx.events.parallel('session/event', overlapSess, {
+      type: 'user/message',
+      seq: 1,
+      time: 1700001000002,
+      data: {
+        id: 'shared-overlap-msg',
+        role: 'user',
+        content: [{ type: 'text', text: `overlap-${entry.text}` }],
+        source: { kind: 'user' },
+      },
+    });
+  }
+
   for (const sess of liveSessions) {
     await dynCtx.events.parallel('session/flush', sess);
     dynCtx.events.emit('session/disposed', sess);
@@ -199,19 +276,30 @@ async function verifyDynamicRouting(mods, { sqliteBackend, mysqlBackend, pgBacke
 
   const allSessionIds = [...backendsByScope.values()].map((e) => e.sessionId);
   for (const [scope, entry] of backendsByScope) {
-    const rows = await readSessionMessages(entry.backend, entry.sessionId);
+    const rows = await entry.backend.readMessages(entry.sessionId, `msg-${entry.sessionId}`);
     assert(
       rows.length === 1 && rows[0].content === entry.text,
       `${scope} expected 1 message '${entry.text}' for ${entry.sessionId}, got ${JSON.stringify(rows)}`,
     );
-    for (const otherId of allSessionIds) {
-      if (otherId === entry.sessionId) continue;
-      const leaked = await readSessionMessages(entry.backend, otherId);
-      assert(leaked.length === 0, `${scope} unexpectedly received rows from ${otherId}`);
-    }
+    const overlapRows = await entry.backend.readMessages(
+      'shared-overlap-sess',
+      'shared-overlap-msg',
+    );
     assert(
-      (await readSessionMessages(entry.backend, 'unbound-dyn-sess')).length === 0,
-      `${scope} unexpectedly wrote unbound session`,
+      overlapRows.length === 1 && overlapRows[0].content === `overlap-${entry.text}`,
+      `${scope} overlap isolation failed: ${JSON.stringify(overlapRows)}`,
+    );
+    const physical = await entry.observer.aiMessage.findMany({
+      where: {
+        sessionId: { in: [...allSessionIds, 'shared-overlap-sess', 'unbound-dyn-sess'] },
+        deletedAt: null,
+      },
+      select: { sessionId: true },
+    });
+    deepStrictEqual(
+      physical.map((row) => row.sessionId).sort(),
+      [entry.sessionId, 'shared-overlap-sess'].sort(),
+      `${scope} has duplicate, foreign or unbound rows`,
     );
     const rollup = await entry.backend.readSession(entry.sessionId);
     assert(
@@ -224,7 +312,7 @@ async function verifyDynamicRouting(mods, { sqliteBackend, mysqlBackend, pgBacke
 
 async function verifyArchiveToggle(
   mods,
-  { workDir, sqliteUrl, sqliteBackend, s3, s3Bucket, s3Config },
+  { workDir, sqliteUrl, sqliteBackend, observer, s3, s3Bucket, s3Config },
 ) {
   // 2a. archive.enabled: false with dsh_session_archives dropped AND real S3 config supplied
   //     (must not touch dsh_session_archives and must upload zero objects to the bucket).
@@ -365,7 +453,7 @@ async function verifyArchiveToggle(
     onHead.ContentLength === onManifest.sizeBytes,
     'RustFS object size mismatch for archive=true',
   );
-  const onSqlRows = await readSessionMessages(sqliteBackend, onSessId);
+  const onSqlRows = await readSessionMessages(observer, onSessId);
   assert(
     onSqlRows.length === 1 && onSqlRows[0].logicalId === 'on-u1',
     'SQL row should stay intact when pruning is off',
@@ -375,7 +463,7 @@ async function verifyArchiveToggle(
 
 async function verifyCompactionTransitions(
   mods,
-  { workDir, pgUrl, pgBackend, s3, s3Bucket, s3Config },
+  { workDir, pgUrl, pgBackend, observer, s3, s3Bucket, s3Config },
 ) {
   const cmpRoot = join(workDir, 'pg-compaction-sessions');
   const cmpSessId = mods.SessionId('sess-pg-compaction-e2e');
@@ -478,7 +566,7 @@ async function verifyCompactionTransitions(
     `Phase A sync failed: ${JSON.stringify(syncA)}`,
   );
 
-  const sqlPhaseA = await readSessionMessages(pgBackend, cmpSessId);
+  const sqlPhaseA = await readSessionMessages(observer, cmpSessId);
   assert(
     sqlPhaseA.some((r) => r.logicalId === 'cmp-u1') &&
       sqlPhaseA.some(
@@ -547,7 +635,7 @@ async function verifyCompactionTransitions(
   await cmpSession.data.close();
   await cmp.ctx.fiber.dispose();
 
-  const sqlPhaseB = await readSessionMessages(pgBackend, cmpSessId);
+  const sqlPhaseB = await readSessionMessages(observer, cmpSessId);
   assert(
     sqlPhaseB.some((r) => r.logicalId === 'cmp-u1') &&
       sqlPhaseB.some((r) => r.logicalId === 'cmp-a1') &&
@@ -592,7 +680,7 @@ async function verifyCompactionTransitions(
   await prune.service.drainArchive();
   await prune.ctx.fiber.dispose();
 
-  const sqlPhaseC = await readSessionMessages(pgBackend, cmpSessId);
+  const sqlPhaseC = await readSessionMessages(observer, cmpSessId);
   assert(
     !sqlPhaseC.some((r) => r.logicalId === 'cmp-u1') &&
       !sqlPhaseC.some((r) => r.logicalId === 'cmp-a1') &&
@@ -639,6 +727,186 @@ async function verifyCompactionTransitions(
   );
 }
 
+async function verifyAdapterPoolRotation(mods, { pgUrl }) {
+  const pool1 = new mods.pg.Pool({ connectionString: pgUrl, max: 1 });
+  const pool2 = new mods.pg.Pool({ connectionString: pgUrl, max: 1 });
+  let writerPid;
+  pool1.on('connect', (client) => {
+    writerPid = client.processID;
+  });
+  const blocker = new mods.pg.Client({ connectionString: pgUrl });
+  const inspector = new mods.pg.Client({ connectionString: pgUrl });
+
+  const backend1 = mods.createDatabaseBackend({
+    provider: 'postgresql',
+    adapter: new mods.PrismaPg(pool1),
+  });
+  const backend2 = mods.createDatabaseBackend({
+    provider: 'postgresql',
+    adapter: new mods.PrismaPg(pool2),
+  });
+
+  const target1 = {
+    id: 'pg-pool-v1',
+    backend: backend1,
+    pool: pool1,
+    refs: 0,
+    retired: false,
+    closed: false,
+  };
+  const target2 = {
+    id: 'pg-pool-v2',
+    backend: backend2,
+    pool: pool2,
+    refs: 0,
+    retired: false,
+    closed: false,
+  };
+  let activeTarget = target1;
+
+  let blockerTxOpen = false;
+  const rotCtx = new mods.Context();
+  try {
+    await Promise.all([backend1.init(), backend2.init(), blocker.connect(), inspector.connect()]);
+    // Seed a row on backend1 so we can lock it with an independent PostgreSQL transaction.
+    await backend1.upsertMessage({
+      id: 'rot-lock-msg',
+      sessionId: 'sess-rot-1',
+      historyId: null,
+      type: 'user',
+      content: 'initial',
+      metadata: { id: 'rot-lock-msg', seq: 1 },
+      createdAt: new Date(1700010000000),
+    });
+
+    rotCtx.provide('dshStorageResolver', {
+      leaseBackend: async () => {
+        const target = activeTarget;
+        target.refs += 1;
+        let released = false;
+        return {
+          backend: target.backend,
+          targetId: target.id,
+          release: async () => {
+            if (released) return;
+            released = true;
+            target.refs -= 1;
+            if (target.retired && target.refs === 0 && !target.closed) {
+              target.closed = true;
+              await target.backend.close();
+              await target.pool.end();
+            }
+          },
+        };
+      },
+    });
+    mods.apply(rotCtx, {
+      enabled: true,
+      database: { enabled: false, provider: 'postgresql', url: '' },
+      archive: { enabled: false },
+    });
+    const service = rotCtx.get('dshStorage');
+    const sess1 = { id: 'sess-rot-1' };
+    const sess2 = { id: 'sess-rot-2' };
+    service.bindSession(sess1, 'rot-scope-1');
+    service.bindSession(sess2, 'rot-scope-2');
+    const queued = { id: 'sess-rot-queued' };
+    service.bindSession(queued, 'rot-scope-queued');
+    async function write(session, id, text, seq = 1) {
+      await rotCtx.events.parallel('session/event', session, {
+        type: 'user/message',
+        seq,
+        time: 1700010000000 + seq * 1000,
+        data: { id, role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' } },
+      });
+    }
+
+    // Hold a real row-level lock so backend1's upsertEvent transaction stays genuinely in flight.
+    await blocker.query('BEGIN');
+    blockerTxOpen = true;
+    await blocker.query(`SELECT id FROM ai_messages WHERE session_id = 'sess-rot-1' FOR UPDATE`);
+
+    // Start sess1 write on backend1 (blocks on the PostgreSQL row lock).
+    await write(sess1, 'rot-lock-msg', 'updated-after-lock', 2);
+    const deadline = Date.now() + 4000;
+    while (true) {
+      const { rows } = await inspector.query(
+        'SELECT $1::int = ANY(pg_blocking_pids($2::int)) AS blocked',
+        [blocker.processID, writerPid],
+      );
+      if (rows[0].blocked) break;
+      assert(Date.now() < deadline, 'the injected pool did not block on the test row lock');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    // A different scope must borrow the same pool before rotation.
+    await write(queued, 'queued-msg', 'queued-on-v1');
+    while (pool1.waitingCount === 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert(
+      pool1.totalCount === 1 && pool1.waitingCount === 1,
+      'expected one connection and one queued borrower',
+    );
+    assert(activeTarget.refs === 2, 'expected two leases on the retiring target');
+
+    // Rotate credentials mid-transaction: retire backend1 and route new leases to backend2.
+    activeTarget.retired = true;
+    const retiredTarget = activeTarget;
+    activeTarget = target2;
+    assert(!retiredTarget.closed, 'retired backend1 must stay open while transaction is in flight');
+
+    // New scope immediately uses rotated backend2 while backend1 is still blocked in flight.
+    await write(sess2, 'rot-new-msg', 'written-on-v2');
+    await rotCtx.events.parallel('session/flush', sess2);
+    const v2Rows = await backend2.readMessages('sess-rot-2', 'rot-new-msg');
+    assert(
+      v2Rows.length === 1 && v2Rows[0].content === 'written-on-v2',
+      `expected backend2 write during rotation, got ${JSON.stringify(v2Rows)}`,
+    );
+    assert(!retiredTarget.closed, 'retired backend1 closed before in-flight transaction drained');
+
+    // Release the PostgreSQL row lock so backend1 drains its in-flight transaction and disposes cleanly.
+    await blocker.query('COMMIT');
+    blockerTxOpen = false;
+    await Promise.all(
+      [sess1, queued].map((session) => rotCtx.events.parallel('session/flush', session)),
+    );
+    const [queuedRow] = await backend2.readMessages(queued.id, 'queued-msg');
+    assert(queuedRow?.content === 'queued-on-v1', 'queued v1 write was lost during rotation');
+    assert(retiredTarget.closed, 'expected retired backend1 to close once in-flight lease drained');
+
+    const v1Rows = await backend2.readMessages('sess-rot-1', 'rot-lock-msg');
+    assert(
+      v1Rows.length === 1 && v1Rows[0].content === 'updated-after-lock',
+      `expected in-flight backend1 transaction to commit, got ${JSON.stringify(v1Rows)}`,
+    );
+
+    await rotCtx.fiber.dispose();
+    // Ensure backend2 remains usable after plugin dispose (host owns close()).
+    const postDispose = await backend2.readMessages('sess-rot-2', 'rot-new-msg');
+    assert(postDispose.length === 1, 'expected host-owned backend2 to remain open after dispose');
+    await rejects(() => backend1.readMessages('sess-rot-1', 'rot-lock-msg'), /not initialized/i);
+    console.log(
+      'Scenario 4 passed: injected PrismaPg bounded pool (max=1) + mid-transaction rotation',
+    );
+  } finally {
+    if (blockerTxOpen) {
+      await blocker.query('ROLLBACK').catch(() => {});
+    }
+    await blocker.end().catch(() => {});
+    await inspector.end().catch(() => {});
+    await rotCtx.fiber.dispose().catch(() => {});
+    if (!target1.closed) {
+      await backend1.close().catch(() => {});
+      await pool1.end().catch(() => {});
+    }
+    if (!target2.closed) {
+      await backend2.close().catch(() => {});
+      await pool2.end().catch(() => {});
+    }
+  }
+}
+
 export async function runDynamicMultiDbLeg() {
   const sqliteUrl = process.env.DSH_DB_URL;
   const mysqlUrl = process.env.DSH_MYSQL_URL;
@@ -670,7 +938,7 @@ export async function runDynamicMultiDbLeg() {
   pushSchema('mysql', mysqlUrl);
   pushSchema('postgresql', pgUrl);
 
-  const mods = await loadModules();
+  const mods = await loadModules(workDir);
   const s3 = new mods.S3Client({
     endpoint: s3Endpoint,
     region: 'us-east-1',
@@ -685,17 +953,22 @@ export async function runDynamicMultiDbLeg() {
     }
   }
 
-  const sqliteBackend = new mods.DatabaseBackend({ provider: 'sqlite', url: sqliteUrl });
-  const mysqlBackend = new mods.DatabaseBackend({ provider: 'mysql', url: mysqlUrl });
-  const pgBackend = new mods.DatabaseBackend({ provider: 'postgresql', url: pgUrl });
-  await Promise.all([sqliteBackend.init(), mysqlBackend.init(), pgBackend.init()]);
+  const sqliteBackend = mods.createDatabaseBackend({ provider: 'sqlite', url: sqliteUrl });
+  const mysqlBackend = mods.createDatabaseBackend({ provider: 'mysql', url: mysqlUrl });
+  const pgBackend = mods.createDatabaseBackend({ provider: 'postgresql', url: pgUrl });
 
+  const observers = {};
   try {
-    await verifyDynamicRouting(mods, { sqliteBackend, mysqlBackend, pgBackend });
+    observers.sqlite = await openObserver('sqlite', sqliteUrl);
+    observers.mysql = await openObserver('mysql', mysqlUrl);
+    observers.postgresql = await openObserver('postgresql', pgUrl);
+    await Promise.all([sqliteBackend.init(), mysqlBackend.init(), pgBackend.init()]);
+    await verifyDynamicRouting(mods, { sqliteBackend, mysqlBackend, pgBackend, observers });
     await verifyArchiveToggle(mods, {
       workDir,
       sqliteUrl,
       sqliteBackend,
+      observer: observers.sqlite,
       s3,
       s3Bucket,
       s3Config,
@@ -704,13 +977,20 @@ export async function runDynamicMultiDbLeg() {
       workDir,
       pgUrl,
       pgBackend,
+      observer: observers.postgresql,
       s3,
       s3Bucket,
       s3Config,
     });
+    await verifyAdapterPoolRotation(mods, { pgUrl });
   } finally {
     s3.destroy();
-    await Promise.all([sqliteBackend.close(), mysqlBackend.close(), pgBackend.close()]);
+    await Promise.all([
+      sqliteBackend.close(),
+      mysqlBackend.close(),
+      pgBackend.close(),
+      ...Object.values(observers).map((client) => client.$disconnect()),
+    ]);
   }
 
   console.log('SCENARIO_OK dynamic (multi-db + archive toggle + compaction E2E)');

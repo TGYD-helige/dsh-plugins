@@ -6,8 +6,18 @@
  * the source project's tables.
  */
 
+// Shared across separately installed plugin/backend copies, never serialized.
+export const staleMessageCode = 'DSH_STORAGE_STALE_MESSAGE';
+export const toolWrite = Symbol.for('@amaster.ai/dsh-storage/toolWrite');
+
 /** One row in `ai_messages`. */
 export interface MessageRow {
+  readonly [toolWrite]?: {
+    /** Same logical ID but a different physical row. */
+    readonly separate?: ReadonlySet<string>;
+    /** A newer message may own this call. Do not batch or cache it. */
+    readonly newer?: ReadonlySet<string>;
+  };
   id: string;
   sessionId: string;
   historyId: string | null;
@@ -45,14 +55,28 @@ export interface StorageBackend {
   init?(): Promise<void>;
   /** Read the stored session row, for seeding the live rollup on resume. */
   readSession?(sessionId: string): Promise<SessionRow | null>;
-  /** Read one persisted logical message, including archived rows for redelivery. */
-  readMessages(sessionId: string, messageId: string): Promise<MessageRow[]>;
-  /** Find the newest active model message containing this exact tool call. */
-  readToolCallMessages(sessionId: string, callId: string): Promise<MessageRow[]>;
+  /** A miss from readMessages with toolCallId is final, avoiding an active-call scan. */
+  readonly authoritativeToolLookup?: boolean;
+  /** Read a logical message. Only tool-result lookup may skip archived or unreadable calls. */
+  readMessages(
+    sessionId: string,
+    messageId: string,
+    lookup?: { toolCallId: string },
+  ): Promise<MessageRow[]>;
+  /** Find the newest active model message containing this exact tool call. Tool lookups may omit thoughts and tokens. */
+  readToolCallMessages(
+    sessionId: string,
+    callId: string,
+    batchIds?: ReadonlySet<string>,
+  ): Promise<MessageRow[]>;
   upsertMessage(row: MessageRow): Promise<void>;
   upsertSession(row: SessionRow): Promise<void>;
-  /** Atomically persist one event's optional message and its session rollup. */
-  upsertEvent(message: MessageRow | null, session: SessionRow): Promise<void>;
+  /** Persist event and rollup atomically. An assistant snapshot guards against intervening results. Pass null for an observed miss, omit for an unconditional projection. */
+  upsertEvent(
+    message: MessageRow | null,
+    session: SessionRow,
+    previous?: MessageRow | null,
+  ): Promise<void>;
   /** Move active messages into a queryable history row; null when already empty. */
   archiveSession(sessionId: string): Promise<string | null>;
   /** Optional: read the committed whole-file archive manifest (only called when archive is enabled). */
