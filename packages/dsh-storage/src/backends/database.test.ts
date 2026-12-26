@@ -1109,16 +1109,21 @@ describe('DatabaseBackend', () => {
     const prisma = prismaMock.instances[0];
     const first = new Date(1700000000000);
     const last = new Date(1700000001000);
+    prisma.$queryRawUnsafe.mockResolvedValueOnce([{ cnt: 1, min_at: first, max_at: last }]);
     prisma.aiMessage.aggregate.mockResolvedValue({
       _count: { _all: 1 },
       _min: { createdAt: first },
       _max: { createdAt: last },
     });
     prisma.aiChatHistory.findMany
-      .mockResolvedValueOnce([{ id: 'history-1', metadata: {}, totalTokens: 100n }])
+      .mockResolvedValueOnce([
+        { id: 'history-1', sessionId: 's1', metadata: {}, totalTokens: 100n },
+      ])
       .mockResolvedValueOnce([]);
     prisma.aiChatHistory.findFirst.mockResolvedValueOnce({ metadata: {} });
-    prisma.aiMessage.findMany.mockResolvedValue([{ id: 'm1' }]);
+    prisma.aiMessage.findMany
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ id: 'm1', sessionId: 's1' }]);
     prisma.aiMessage.updateMany.mockResolvedValue({ count: 1 });
 
     await expect(backend.archiveSession('s1')).resolves.toBe('history-1');
@@ -1958,17 +1963,14 @@ describe('DatabaseBackend', () => {
     const session = await backend.readSession('SessionA');
     expect(session).toMatchObject({ sessionId: 'SessionA', title: 'upper', messageCount: 2 });
 
-    // archiveSession on MySQL counts and attaches only exact-case rows, skipping sibling rows.
+    // archiveSession on MySQL pushes COUNT/MIN/MAX into one exact binary SQL query
+    // (O(1) regardless of row count) and attaches only exact-case rows, skipping siblings.
     const tA = new Date(1700000005000);
+    prisma.$queryRawUnsafe.mockResolvedValueOnce([{ cnt: 1n, min_at: tA, max_at: tA }]);
     prisma.aiMessage.findMany
-      // 1. activeMessageStats page
-      .mockResolvedValueOnce([
-        { id: 'row-lower-1', sessionId: 'sessiona', createdAt: new Date(1700000000000) },
-        { id: 'row-upper-1', sessionId: 'SessionA', createdAt: tA },
-      ])
-      // 2. findInProgressHistoryId page (no linked rows)
+      // 1. findInProgressHistoryId page (no linked rows)
       .mockResolvedValueOnce([])
-      // 3. batch attach page (contains both cases; only SessionA's id may be updated)
+      // 2. batch attach page (contains both cases; only SessionA's id may be updated)
       .mockResolvedValueOnce([
         { id: 'row-lower-1', sessionId: 'sessiona' },
         { id: 'row-upper-1', sessionId: 'SessionA' },
@@ -1999,11 +2001,78 @@ describe('DatabaseBackend', () => {
     });
 
     await expect(backend.archiveSession('SessionA')).resolves.toBe('hist-upper');
+    expect(prisma.$queryRawUnsafe).toHaveBeenCalledTimes(1);
+    const [statsSql, statsP1, statsP2] = prisma.$queryRawUnsafe.mock.calls[0];
+    expect(statsSql).toContain('COUNT(*)');
+    expect(statsSql).toContain('BINARY session_id = BINARY ?');
+    expect([statsP1, statsP2]).toEqual(['SessionA', 'SessionA']);
     expect(prisma.aiMessage.updateMany).toHaveBeenCalledWith({
       where: { id: { in: ['row-upper-1'] }, historyId: null, deletedAt: null },
       data: { historyId: 'hist-upper' },
     });
   });
+
+  it.each(['mysql', 'sqlserver'] as const)(
+    'computes activeMessageStats in 1 SQL query on %s even across multi-page archives with case-only siblings',
+    async (provider) => {
+      backend = new DatabaseBackend({
+        provider,
+        url:
+          provider === 'sqlserver'
+            ? 'sqlserver://host;database=db;user=u;password=p'
+            : 'mysql://u:p@localhost/db',
+      });
+      await backend.init();
+      const prisma = prismaMock.instances[0];
+      const t0 = new Date(1700000000000);
+      const t1 = new Date(1700000005000);
+
+      // 250 active rows for SessionA (3 attach pages) — activeMessageStats must still be 1 SQL query.
+      prisma.$queryRawUnsafe.mockResolvedValueOnce([{ cnt: 250n, min_at: t0, max_at: t1 }]);
+      const makePage = (offset: number, count: number) =>
+        Array.from({ length: count }, (_, i) => ({
+          id: `id-${String(offset + i).padStart(4, '0')}`,
+          sessionId: i % 5 === 0 ? 'sessiona' : 'SessionA',
+        }));
+      prisma.aiMessage.findMany
+        // findInProgressHistoryId -> none
+        .mockResolvedValueOnce([])
+        // batch attach pages (each has 80 SessionA + 20 sibling rows, plus final page of 10)
+        .mockResolvedValueOnce(makePage(0, 100))
+        .mockResolvedValueOnce(makePage(100, 100))
+        .mockResolvedValueOnce(makePage(200, 100))
+        .mockResolvedValueOnce(
+          Array.from({ length: 10 }, (_, i) => ({ id: `id-03${i}`, sessionId: 'SessionA' })),
+        );
+      prisma.aiChatHistory.findMany.mockResolvedValueOnce([]).mockResolvedValueOnce([]);
+      prisma.aiChatHistory.create.mockResolvedValueOnce({ id: 'hist-multi' });
+      prisma.aiChatHistory.findFirst.mockResolvedValueOnce({
+        metadata: { 'dsh-storage:archive-in-progress': true },
+        totalTokens: 0n,
+        messageCount: 250,
+        firstMessageAt: t0,
+        lastMessageAt: t1,
+      });
+      prisma.aiMessage.updateMany
+        .mockResolvedValueOnce({ count: 80 })
+        .mockResolvedValueOnce({ count: 80 })
+        .mockResolvedValueOnce({ count: 80 })
+        .mockResolvedValueOnce({ count: 10 });
+      prisma.aiMessage.aggregate.mockResolvedValueOnce({
+        _count: { _all: 250 },
+        _min: { createdAt: t0 },
+        _max: { createdAt: t1 },
+      });
+
+      await expect(backend.archiveSession('SessionA')).resolves.toBe('hist-multi');
+      expect(prisma.$queryRawUnsafe).toHaveBeenCalledTimes(1);
+      const [sql] = prisma.$queryRawUnsafe.mock.calls[0];
+      expect(sql).toContain('COUNT(*)');
+      if (provider === 'sqlserver') {
+        expect(sql).toContain('CAST(session_id AS VARBINARY(200))');
+      }
+    },
+  );
 
   it('supports opt-in legacyMessageIds for reading and in-place updating without touching other sessions', async () => {
     backend = new DatabaseBackend({
@@ -2179,6 +2248,91 @@ describe('DatabaseBackend', () => {
       }),
     });
 
+    // Reverse-order collision: a raw row whose PK and metadata.id both equal H(C, 'logical')
+    // must NOT be returned when reading 'logical' and must fail closed on write (direct and P2002).
+    prisma.aiMessage.updateMany.mockClear();
+    prisma.aiMessage.create.mockClear();
+    const reverseHashedId = createHash('sha256')
+      .update('message C\0logical')
+      .digest('hex')
+      .slice(0, 36);
+    prisma.aiMessage.findMany.mockResolvedValueOnce([
+      {
+        id: reverseHashedId,
+        sessionId: 'C',
+        historyId: null,
+        type: 'user',
+        content: 'raw-named-after-hash',
+        metadata: { id: reverseHashedId },
+        createdAt: new Date(1700000000000),
+      },
+    ]);
+    await expect(backend.readMessages('C', 'logical')).resolves.toEqual([]);
+
+    prisma.aiMessage.findMany.mockResolvedValueOnce([
+      {
+        id: reverseHashedId,
+        sessionId: 'C',
+        deletedAt: null,
+        metadata: { id: reverseHashedId },
+      },
+    ]);
+    await expect(
+      backend.upsertMessage({
+        ...messageRow,
+        id: 'logical',
+        sessionId: 'C',
+        content: 'replacement',
+      }),
+    ).rejects.toThrow(/different logical message/i);
+    expect(prisma.aiMessage.updateMany).not.toHaveBeenCalled();
+
+    prisma.aiMessage.findMany
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([
+        { id: reverseHashedId, sessionId: 'C', metadata: { id: reverseHashedId } },
+      ]);
+    prisma.aiMessage.create.mockRejectedValueOnce(
+      Object.assign(new Error('dup'), { code: 'P2002' }),
+    );
+    await expect(
+      backend.upsertMessage({
+        ...messageRow,
+        id: 'logical',
+        sessionId: 'C',
+        content: 'replacement',
+      }),
+    ).rejects.toThrow(/different logical message/i);
+    expect(prisma.aiMessage.updateMany).not.toHaveBeenCalled();
+
+    // Empty metadata.id ('') decodes back to physical PK and round-trips without creating duplicates.
+    prisma.aiMessage.updateMany.mockClear();
+    prisma.aiMessage.findMany.mockResolvedValueOnce([
+      {
+        id: 'raw-blank',
+        sessionId: 'C',
+        historyId: null,
+        type: 'user',
+        content: 'blank-meta',
+        metadata: { id: '' },
+        createdAt: new Date(1700000000000),
+      },
+    ]);
+    const [decodedBlank] = await backend.readMessages('C', 'raw-blank');
+    expect(decodedBlank.id).toBe('raw-blank');
+    prisma.aiMessage.findMany.mockResolvedValueOnce([
+      { id: 'raw-blank', sessionId: 'C', deletedAt: null, metadata: { id: '' } },
+    ]);
+    prisma.aiMessage.updateMany.mockResolvedValueOnce({ count: 1 });
+    await backend.upsertMessage({ ...decodedBlank, content: 'updated-blank' });
+    expect(prisma.aiMessage.updateMany).toHaveBeenCalledWith({
+      where: { id: 'raw-blank', sessionId: 'C', deletedAt: null },
+      data: expect.objectContaining({
+        content: 'updated-blank',
+        metadata: expect.objectContaining({ id: 'raw-blank' }),
+      }),
+    });
+
     // CI-collation read asymmetry guard: readMessages('SessionA', 'LEGACY-M1') must NOT match 'legacy-m1'.
     prisma.aiMessage.findMany.mockResolvedValueOnce([
       {
@@ -2269,6 +2423,21 @@ describe('DatabaseBackend', () => {
     const read = await backend.readMessages('s1', 'legacy-pg-1');
     expect(read).toHaveLength(1);
     expect(read[0].content).toBe('padded-row');
+
+    // Metadata-free padded legacy row decodes without trailing spaces so writeback remains readable.
+    prisma.aiMessage.findMany.mockResolvedValueOnce([
+      {
+        id: paddedId,
+        sessionId: 's1',
+        historyId: null,
+        type: 'model',
+        content: 'metadata-free-padded',
+        metadata: null,
+        createdAt: new Date(1700000000000),
+      },
+    ]);
+    const [decodedNoMeta] = await backend.readMessages('s1', 'legacy-pg-1');
+    expect(decodedNoMeta.id).toBe('legacy-pg-1');
   });
 
   it('fails closed in archiveSession when an in-progress history belongs to a different session', async () => {

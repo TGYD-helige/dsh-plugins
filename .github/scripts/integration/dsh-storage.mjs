@@ -1951,6 +1951,69 @@ async function backendOnlyLeg(dbProvider) {
         bRow?.sessionId === guardSessB && bRow?.content === 'session-b-owner',
         `session B row was mutated: ${JSON.stringify(bRow)}`,
       );
+
+      // Reverse-order collision: raw row in guardSessC whose PK and metadata.id equal H(C, 'logical').
+      const guardSessC = 'legacy-guard-c';
+      const reversePk = pkOf(guardSessC, 'logical');
+      await prisma.aiMessage.create({
+        data: {
+          id: reversePk,
+          sessionId: guardSessC,
+          type: 'user',
+          content: 'raw-named-after-hash',
+          metadata: legacyJson({ id: reversePk }),
+          createdAt: tLegacy,
+        },
+      });
+      assert(
+        (await legGuard.readMessages(guardSessC, 'logical')).length === 0,
+        'readMessages aliased distinct raw row whose metadata.id equals H(C, logical)',
+      );
+      let logicalConflictRejected = false;
+      try {
+        await legGuard.upsertMessage({
+          id: 'logical',
+          sessionId: guardSessC,
+          historyId: null,
+          type: 'user',
+          content: 'replacement-should-fail',
+          metadata: { id: 'logical', seq: 1 },
+          createdAt: new Date(1700009005000),
+        });
+      } catch (err) {
+        logicalConflictRejected = /different logical message/i.test(String(err));
+      }
+      assert(logicalConflictRejected, 'expected upsertMessage to reject contradicting metadata.id');
+      const cRow = await prisma.aiMessage.findFirst({ where: { id: reversePk } });
+      assert(
+        cRow?.content === 'raw-named-after-hash',
+        `reverse-order raw row was mutated: ${JSON.stringify(cRow)}`,
+      );
+
+      // Empty metadata.id round-trip must preserve one row and decode back to physical PK.
+      await prisma.aiMessage.create({
+        data: {
+          id: 'legacy-blank-meta',
+          sessionId: guardSessC,
+          type: 'user',
+          content: 'blank-initial',
+          metadata: legacyJson({ id: '' }),
+          createdAt: tLegacy,
+        },
+      });
+      const [blankRow] = await legGuard.readMessages(guardSessC, 'legacy-blank-meta');
+      assert(
+        blankRow?.id === 'legacy-blank-meta',
+        `expected blank metadata.id to decode to physical PK, got ${JSON.stringify(blankRow)}`,
+      );
+      await legGuard.upsertMessage({ ...blankRow, content: 'blank-updated' });
+      const blankMatches = await prisma.aiMessage.findMany({
+        where: { sessionId: guardSessC, content: { in: ['blank-initial', 'blank-updated'] } },
+      });
+      assert(
+        blankMatches.length === 1 && blankMatches[0].content === 'blank-updated',
+        `expected 1 in-place updated row for blank metadata.id, got ${JSON.stringify(blankMatches)}`,
+      );
     } finally {
       await legGuard.close();
     }

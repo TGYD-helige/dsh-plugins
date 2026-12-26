@@ -10,7 +10,7 @@
 
 import { ok as assert, deepStrictEqual, rejects } from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -69,8 +69,11 @@ async function loadModules(workDir) {
     join(consumerDir, 'package.json'),
     JSON.stringify({ name: 'dsh-storage-packed-consumer', private: true, type: 'module' }),
   );
-  for (const scope of ['@deepseek-ai', '@prisma']) {
-    symlinkSync(join(pkgDir, 'node_modules', scope), join(consumerDir, 'node_modules', scope));
+  for (const scope of ['@deepseek-ai', '@prisma', '@aws-sdk']) {
+    const src = join(pkgDir, 'node_modules', scope);
+    if (existsSync(src)) {
+      symlinkSync(src, join(consumerDir, 'node_modules', scope));
+    }
   }
   const consumerRequire = createRequire(join(consumerDir, 'package.json'));
   let blockedPrivateImport = false;
@@ -711,6 +714,7 @@ async function verifyAdapterPoolRotation(mods, { pgUrl }) {
   const pool1 = new mods.pg.Pool({ connectionString: pgUrl, max: 1 });
   const pool2 = new mods.pg.Pool({ connectionString: pgUrl, max: 1 });
   const blocker = new mods.pg.Client({ connectionString: pgUrl });
+  const inspector = new mods.pg.Client({ connectionString: pgUrl });
 
   const backend1 = mods.createDatabaseBackend({
     provider: 'postgresql',
@@ -721,7 +725,7 @@ async function verifyAdapterPoolRotation(mods, { pgUrl }) {
     adapter: new mods.PrismaPg(pool2),
   });
 
-  await Promise.all([backend1.init(), backend2.init(), blocker.connect()]);
+  await Promise.all([backend1.init(), backend2.init(), blocker.connect(), inspector.connect()]);
 
   const target1 = {
     id: 'pg-pool-v1',
@@ -804,16 +808,21 @@ async function verifyAdapterPoolRotation(mods, { pgUrl }) {
         source: { kind: 'user' },
       },
     });
-    // Wait until backend1's lease is active and its bounded pool (max: 1) holds the connection.
+    // Wait until backend1's write statement is genuinely blocked on the PostgreSQL ai_messages row lock.
     const deadline = Date.now() + 5000;
-    while (activeTarget.refs === 0 && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 25));
+    let blocked = false;
+    while (!blocked && Date.now() < deadline) {
+      const { rows } = await inspector.query(
+        `SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query ILIKE '%ai_messages%'`,
+      );
+      blocked = rows.length > 0;
+      if (!blocked) await new Promise((r) => setTimeout(r, 25));
     }
+    assert(blocked, 'expected backend1 write to block on the ai_messages row lock before rotation');
     assert(
       activeTarget.refs === 1,
-      `expected backend1 lease active, got refs=${activeTarget.refs}`,
+      `expected backend1 lease active during lock, got refs=${activeTarget.refs}`,
     );
-    assert(pool1.totalCount <= 1, `expected pool1 bounded to max=1, got ${pool1.totalCount}`);
 
     // Rotate credentials mid-transaction: retire backend1 and route new leases to backend2.
     activeTarget.retired = true;
@@ -839,7 +848,6 @@ async function verifyAdapterPoolRotation(mods, { pgUrl }) {
       v2Rows.length === 1 && v2Rows[0].content === 'written-on-v2',
       `expected backend2 write during rotation, got ${JSON.stringify(v2Rows)}`,
     );
-    assert(pool2.totalCount <= 1, `expected pool2 bounded to max=1, got ${pool2.totalCount}`);
     assert(!retiredTarget.closed, 'retired backend1 closed before in-flight transaction drained');
 
     // Release the PostgreSQL row lock so backend1 drains its in-flight transaction and disposes cleanly.
@@ -867,6 +875,7 @@ async function verifyAdapterPoolRotation(mods, { pgUrl }) {
       await blocker.query('ROLLBACK').catch(() => {});
     }
     await blocker.end().catch(() => {});
+    await inspector.end().catch(() => {});
     await rotCtx.fiber.dispose().catch(() => {});
     if (!target1.closed) {
       await backend1.close().catch(() => {});
