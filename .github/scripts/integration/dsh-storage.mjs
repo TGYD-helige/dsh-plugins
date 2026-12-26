@@ -292,16 +292,18 @@ async function backendOnlyLeg(dbProvider) {
   const pkgUrl = (rel) => new URL(`../../../packages/dsh-storage/${rel}`, import.meta.url);
 
   // 1. Create the tables with the shipped schema variant.
-  run('pnpm', [
-    'dlx',
-    'prisma@7.9.1',
-    'db',
-    'push',
-    '--schema',
-    fileURLToPath(pkgUrl(`prisma/schema.${dbProvider}.prisma`)),
-    '--url',
-    url,
-  ]);
+  const pushSchema = () =>
+    run('pnpm', [
+      'dlx',
+      'prisma@7.9.1',
+      'db',
+      'push',
+      '--schema',
+      fileURLToPath(pkgUrl(`prisma/schema.${dbProvider}.prisma`)),
+      '--url',
+      url,
+    ]);
+  pushSchema();
 
   // 2. Write through the real backend (same code path as production).
   const { DatabaseBackend, createAdapter } = await import(pkgUrl('lib/backends/database.js').href);
@@ -412,6 +414,49 @@ async function backendOnlyLeg(dbProvider) {
   // 3. Read back through the provider's own generated client + adapter.
   const { PrismaClient } = await import(pkgUrl(`lib/generated/${dbProvider}/client.js`).href);
   const prisma = new PrismaClient({ adapter: await createAdapter({ provider: dbProvider, url }) });
+  if (dbProvider === 'mysql' || dbProvider === 'sqlserver') {
+    const publish = (scope, sessionId, expectedRevision = 0) =>
+      backend.commitArchiveRevision({
+        scope,
+        sessionId,
+        expectedRevision,
+        destinationId: 'ci-dest',
+        objectKey: `${scope}/${sessionId}/${expectedRevision + 1}`,
+        relativePath: 'session.v4.jsonl',
+        sha256: 'a'.repeat(64),
+        sizeBytes: 128,
+        coveredSeq: 6,
+        attachments: [],
+        provenance: 'native',
+      });
+    // Default CI collations must fail closed until the archive key upgrade.
+    assert((await publish('Scope', 'Alice')).committed, 'initial manifest missing');
+    const original = await backend.readArchive('Scope', 'Alice');
+    assert(original?.objectKey === 'Scope/Alice/1', 'legacy manifest unreadable');
+    assert(!(await publish('Scope', 'alice')).committed, 'sibling overwrote legacy manifest');
+    await backend.recordArchiveBlocked('Scope', 'alice', 'legacy collision');
+    deepStrictEqual(await backend.readArchive('Scope', 'Alice'), original);
+    assert((await backend.readArchive('Scope', 'alice')) === null, 'sibling read legacy manifest');
+
+    await prisma.$executeRawUnsafe(
+      readFileSync(pkgUrl(`prisma/archive-key.${dbProvider}.sql`), 'utf8'),
+    );
+    pushSchema();
+    deepStrictEqual(await backend.readArchive('Scope', 'Alice'), original);
+    await backend.recordArchiveBlocked('Scope', 'alice', 'first sync blocked');
+    assert((await backend.readArchive('Scope', 'alice'))?.status === 'blocked', 'block missing');
+    assert((await publish('Scope', 'alice')).committed, 'case-only session commit failed');
+    assert((await publish('scope', 'Alice')).committed, 'case-only scope commit failed');
+    assert((await publish('Scope', 'alice', 1)).committed, 'sibling CAS failed');
+    assert(!(await publish('Scope', 'alice', 1)).committed, 'stale sibling CAS won');
+    deepStrictEqual(await backend.readArchive('Scope', 'Alice'), original);
+    assert(
+      (await backend.readArchive('Scope', 'alice'))?.objectKey === 'Scope/alice/2' &&
+        (await backend.readArchive('scope', 'Alice'))?.objectKey === 'scope/Alice/1',
+      'independent manifests unavailable for restore',
+    );
+  }
+
   const messages = await prisma.aiMessage.findMany({ orderBy: { createdAt: 'asc' } });
   const sessions = await prisma.aiChatHistory.findMany();
   for (const m of messages)
@@ -756,11 +801,16 @@ async function backendOnlyLeg(dbProvider) {
     try {
       const plan = planDb
         .prepare(
-          'EXPLAIN QUERY PLAN SELECT history_id FROM ai_messages WHERE session_id = ? AND history_id IS NOT NULL AND deleted_at IS NULL ORDER BY updated_at DESC, id DESC LIMIT 1',
+          `EXPLAIN QUERY PLAN SELECT id, session_id FROM ai_chat_histories h
+           WHERE session_id = ? AND deleted_at IS NULL
+             AND json_type(CASE WHEN json_valid(metadata) THEN metadata END, '$."dsh-storage:archive-in-progress"') = 'true'
+             AND EXISTS (SELECT 1 FROM ai_messages m WHERE m.history_id = h.id AND m.deleted_at IS NULL)
+           LIMIT 1`,
         )
         .all('r1');
       assert(
-        JSON.stringify(plan).includes('idx_archive_recovery'),
+        JSON.stringify(plan).includes('idx_chat_history_session') &&
+          JSON.stringify(plan).includes('idx_history'),
         'SQLite did not use the archive recovery index',
       );
       assert(
@@ -923,8 +973,7 @@ async function backendOnlyLeg(dbProvider) {
       `expected revision-mismatch, got ${JSON.stringify(stalePrune)}`,
     );
 
-    // Winner prunes archived row (ap-old-1) + pre-compaction active row (ap-pre-cmp) = 2 rows.
-    const pruned = await backend.pruneArchivedMessages({
+    const pruneInput = {
       scope: 'ci-scope',
       sessionId: sid,
       expectedRevision: 1,
@@ -932,9 +981,42 @@ async function backendOnlyLeg(dbProvider) {
       pruneActiveBeforeCheckpoint: { compactionId: 'ap-checkpoint', seq: 4 },
       verifiedMessageEvents: verifiedPruneEvents,
       verifiedCompactionCheckpoints: verifiedPruneCheckpoints,
+    };
+    // A newer linked row in a completed history must not hide an interrupted
+    // batch from retention. The active pre-checkpoint row is still needed.
+    const interrupted = await prisma.aiChatHistory.create({
+      data: {
+        sessionId: sid,
+        metadata:
+          dbProvider === 'sqlserver'
+            ? '{"dsh-storage:archive-in-progress":true}'
+            : { 'dsh-storage:archive-in-progress': true },
+      },
     });
+    const attached = await prisma.aiMessage.create({
+      data: {
+        id: 'prune-partial',
+        sessionId: sid,
+        historyId: interrupted.id,
+        type: 'user',
+        content: 'partial',
+        createdAt: t0,
+        updatedAt: t0,
+      },
+    });
+    const paused = await backend.pruneArchivedMessages(pruneInput);
     assert(
-      pruned.prunedCount === 2 && pruned.cleanupWatermark === 6,
+      paused.skippedReason === 'archive-in-progress' && paused.cleanupWatermark == null,
+      'pruning missed interrupted history',
+    );
+    assert((await backend.readMessages(sid, 'ap-pre-cmp')).length === 1, 'pruned pending message');
+    await prisma.aiMessage.delete({ where: { id: attached.id } });
+    await prisma.aiChatHistory.delete({ where: { id: interrupted.id } });
+
+    // Once the obstruction is gone, both eligible rows can be pruned across the two passes.
+    const pruned = await backend.pruneArchivedMessages(pruneInput);
+    assert(
+      paused.prunedCount + pruned.prunedCount === 2 && pruned.cleanupWatermark === 6,
       `expected 2 pruned & watermark 6, got ${JSON.stringify(pruned)}`,
     );
     const remainingIds = (
@@ -2106,7 +2188,22 @@ async function backendOnlyLeg(dbProvider) {
         'batched result missed its canonical row',
       );
 
-      if (dbProvider !== 'sqlserver') {
+      if (dbProvider === 'sqlserver') {
+        // Tool lookup should not fetch or parse unrelated SQL Server text columns.
+        await prisma.aiMessage.update({
+          where: { id: pkOf(sid, 'm') },
+          data: { thoughts: '[bad', tokens: '{bad' },
+        });
+        const [shared] = await legGuard.readToolCallMessages(sid, 'shared');
+        assert(shared?.content === 'current', 'unrelated JSON hid a valid canonical call');
+        // NVARCHAR accepts malformed calls even when metadata is valid.
+        await prisma.aiMessage.update({
+          where: { id: pkOf(sid, 'm') },
+          data: { toolCalls: '[bad' },
+        });
+        const [fallback] = await legGuard.readToolCallMessages(sid, 'late0');
+        assert(fallback?.content === 'old', 'malformed canonical calls hid the valid raw hit');
+      } else {
         const id = 'encoded-metadata';
         await prisma.aiMessage.create({
           data: {
@@ -2131,6 +2228,36 @@ async function backendOnlyLeg(dbProvider) {
         const preserved = await prisma.aiMessage.findUnique({ where: { id } });
         assert(preserved.content === 'preserve', 'overwrote encoded metadata owner');
       }
+
+      // A legacy replay can refresh an older archive after the last batch was attached.
+      const replay = {
+        id: 'legacy-history-replay',
+        sessionId: 'archive-replay',
+        type: 'user',
+        content: 'original',
+        createdAt: tLegacy,
+      };
+      await prisma.aiMessage.create({ data: replay });
+      const completed = await legGuard.archiveSession(replay.sessionId);
+      const interrupted = await prisma.aiChatHistory.create({
+        data: {
+          sessionId: replay.sessionId,
+          metadata: legacyJson({ 'dsh-storage:archive-in-progress': true }),
+        },
+      });
+      await prisma.aiMessage.create({
+        data: { ...replay, id: 'last-batch', historyId: interrupted.id, updatedAt: tLegacy },
+      });
+      await legGuard.upsertMessage({ ...replay, content: 'replayed', historyId: null });
+      const refreshed = await prisma.aiMessage.findUnique({ where: { id: replay.id } });
+      assert(
+        completed && refreshed.historyId === completed && refreshed.content === 'replayed',
+        'legacy replay did not update the completed history',
+      );
+      assert(
+        (await legGuard.archiveSession(replay.sessionId)) === interrupted.id,
+        'replay hid an unfinished archive after its last batch',
+      );
 
       // Older case-insensitive linking could attach a sibling to an interrupted archive.
       const history = await prisma.aiChatHistory.create({

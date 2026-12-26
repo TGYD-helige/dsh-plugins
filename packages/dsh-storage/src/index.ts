@@ -528,7 +528,7 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       }
     }
     if (messageId) {
-      const rows = await backend.readMessages(sessionId, messageId);
+      const rows = await backend.readMessages(sessionId, messageId, 'tool-result');
       // readMessages also returns archived rows for redelivery. Only an
       // active model call can satisfy the same lookup as readToolCallMessages.
       const active = rows.find(

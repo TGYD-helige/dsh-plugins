@@ -53,9 +53,13 @@ export interface StorageBackend {
   init?(): Promise<void>;
   /** Read the stored session row, for seeding the live rollup on resume. */
   readSession?(sessionId: string): Promise<SessionRow | null>;
-  /** Read one persisted logical message, including archived rows for redelivery. */
-  readMessages(sessionId: string, messageId: string): Promise<MessageRow[]>;
-  /** Find the newest active model message containing this exact tool call. */
+  /** Read a logical message. Only tool-result lookup may skip archived or unreadable calls. */
+  readMessages(
+    sessionId: string,
+    messageId: string,
+    purpose?: 'tool-result',
+  ): Promise<MessageRow[]>;
+  /** Find the newest active model message containing this exact tool call. Tool lookups may omit thoughts and tokens. */
   readToolCallMessages(sessionId: string, callId: string): Promise<MessageRow[]>;
   upsertMessage(row: MessageRow): Promise<void>;
   upsertSession(row: SessionRow): Promise<void>;

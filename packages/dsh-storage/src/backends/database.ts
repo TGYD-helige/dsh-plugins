@@ -134,13 +134,14 @@ function isArchivedHistory(metadata: unknown): boolean {
   return metadataOf(metadata)[ARCHIVED_HISTORY_KEY] === true;
 }
 
-function parseToolCalls(value: unknown): { ok: true; calls: any[] } | { ok: false } {
-  if (value == null) return { ok: true, calls: [] };
+// No calls is valid. An unreadable list cannot be trusted for lookup or pruning.
+function parseToolCalls(value: unknown): any[] | undefined {
+  if (value == null) return [];
   try {
     const parsed = typeof value === 'string' ? JSON.parse(value) : value;
-    return Array.isArray(parsed) ? { ok: true, calls: parsed } : { ok: false };
+    return Array.isArray(parsed) ? parsed : undefined;
   } catch {
-    return { ok: false };
+    return undefined;
   }
 }
 
@@ -621,7 +622,12 @@ export class DatabaseBackend implements StorageBackend {
     await this.writeMessage(client, row);
   }
 
-  async readMessages(sessionId: string, messageId: string): Promise<MessageRow[]> {
+  async readMessages(
+    sessionId: string,
+    messageId: string,
+    purpose?: 'tool-result',
+  ): Promise<MessageRow[]> {
+    const filter = purpose === 'tool-result' ? { historyId: null, type: 'model' } : {};
     const hashedId = pk(`message ${sessionId}\0${messageId}`);
     if (this.config.legacyMessageIds) {
       const checkLegacy = this.canMatchLegacyId(messageId) && messageId !== hashedId;
@@ -629,6 +635,7 @@ export class DatabaseBackend implements StorageBackend {
         {
           sessionId,
           deletedAt: null,
+          ...filter,
           id: checkLegacy ? { in: [hashedId, messageId] } : hashedId,
         },
         {
@@ -644,6 +651,7 @@ export class DatabaseBackend implements StorageBackend {
       {
         sessionId,
         deletedAt: null,
+        ...filter,
         id: hashedId,
       },
       { exactSessionId: sessionId },
@@ -708,15 +716,7 @@ export class DatabaseBackend implements StorageBackend {
       const page = await prisma.$queryRawUnsafe(sql, ...params);
       for (const row of page) {
         if (sqlserver && row.session_id !== undefined && row.session_id !== sessionId) continue;
-        let calls = row.tool_calls;
-        if (typeof calls === 'string') {
-          try {
-            calls = JSON.parse(calls);
-          } catch {
-            continue;
-          }
-        }
-        if (Array.isArray(calls) && calls.some((call: any) => call?.id === callId)) {
+        if (parseToolCalls(row.tool_calls)?.some((call) => call?.id === callId)) {
           const matched = await this.readRows(
             {
               sessionId,
@@ -769,9 +769,11 @@ export class DatabaseBackend implements StorageBackend {
       take?: number;
     },
   ): Promise<MessageRow[]> {
+    const toolLookup = where.type === 'model';
     const rows =
       (await this.client().aiMessage.findMany({
         where,
+        ...(toolLookup ? { omit: { thoughts: true, tokens: true } } : {}),
         orderBy: { createdAt: 'asc' },
         take: options?.take ?? 1,
       })) ?? [];
@@ -797,6 +799,11 @@ export class DatabaseBackend implements StorageBackend {
     }
     if (!selected) return [];
     const { row, metadata, id } = selected;
+    // Only a tool lookup may skip corrupt calls. Ordinary replay must fail closed.
+    const toolCalls =
+      toolLookup && typeof row.toolCalls === 'string'
+        ? parseToolCalls(row.toolCalls)
+        : json(row.toolCalls);
     const storedThoughts = json(row.thoughts);
     const thoughts = Array.isArray(storedThoughts)
       ? storedThoughts.map((thought) => {
@@ -823,7 +830,7 @@ export class DatabaseBackend implements StorageBackend {
       thoughts,
       model: row.model,
       tokens: json(row.tokens),
-      toolCalls: json(row.toolCalls),
+      toolCalls,
       agentId: row.agentId,
       metadata,
       createdAt: row.createdAt,
@@ -1458,36 +1465,44 @@ export class DatabaseBackend implements StorageBackend {
   }
 
   private async findInProgressHistoryId(tx: any, sessionId: string): Promise<string | null> {
-    let historyId: string | null = null;
-    if (this.caseInsensitiveSessionCollation) {
-      const sqlserver = this.config.provider === 'sqlserver';
-      const sql = `SELECT ${sqlserver ? 'TOP 1 ' : ''}history_id
-        FROM ai_messages
-        WHERE ${this.exactSessionSqlPredicate()}
-          AND history_id IS NOT NULL AND deleted_at IS NULL
-        ORDER BY updated_at DESC, id DESC${sqlserver ? '' : ' LIMIT 1'}`;
-      const rows = (await tx.$queryRawUnsafe(sql, sessionId, sessionId)) ?? [];
-      historyId = (rows[0]?.history_id as string | undefined) ?? null;
-    } else {
-      const latestLinked = await tx.aiMessage.findFirst({
-        where: { sessionId, historyId: { not: null }, deletedAt: null },
-        orderBy: [{ updatedAt: 'desc' }, { id: 'desc' }],
-        select: { historyId: true },
-      });
-      historyId = (latestLinked?.historyId as string | undefined) ?? null;
-    }
-    if (!historyId) return null;
-    const candidate = await tx.aiChatHistory.findFirst({
-      where: { id: historyId },
-      select: { sessionId: true, metadata: true },
-    });
-    if (metadataOf(candidate?.metadata)[ARCHIVE_IN_PROGRESS] !== true) return null;
-    if (candidate?.sessionId !== undefined && candidate.sessionId !== sessionId) {
+    // Replay can refresh any linked message. The active rollup can also carry
+    // the marker after a retry, so resume only the history with attached rows.
+    const provider = this.config.provider;
+    const sqlserver = provider === 'sqlserver';
+    const marker = {
+      sqlite: `json_type(CASE WHEN json_valid(metadata) THEN metadata END, '$."${ARCHIVE_IN_PROGRESS}"') = 'true'`,
+      postgresql: `metadata::jsonb->'${ARCHIVE_IN_PROGRESS}' = 'true'::jsonb`,
+      mysql: `JSON_TYPE(JSON_EXTRACT(metadata, '$."${ARCHIVE_IN_PROGRESS}"')) = 'BOOLEAN'
+        AND JSON_CONTAINS(metadata, 'true', '$."${ARCHIVE_IN_PROGRESS}"') = 1`,
+      sqlserver: `JSON_VALUE(CASE WHEN ISJSON(metadata) = 1 THEN metadata END,
+        '$."${ARCHIVE_IN_PROGRESS}"') COLLATE Latin1_General_100_BIN2 = N'true'`,
+    }[provider];
+    // On case-insensitive schemas a historic batch could have linked this
+    // session's row to a sibling. Check the exact message owner before resuming.
+    const session = sqlserver ? '@P1' : provider === 'postgresql' ? '$1' : '?';
+    const linkedSession = this.caseInsensitiveSessionCollation
+      ? ` AND ${this.exactSessionSqlPredicate()}`
+      : '';
+    const sql = `SELECT ${sqlserver ? 'TOP 1 metadata, ' : ''}id, session_id FROM ai_chat_histories h
+      WHERE session_id = ${session} AND deleted_at IS NULL AND ${marker}
+        AND EXISTS (SELECT 1 FROM ai_messages m WHERE m.history_id = h.id AND m.deleted_at IS NULL${linkedSession})${sqlserver ? '' : ' LIMIT 1'}`;
+    const params =
+      provider === 'mysql'
+        ? [sessionId, sessionId, sessionId]
+        : sqlserver
+          ? [sessionId, sessionId]
+          : [sessionId];
+    const [candidate] = await tx.$queryRawUnsafe(sql, ...params);
+    if (!candidate) return null;
+    // JSON_VALUE also returns 'true' for a string. Never resume from a non-boolean.
+    if (sqlserver && metadataOf(candidate.metadata)[ARCHIVE_IN_PROGRESS] !== true)
+      throw new Error('dsh-storage: invalid archive marker');
+    const historyId = candidate.id as string;
+    if (candidate.session_id !== sessionId) {
       throw new Error('dsh-storage: in-progress archive history is owned by a different session');
     }
     // Older case-insensitive batches could link another session's messages
     // to this history. Never resume or finalize a mixed archive.
-    const sqlserver = this.config.provider === 'sqlserver';
     const foreign = this.caseInsensitiveSessionCollation
       ? (
           await tx.$queryRawUnsafe(
@@ -1603,8 +1618,8 @@ export class DatabaseBackend implements StorageBackend {
       }
       if (row.type === 'model') {
         const parsedCalls = parseToolCalls(row.toolCalls);
-        if (!parsedCalls.ok) return { kind: 'divergent' };
-        for (const call of parsedCalls.calls) {
+        if (!parsedCalls) return { kind: 'divergent' };
+        for (const call of parsedCalls) {
           if (
             call &&
             typeof call === 'object' &&
