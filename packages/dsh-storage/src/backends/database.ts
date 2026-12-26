@@ -281,9 +281,51 @@ export class DatabaseBackend implements StorageBackend {
     return this.fixedCharPk && expectedId.length < 36 && storedId === expectedId.padEnd(36);
   }
 
+  private matchesLogicalId(storedLogicalId: string | null | undefined, logicalId: string): boolean {
+    return !storedLogicalId || this.matchesPhysicalId(storedLogicalId, logicalId);
+  }
+
   private matchesLogicalIdentity(metadata: unknown, logicalId: string): boolean {
-    const stored = storedLogicalIdOf(metadata);
-    return stored === undefined || this.matchesPhysicalId(stored, logicalId);
+    return this.matchesLogicalId(storedLogicalIdOf(metadata), logicalId);
+  }
+
+  /**
+   * Read only ownership scalars (`id`, `session_id`, `deleted_at`, and scalar `metadata.id`)
+   * without transferring full `metadata` payloads (e.g. large replayState blobs).
+   */
+  private async readMessageOwnership(
+    client: any,
+    ids: readonly string[],
+  ): Promise<
+    Array<{
+      id: string;
+      sessionId: string;
+      deletedAt: Date | null;
+      metaId: string | null;
+    }>
+  > {
+    const provider = this.config.provider;
+    const metaIdExpr =
+      provider === 'postgresql'
+        ? "CASE WHEN jsonb_typeof(metadata::jsonb->'id') = 'string' THEN metadata->>'id' ELSE NULL END"
+        : provider === 'mysql'
+          ? "CASE WHEN JSON_TYPE(JSON_EXTRACT(metadata, '$.id')) = 'STRING' THEN JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.id')) ELSE NULL END"
+          : provider === 'sqlserver'
+            ? "CASE WHEN ISJSON(metadata) = 1 THEN JSON_VALUE(metadata, '$.id') ELSE NULL END"
+            : "CASE WHEN json_valid(metadata) AND json_type(metadata, '$.id') = 'text' THEN json_extract(metadata, '$.id') ELSE NULL END";
+    const placeholders = ids
+      .map((_, i) =>
+        provider === 'postgresql' ? `$${i + 1}` : provider === 'sqlserver' ? `@P${i + 1}` : '?',
+      )
+      .join(', ');
+    const sql = `SELECT id, session_id, deleted_at, ${metaIdExpr} AS meta_id FROM ai_messages WHERE id IN (${placeholders})`;
+    const rows = (await client.$queryRawUnsafe(sql, ...ids)) ?? [];
+    return rows.map((row: any) => ({
+      id: row.id as string,
+      sessionId: row.session_id as string,
+      deletedAt: toDate(row.deleted_at),
+      metaId: typeof row.meta_id === 'string' && row.meta_id.length > 0 ? row.meta_id : null,
+    }));
   }
 
   private decodeLogicalId(metadata: unknown, physicalId: string): string {
@@ -402,25 +444,21 @@ export class DatabaseBackend implements StorageBackend {
     };
   }
 
-  private async writeMessage(client: any, row: MessageRow): Promise<void> {
+  private async writeMessage(client: any, row: MessageRow, inTransaction = false): Promise<void> {
     // NUL-separated: a space-joined pair would be ambiguous ('a b','c' ≡ 'a','b c').
     const hashedId = pk(`message ${row.sessionId}\0${row.id}`);
     const data = this.toDbData(row);
     if (this.config.legacyMessageIds) {
       const checkLegacy = this.canMatchLegacyId(row.id) && row.id !== hashedId;
       const lookupIds = checkLegacy ? [hashedId, row.id] : [hashedId];
-      const existing =
-        (await client.aiMessage.findMany({
-          where: { id: { in: lookupIds } },
-          select: { id: true, sessionId: true, deletedAt: true, metadata: true },
-        })) ?? [];
-      const hashedCandidate = existing.find((candidate: any) =>
-        this.matchesPhysicalId(candidate?.id, hashedId),
+      const existing = await this.readMessageOwnership(client, lookupIds);
+      const hashedCandidate = existing.find((candidate) =>
+        this.matchesPhysicalId(candidate.id, hashedId),
       );
       if (hashedCandidate && hashedCandidate.sessionId !== row.sessionId) {
         throw new Error('dsh-storage: message primary key is owned by a different session');
       }
-      if (hashedCandidate && !this.matchesLogicalIdentity(hashedCandidate.metadata, row.id)) {
+      if (hashedCandidate && !this.matchesLogicalId(hashedCandidate.metaId, row.id)) {
         throw new Error('dsh-storage: message primary key belongs to a different logical message');
       }
       if (hashedCandidate && hashedCandidate.deletedAt == null) {
@@ -429,11 +467,11 @@ export class DatabaseBackend implements StorageBackend {
       }
       if (checkLegacy) {
         const legacy = existing.find(
-          (candidate: any) =>
-            this.matchesPhysicalId(candidate?.id, row.id) &&
+          (candidate) =>
+            this.matchesPhysicalId(candidate.id, row.id) &&
             candidate.sessionId === row.sessionId &&
             candidate.deletedAt == null &&
-            this.matchesLogicalIdentity(candidate.metadata, row.id),
+            this.matchesLogicalId(candidate.metaId, row.id),
         );
         if (legacy) {
           await this.updateOwnedMessage(client, legacy.id, row.sessionId, data, {
@@ -446,25 +484,36 @@ export class DatabaseBackend implements StorageBackend {
         await this.updateOwnedMessage(client, hashedCandidate.id, row.sessionId, data);
         return;
       }
+      // On PostgreSQL inside an interactive transaction, a failed INSERT aborts the
+      // transaction (25P02) unless guarded by a SAVEPOINT before retrying on P2002.
+      const useSavepoint =
+        this.config.provider === 'postgresql' &&
+        inTransaction &&
+        typeof client.$executeRawUnsafe === 'function';
+      if (useSavepoint) {
+        await client.$executeRawUnsafe('SAVEPOINT dsh_msg_create');
+      }
       try {
         await client.aiMessage.create({
           data: { id: hashedId, sessionId: row.sessionId, historyId: row.historyId, ...data },
         });
+        if (useSavepoint) {
+          await client.$executeRawUnsafe('RELEASE SAVEPOINT dsh_msg_create');
+        }
         return;
       } catch (error: any) {
+        if (useSavepoint) {
+          await client.$executeRawUnsafe('ROLLBACK TO SAVEPOINT dsh_msg_create').catch(() => {});
+        }
         if (error?.code !== 'P2002') throw error;
-        const concurrent =
-          (await client.aiMessage.findMany({
-            where: { id: hashedId },
-            select: { id: true, sessionId: true, metadata: true },
-          })) ?? [];
-        const owner = concurrent.find((candidate: any) =>
-          this.matchesPhysicalId(candidate?.id, hashedId),
+        const concurrent = await this.readMessageOwnership(client, [hashedId]);
+        const owner = concurrent.find((candidate) =>
+          this.matchesPhysicalId(candidate.id, hashedId),
         );
         if (!owner || owner.sessionId !== row.sessionId) {
           throw new Error('dsh-storage: message primary key is owned by a different session');
         }
-        if (!this.matchesLogicalIdentity(owner.metadata, row.id)) {
+        if (!this.matchesLogicalId(owner.metaId, row.id)) {
           throw new Error(
             'dsh-storage: message primary key belongs to a different logical message',
           );
@@ -811,7 +860,7 @@ export class DatabaseBackend implements StorageBackend {
 
   async upsertEvent(message: MessageRow | null, session: SessionRow): Promise<void> {
     await this.client().$transaction(async (tx: any) => {
-      if (message) await this.writeMessage(tx, message);
+      if (message) await this.writeMessage(tx, message, true);
       await this.writeSession(tx, session);
     });
   }
