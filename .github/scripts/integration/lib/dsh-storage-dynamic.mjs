@@ -725,8 +725,6 @@ async function verifyAdapterPoolRotation(mods, { pgUrl }) {
     adapter: new mods.PrismaPg(pool2),
   });
 
-  await Promise.all([backend1.init(), backend2.init(), blocker.connect(), inspector.connect()]);
-
   const target1 = {
     id: 'pg-pool-v1',
     backend: backend1,
@@ -748,6 +746,7 @@ async function verifyAdapterPoolRotation(mods, { pgUrl }) {
   let blockerTxOpen = false;
   const rotCtx = new mods.Context();
   try {
+    await Promise.all([backend1.init(), backend2.init(), blocker.connect(), inspector.connect()]);
     // Seed a row on backend1 so we can lock it with an independent PostgreSQL transaction.
     await backend1.upsertMessage({
       id: 'rot-lock-msg',
@@ -937,9 +936,9 @@ export async function runDynamicMultiDbLeg() {
   const sqliteBackend = mods.createDatabaseBackend({ provider: 'sqlite', url: sqliteUrl });
   const mysqlBackend = mods.createDatabaseBackend({ provider: 'mysql', url: mysqlUrl });
   const pgBackend = mods.createDatabaseBackend({ provider: 'postgresql', url: pgUrl });
-  await Promise.all([sqliteBackend.init(), mysqlBackend.init(), pgBackend.init()]);
 
   try {
+    await Promise.all([sqliteBackend.init(), mysqlBackend.init(), pgBackend.init()]);
     await verifyDynamicRouting(mods, { sqliteBackend, mysqlBackend, pgBackend });
     await verifyArchiveToggle(mods, {
       workDir,

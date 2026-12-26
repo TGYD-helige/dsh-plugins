@@ -1762,7 +1762,8 @@ async function backendOnlyLeg(dbProvider) {
         type: 'model',
         content: 'legacy model call',
         toolCalls: legacyJson([{ id: 'legacy-call-1', name: 'read', arguments: '{}' }]),
-        metadata: legacyJson({ id: 'legacy-e2e-m1', seq: 1 }),
+        // Non-string IDs must fall back to the raw key on both read and write.
+        metadata: legacyJson({ id: 123, seq: 1 }),
         createdAt: tLegacy,
       },
     });
@@ -1780,17 +1781,20 @@ async function backendOnlyLeg(dbProvider) {
 
     const leg1 = createDatabaseBackend({ provider: dbProvider, url, legacyMessageIds: true });
     await leg1.init();
-    await leg1.upsertMessage({
-      id: 'hashed-e2e-m2',
-      sessionId: legacySid,
-      historyId: null,
-      type: 'model',
-      content: 'hashed model call',
-      toolCalls: [{ id: 'hashed-call-2', name: 'calc', arguments: '{}' }],
-      metadata: { id: 'hashed-e2e-m2', seq: 2 },
-      createdAt: new Date(1700009001000),
-    });
-    await leg1.close();
+    try {
+      await leg1.upsertMessage({
+        id: 'hashed-e2e-m2',
+        sessionId: legacySid,
+        historyId: null,
+        type: 'model',
+        content: 'hashed model call',
+        toolCalls: [{ id: 'hashed-call-2', name: 'calc', arguments: '{}' }],
+        metadata: { id: 'hashed-e2e-m2', seq: 2 },
+        createdAt: new Date(1700009001000),
+      });
+    } finally {
+      await leg1.close();
+    }
 
     const leg2 = createDatabaseBackend({ provider: dbProvider, url, legacyMessageIds: true });
     await leg2.init();

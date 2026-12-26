@@ -271,22 +271,29 @@ export class DatabaseBackend implements StorageBackend {
   private canMatchLegacyId(messageId: string): boolean {
     return (
       Boolean(this.config.legacyMessageIds) &&
-      (this.config.provider === 'sqlite' || messageId.length <= 36)
+      (this.config.provider === 'sqlite' ||
+        messageId.length <= 36 ||
+        (messageId.length <= 72 && Array.from(messageId).length <= 36))
     );
   }
 
   private matchesPhysicalId(storedId: unknown, expectedId: string): boolean {
     if (typeof storedId !== 'string') return false;
     if (storedId === expectedId) return true;
-    return this.fixedCharPk && expectedId.length < 36 && storedId === expectedId.padEnd(36);
+    return (
+      this.fixedCharPk &&
+      storedId === expectedId + ' '.repeat(Math.max(0, 36 - Array.from(expectedId).length))
+    );
   }
 
-  private matchesLogicalId(storedLogicalId: string | null | undefined, logicalId: string): boolean {
-    return !storedLogicalId || this.matchesPhysicalId(storedLogicalId, logicalId);
-  }
-
-  private matchesLogicalIdentity(metadata: unknown, logicalId: string): boolean {
-    return this.matchesLogicalId(storedLogicalIdOf(metadata), logicalId);
+  // A raw legacy PK can itself equal another message's hash. Only raw keys
+  // may fall back to the physical ID when metadata.id is absent.
+  private matchesRawMessage(
+    id: string,
+    metaId: string | null | undefined,
+    logicalId: string,
+  ): boolean {
+    return this.matchesPhysicalId(id, logicalId) && this.decodeLogicalId(metaId, id) === logicalId;
   }
 
   /**
@@ -302,6 +309,7 @@ export class DatabaseBackend implements StorageBackend {
       sessionId: string;
       deletedAt: Date | null;
       metaId: string | null;
+      invalidMetadata: boolean;
     }>
   > {
     const provider = this.config.provider;
@@ -311,27 +319,35 @@ export class DatabaseBackend implements StorageBackend {
         : provider === 'mysql'
           ? "CASE WHEN JSON_TYPE(JSON_EXTRACT(metadata, '$.id')) = 'STRING' THEN JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.id')) ELSE NULL END"
           : provider === 'sqlserver'
-            ? "CASE WHEN ISJSON(metadata) = 1 THEN JSON_VALUE(metadata, '$.id') ELSE NULL END"
+            ? "(SELECT [value] FROM OPENJSON(CASE WHEN ISJSON(metadata) = 1 THEN metadata ELSE N'{}' END) WHERE [key] = N'id' AND [type] = 1)"
             : "CASE WHEN json_valid(metadata) AND json_type(metadata, '$.id') = 'text' THEN json_extract(metadata, '$.id') ELSE NULL END";
+    const invalidMetadata =
+      provider === 'sqlite'
+        ? 'metadata IS NOT NULL AND NOT json_valid(metadata)'
+        : provider === 'sqlserver'
+          ? 'ISJSON(metadata) = 0'
+          : undefined;
+    const validity = invalidMetadata
+      ? `, CASE WHEN ${invalidMetadata} THEN 1 ELSE 0 END AS invalid_metadata`
+      : '';
     const placeholders = ids
       .map((_, i) =>
         provider === 'postgresql' ? `$${i + 1}` : provider === 'sqlserver' ? `@P${i + 1}` : '?',
       )
       .join(', ');
-    const sql = `SELECT id, session_id, deleted_at, ${metaIdExpr} AS meta_id FROM ai_messages WHERE id IN (${placeholders})`;
+    const sql = `SELECT id, session_id, deleted_at, ${metaIdExpr} AS meta_id${validity} FROM ai_messages WHERE id IN (${placeholders})`;
     const rows = (await client.$queryRawUnsafe(sql, ...ids)) ?? [];
     return rows.map((row: any) => ({
       id: row.id as string,
       sessionId: row.session_id as string,
       deletedAt: toDate(row.deleted_at),
+      invalidMetadata: Number(row.invalid_metadata) === 1,
       metaId: typeof row.meta_id === 'string' && row.meta_id.length > 0 ? row.meta_id : null,
     }));
   }
 
-  private decodeLogicalId(metadata: unknown, physicalId: string): string {
-    const stored = storedLogicalIdOf(metadata);
-    if (stored !== undefined) return stored;
-    return this.fixedCharPk ? physicalId.trimEnd() : physicalId;
+  private decodeLogicalId(stored: string | null | undefined, physicalId: string): string {
+    return stored ?? (this.fixedCharPk ? physicalId.replace(/ +$/, '') : physicalId);
   }
 
   private async updateOwnedMessage(
@@ -444,89 +460,74 @@ export class DatabaseBackend implements StorageBackend {
     };
   }
 
-  private async writeMessage(client: any, row: MessageRow, inTransaction = false): Promise<void> {
-    // NUL-separated: a space-joined pair would be ambiguous ('a b','c' ≡ 'a','b c').
+  private async insertMessage(client: any, data: Record<string, unknown>): Promise<boolean> {
+    // PostgreSQL rejects further commands in a transaction after a unique violation.
+    if (this.config.provider === 'postgresql') {
+      const result = await client.aiMessage.createMany({ data: [data], skipDuplicates: true });
+      return result.count === 1;
+    }
+    try {
+      await client.aiMessage.create({ data, select: { id: true } });
+      return true;
+    } catch (error: any) {
+      if (error?.code !== 'P2002') throw error;
+      return false;
+    }
+  }
+
+  private async writeMessage(client: any, row: MessageRow): Promise<void> {
     const hashedId = pk(`message ${row.sessionId}\0${row.id}`);
     const data = this.toDbData(row);
-    if (this.config.legacyMessageIds) {
-      const checkLegacy = this.canMatchLegacyId(row.id) && row.id !== hashedId;
-      const lookupIds = checkLegacy ? [hashedId, row.id] : [hashedId];
-      const existing = await this.readMessageOwnership(client, lookupIds);
-      const hashedCandidate = existing.find((candidate) =>
-        this.matchesPhysicalId(candidate.id, hashedId),
-      );
-      if (hashedCandidate && hashedCandidate.sessionId !== row.sessionId) {
+    const create = { id: hashedId, sessionId: row.sessionId, historyId: row.historyId, ...data };
+    if (!this.config.legacyMessageIds) {
+      await client.aiMessage.upsert({
+        where: { id: hashedId },
+        create,
+        update: data,
+        select: { id: true },
+      });
+      return;
+    }
+    const checkLegacy = this.canMatchLegacyId(row.id) && row.id !== hashedId;
+    const existing = await this.readMessageOwnership(
+      client,
+      checkLegacy ? [hashedId, row.id] : [hashedId],
+    );
+    const requireValidMetadata = (candidate: (typeof existing)[number]) => {
+      if (candidate.invalidMetadata)
+        throw new Error('dsh-storage: invalid metadata in stored message');
+    };
+    const findOwner = (rows: typeof existing) => {
+      const owner = rows.find((candidate) => this.matchesPhysicalId(candidate.id, hashedId));
+      if (owner && owner.sessionId !== row.sessionId) {
         throw new Error('dsh-storage: message primary key is owned by a different session');
       }
-      if (hashedCandidate && !this.matchesLogicalId(hashedCandidate.metaId, row.id)) {
+      if (owner) requireValidMetadata(owner);
+      if (owner && owner.metaId !== row.id) {
         throw new Error('dsh-storage: message primary key belongs to a different logical message');
       }
-      if (hashedCandidate && hashedCandidate.deletedAt == null) {
-        await this.updateOwnedMessage(client, hashedCandidate.id, row.sessionId, data);
-        return;
-      }
-      if (checkLegacy) {
-        const legacy = existing.find(
-          (candidate) =>
-            this.matchesPhysicalId(candidate.id, row.id) &&
-            candidate.sessionId === row.sessionId &&
-            candidate.deletedAt == null &&
-            this.matchesLogicalId(candidate.metaId, row.id),
-        );
-        if (legacy) {
-          await this.updateOwnedMessage(client, legacy.id, row.sessionId, data, {
-            activeOnly: true,
-          });
-          return;
-        }
-      }
-      if (hashedCandidate) {
-        await this.updateOwnedMessage(client, hashedCandidate.id, row.sessionId, data);
-        return;
-      }
-      // On PostgreSQL inside an interactive transaction, a failed INSERT aborts the
-      // transaction (25P02) unless guarded by a SAVEPOINT before retrying on P2002.
-      const useSavepoint =
-        this.config.provider === 'postgresql' &&
-        inTransaction &&
-        typeof client.$executeRawUnsafe === 'function';
-      if (useSavepoint) {
-        await client.$executeRawUnsafe('SAVEPOINT dsh_msg_create');
-      }
-      try {
-        await client.aiMessage.create({
-          data: { id: hashedId, sessionId: row.sessionId, historyId: row.historyId, ...data },
-        });
-        if (useSavepoint) {
-          await client.$executeRawUnsafe('RELEASE SAVEPOINT dsh_msg_create');
-        }
-        return;
-      } catch (error: any) {
-        if (useSavepoint) {
-          await client.$executeRawUnsafe('ROLLBACK TO SAVEPOINT dsh_msg_create').catch(() => {});
-        }
-        if (error?.code !== 'P2002') throw error;
-        const concurrent = await this.readMessageOwnership(client, [hashedId]);
-        const owner = concurrent.find((candidate) =>
-          this.matchesPhysicalId(candidate.id, hashedId),
-        );
-        if (!owner || owner.sessionId !== row.sessionId) {
-          throw new Error('dsh-storage: message primary key is owned by a different session');
-        }
-        if (!this.matchesLogicalId(owner.metaId, row.id)) {
-          throw new Error(
-            'dsh-storage: message primary key belongs to a different logical message',
-          );
-        }
-        await this.updateOwnedMessage(client, owner.id, row.sessionId, data);
+      return owner;
+    };
+    let owner = findOwner(existing);
+    if (checkLegacy && (!owner || owner.deletedAt != null)) {
+      const legacy = existing.find(
+        (candidate) =>
+          candidate.sessionId === row.sessionId &&
+          candidate.deletedAt == null &&
+          this.matchesRawMessage(candidate.id, candidate.metaId, row.id),
+      );
+      if (legacy) {
+        requireValidMetadata(legacy);
+        await this.updateOwnedMessage(client, legacy.id, row.sessionId, data, { activeOnly: true });
         return;
       }
     }
-    await client.aiMessage.upsert({
-      where: { id: hashedId },
-      create: { id: hashedId, sessionId: row.sessionId, historyId: row.historyId, ...data },
-      update: data,
-    });
+    if (!owner) {
+      if (await this.insertMessage(client, create)) return;
+      owner = findOwner(await this.readMessageOwnership(client, [hashedId]));
+      if (!owner) throw new Error('dsh-storage: cannot verify message primary key after conflict');
+    }
+    await this.updateOwnedMessage(client, owner.id, row.sessionId, data);
   }
 
   async upsertMessage(row: MessageRow): Promise<void> {
@@ -680,10 +681,9 @@ export class DatabaseBackend implements StorageBackend {
     let matched = rows.filter((row: any) => {
       if (exactSessionId && !matchesSessionId(row.sessionId, exactSessionId)) return false;
       if (hashedId && expectedLogicalId) {
-        const physicalMatch =
-          this.matchesPhysicalId(row.id, hashedId) ||
-          (includeLegacyId && this.matchesPhysicalId(row.id, expectedLogicalId));
-        return physicalMatch && this.matchesLogicalIdentity(row.metadata, expectedLogicalId);
+        const stored = storedLogicalIdOf(row.metadata);
+        if (this.matchesPhysicalId(row.id, hashedId)) return stored === expectedLogicalId;
+        return includeLegacyId && this.matchesRawMessage(row.id, stored, expectedLogicalId);
       }
       return true;
     });
@@ -714,7 +714,7 @@ export class DatabaseBackend implements StorageBackend {
           ? [{ content: storedThoughts }]
           : storedThoughts;
       return {
-        id: this.decodeLogicalId(metadata, row.id),
+        id: this.decodeLogicalId(storedLogicalIdOf(metadata), row.id),
         sessionId: row.sessionId,
         historyId: row.historyId,
         type: row.type,
@@ -860,7 +860,7 @@ export class DatabaseBackend implements StorageBackend {
 
   async upsertEvent(message: MessageRow | null, session: SessionRow): Promise<void> {
     await this.client().$transaction(async (tx: any) => {
-      if (message) await this.writeMessage(tx, message, true);
+      if (message) await this.writeMessage(tx, message);
       await this.writeSession(tx, session);
     });
   }
@@ -968,43 +968,30 @@ export class DatabaseBackend implements StorageBackend {
 
     // Keep each write batch short instead of holding one transaction over the
     // entire active segment. The final aggregate is the correctness barrier.
-    let updated = 0;
-    if (this.caseInsensitiveSessionCollation) {
-      const sqlserver = this.config.provider === 'sqlserver';
-      const candidateSql = `SELECT ${sqlserver ? 'TOP 100 ' : ''}id
+    const sqlserver = this.config.provider === 'sqlserver';
+    const candidateSql = this.caseInsensitiveSessionCollation
+      ? `SELECT ${sqlserver ? 'TOP 100 ' : ''}id
         FROM ai_messages
         WHERE ${this.exactSessionSqlPredicate()}
-          AND history_id IS NULL AND deleted_at IS NULL
-        ORDER BY id ASC${sqlserver ? '' : ' LIMIT 100'}`;
-      while (updated < expected) {
-        const candidates = (await client.$queryRawUnsafe(candidateSql, sessionId, sessionId)) ?? [];
-        if (candidates.length === 0) break;
-        const batch = await client.aiMessage.updateMany({
-          where: {
-            id: { in: candidates.map((row: any) => row.id) },
-            historyId: null,
-            deletedAt: null,
-          },
-          data: { historyId },
-        });
-        if (batch.count === 0) break;
-        updated += batch.count;
-      }
-    } else {
-      while (updated < expected) {
-        const candidates = await client.aiMessage.findMany({
-          where: { sessionId, historyId: null, deletedAt: null },
-          select: { id: true },
-          take: 100,
-        });
-        if (candidates.length === 0) break;
-        const batch = await client.aiMessage.updateMany({
-          where: { id: { in: candidates.map((row: any) => row.id) } },
-          data: { historyId },
-        });
-        if (batch.count === 0) break;
-        updated += batch.count;
-      }
+          AND history_id IS NULL AND deleted_at IS NULL${sqlserver ? '' : ' LIMIT 100'}`
+      : null;
+    const active = { historyId: null, deletedAt: null };
+    let updated = 0;
+    while (updated < expected) {
+      const candidates = candidateSql
+        ? await client.$queryRawUnsafe(candidateSql, sessionId, sessionId)
+        : await client.aiMessage.findMany({
+            where: { sessionId, ...active },
+            select: { id: true },
+            take: 100,
+          });
+      if (!candidates.length) break;
+      const batch = await client.aiMessage.updateMany({
+        where: { id: { in: candidates.map((row: any) => row.id) }, ...active },
+        data: { historyId },
+      });
+      if (!batch.count) break;
+      updated += batch.count;
     }
     if (updated !== expected) throw new Error('active messages changed during archive');
 
@@ -1161,112 +1148,51 @@ export class DatabaseBackend implements StorageBackend {
       blockedReason: null,
     };
 
-    if (this.caseInsensitiveSessionCollation) {
-      const existing = await client.dshSessionArchive.findUnique({
-        where: { scope_sessionId: { scope: input.scope, sessionId: input.sessionId } },
-        select: { id: true, scope: true, sessionId: true },
-      });
-      if (existing) {
-        if (existing.scope !== input.scope || existing.sessionId !== input.sessionId) {
-          return { committed: false, reason: 'conflict' };
-        }
-        const updated = await client.dshSessionArchive.updateMany({
-          where: { id: existing.id, revision: input.expectedRevision },
-          data,
-        });
-        return updated.count === 1
-          ? { committed: true, revision: nextRevision }
-          : { committed: false, reason: 'conflict' };
-      }
-      if (input.expectedRevision !== 0) {
-        return { committed: false, reason: 'conflict' };
-      }
-      try {
-        await client.dshSessionArchive.create({
-          data: { scope: input.scope, sessionId: input.sessionId, ...data },
-        });
-        return { committed: true, revision: nextRevision };
-      } catch (error: any) {
-        if (error?.code === 'P2002') {
-          return { committed: false, reason: 'conflict' };
-        }
-        throw error;
-      }
+    const key = { scope: input.scope, sessionId: input.sessionId };
+    const result = await this.updateOwnedArchive(client, key, data, input.expectedRevision);
+    if (result === 'updated') return { committed: true, revision: nextRevision };
+    if (result === 'conflict' || input.expectedRevision !== 0)
+      return { committed: false, reason: 'conflict' };
+    try {
+      await client.dshSessionArchive.create({ data: { ...key, ...data } });
+      return { committed: true, revision: nextRevision };
+    } catch (error: any) {
+      if (error?.code === 'P2002') return { committed: false, reason: 'conflict' };
+      throw error;
     }
-
-    if (input.expectedRevision === 0) {
-      // Promote an existing revision=0 blocked placeholder row if one was recorded earlier.
-      const promoted = await client.dshSessionArchive.updateMany({
-        where: { scope: input.scope, sessionId: input.sessionId, revision: 0 },
-        data,
-      });
-      if (promoted.count === 1) {
-        return { committed: true, revision: nextRevision };
-      }
-      try {
-        await client.dshSessionArchive.create({
-          data: {
-            scope: input.scope,
-            sessionId: input.sessionId,
-            ...data,
-          },
-        });
-        return { committed: true, revision: nextRevision };
-      } catch (error: any) {
-        if (error?.code === 'P2002') {
-          return { committed: false, reason: 'conflict' };
-        }
-        throw error;
-      }
-    }
-
-    const updated = await client.dshSessionArchive.updateMany({
-      where: {
-        scope: input.scope,
-        sessionId: input.sessionId,
-        revision: input.expectedRevision,
-      },
-      data,
-    });
-    return updated.count === 1
-      ? { committed: true, revision: nextRevision }
-      : { committed: false, reason: 'conflict' };
   }
 
-  private async updateArchiveBlockedIfOwned(
+  private async updateOwnedArchive(
     client: any,
-    scope: string,
-    sessionId: string,
-    reason: string,
-  ): Promise<'updated' | 'foreign-owner' | 'missing'> {
-    if (!this.caseInsensitiveSessionCollation) {
-      // Preserve any existing committed status & object pointers; only record the blocked reason.
-      const updated = await client.dshSessionArchive.updateMany({
-        where: { scope, sessionId },
-        data: { blockedReason: reason },
+    key: { scope: string; sessionId: string },
+    data: Record<string, unknown>,
+    revision?: number,
+  ): Promise<'updated' | 'conflict' | 'missing'> {
+    let where: typeof key | { id: string } = key;
+    if (this.caseInsensitiveSessionCollation) {
+      const existing = await client.dshSessionArchive.findUnique({
+        where: { scope_sessionId: key },
+        select: { id: true, scope: true, sessionId: true },
       });
-      return updated.count > 0 ? 'updated' : 'missing';
+      if (!existing) return 'missing';
+      if (existing.scope !== key.scope || existing.sessionId !== key.sessionId) return 'conflict';
+      where = { id: existing.id };
     }
-    const existing = await client.dshSessionArchive.findUnique({
-      where: { scope_sessionId: { scope, sessionId } },
-      select: { id: true, scope: true, sessionId: true },
+    const updated = await client.dshSessionArchive.updateMany({
+      where: revision === undefined ? where : { ...where, revision },
+      data,
     });
-    if (!existing) return 'missing';
-    if (existing.scope !== scope || existing.sessionId !== sessionId) return 'foreign-owner';
-    await client.dshSessionArchive.updateMany({
-      where: { id: existing.id },
-      data: { blockedReason: reason },
-    });
-    return 'updated';
+    if (updated.count === 1) return 'updated';
+    return this.caseInsensitiveSessionCollation ? 'conflict' : 'missing';
   }
 
   async recordArchiveBlocked(scope: string, sessionId: string, reason: string): Promise<void> {
     const client = this.client();
-    if ((await this.updateArchiveBlockedIfOwned(client, scope, sessionId, reason)) !== 'missing') {
-      return;
-    }
+    const key = { scope, sessionId };
+    const data = { blockedReason: reason };
+    if ((await this.updateOwnedArchive(client, key, data)) !== 'missing') return;
 
-    // First-sync block before any committed revision exists: persist a revision=0 blocked record.
+    // First-sync block before any committed revision exists.
     try {
       await client.dshSessionArchive.create({
         data: {
@@ -1286,7 +1212,7 @@ export class DatabaseBackend implements StorageBackend {
       });
     } catch (error: any) {
       if (error?.code === 'P2002') {
-        await this.updateArchiveBlockedIfOwned(client, scope, sessionId, reason);
+        await this.updateOwnedArchive(client, key, data);
         return;
       }
       throw error;
@@ -1360,20 +1286,27 @@ export class DatabaseBackend implements StorageBackend {
     // Confirm exact (compactionId, seq) checkpoint durability in SQL before pruning active rows.
     let hasVerifiedCheckpoint = false;
     if (cp !== null) {
-      const checkpoints =
-        (await client.aiMessage.findMany({
-          where: {
-            sessionId: input.sessionId,
-            historyId: null,
-            deletedAt: null,
-            type: 'utility_compressor',
-          },
-          select: { id: true, sessionId: true, metadata: true },
-        })) ?? [];
+      const checkpoints = this.caseInsensitiveSessionCollation
+        ? await client.$queryRawUnsafe(
+            `SELECT id, session_id AS sessionId, metadata FROM ai_messages
+           WHERE ${this.exactSessionSqlPredicate()} AND history_id IS NULL
+             AND deleted_at IS NULL AND type = 'utility_compressor'`,
+            input.sessionId,
+            input.sessionId,
+          )
+        : ((await client.aiMessage.findMany({
+            where: {
+              sessionId: input.sessionId,
+              historyId: null,
+              deletedAt: null,
+              type: 'utility_compressor',
+            },
+            select: { id: true, sessionId: true, metadata: true },
+          })) ?? []);
       hasVerifiedCheckpoint = checkpoints.some((row: any) => {
         if (!matchesSessionId(row.sessionId, input.sessionId)) return false;
         const meta = metadataOf(row.metadata);
-        const cpId = typeof meta.id === 'string' && meta.id ? meta.id : row.id;
+        const cpId = this.decodeLogicalId(storedLogicalIdOf(meta), row.id);
         return cpId === cp.compactionId && meta.seq === cp.seq;
       });
     }
@@ -1443,6 +1376,42 @@ export class DatabaseBackend implements StorageBackend {
     return historyId;
   }
 
+  private readPrunePage(client: any, sessionId: string, batchSize: number, cursorId?: string) {
+    if (!this.caseInsensitiveSessionCollation) {
+      return client.aiMessage.findMany({
+        where: {
+          sessionId,
+          deletedAt: null,
+          ...(cursorId ? { id: { gt: cursorId } } : {}),
+        },
+        select: {
+          id: true,
+          sessionId: true,
+          historyId: true,
+          type: true,
+          metadata: true,
+          toolCalls: true,
+          updatedAt: true,
+        },
+        orderBy: { id: 'asc' },
+        take: batchSize,
+      });
+    }
+    const sqlserver = this.config.provider === 'sqlserver';
+    if (!Number.isSafeInteger(batchSize) || batchSize < 1)
+      throw new RangeError('Invalid prune batch size');
+    const cursor = cursorId === undefined ? '' : `AND id > ${sqlserver ? '@P3' : '?'}`;
+    return client.$queryRawUnsafe(
+      `SELECT ${sqlserver ? `TOP ${batchSize} ` : ''}id, session_id AS sessionId, history_id AS historyId,
+        type, metadata, tool_calls AS toolCalls, updated_at AS updatedAt
+       FROM ai_messages WHERE ${this.exactSessionSqlPredicate()} AND deleted_at IS NULL ${cursor}
+       ORDER BY id ASC${sqlserver ? '' : ` LIMIT ${batchSize}`}`,
+      sessionId,
+      sessionId,
+      ...(cursorId === undefined ? [] : [cursorId]),
+    );
+  }
+
   private async forEachMessagePage(
     client: any,
     sessionId: string,
@@ -1451,25 +1420,7 @@ export class DatabaseBackend implements StorageBackend {
   ): Promise<void> {
     let cursorId: string | undefined;
     while (true) {
-      const page =
-        (await client.aiMessage.findMany({
-          where: {
-            sessionId,
-            deletedAt: null,
-            ...(cursorId ? { id: { gt: cursorId } } : {}),
-          },
-          select: {
-            id: true,
-            sessionId: true,
-            historyId: true,
-            type: true,
-            metadata: true,
-            toolCalls: true,
-            updatedAt: true,
-          },
-          orderBy: { id: 'asc' },
-          take: batchSize,
-        })) ?? [];
+      const page = (await this.readPrunePage(client, sessionId, batchSize, cursorId)) ?? [];
       if (page.length === 0) break;
       cursorId = page.at(-1).id as string;
       const exactPage = page.filter((row: any) => matchesSessionId(row.sessionId, sessionId));
@@ -1507,13 +1458,12 @@ export class DatabaseBackend implements StorageBackend {
       }
     }
 
+    const logicalId = this.decodeLogicalId(storedLogicalIdOf(meta), row.id);
     if (row.type === 'utility_compressor') {
-      const cpId = typeof meta.id === 'string' && meta.id ? meta.id : row.id;
-      if (ctx.verifiedCheckpoints.get(cpId) !== seq) {
+      if (ctx.verifiedCheckpoints.get(logicalId) !== seq) {
         return { kind: 'divergent' };
       }
     } else {
-      const logicalId = typeof meta.id === 'string' && meta.id ? meta.id : row.id;
       if (ctx.verifiedById.get(logicalId) !== seq) {
         return { kind: 'divergent' };
       }
@@ -1547,7 +1497,7 @@ export class DatabaseBackend implements StorageBackend {
         id: row.id as string,
         historyId: (row.historyId as string | null) ?? null,
         type: String(row.type ?? ''),
-        updatedAt: row.updatedAt instanceof Date ? row.updatedAt : null,
+        updatedAt: toDate(row.updatedAt),
       },
     };
   }
@@ -1681,12 +1631,13 @@ export class DatabaseBackend implements StorageBackend {
             if (!markedHistories.has(hid) && !inProgressHistories.has(hid)) {
               const hist = await tx.aiChatHistory.findFirst({
                 where: { id: hid },
-                select: { id: true, metadata: true },
+                select: { id: true, sessionId: true, metadata: true },
               });
-              if (hist && metadataOf(hist.metadata)[ARCHIVE_IN_PROGRESS] === true) {
+              if (!hist || hist.sessionId !== ctx.sessionId) throw new PruneRollbackError();
+              if (metadataOf(hist.metadata)[ARCHIVE_IN_PROGRESS] === true) {
                 inProgressHistories.add(hid);
               } else {
-                if (hist && !isArchivedHistory(hist.metadata)) {
+                if (!isArchivedHistory(hist.metadata)) {
                   await tx.aiChatHistory.update({
                     where: { id: hist.id },
                     data: {
@@ -1809,7 +1760,10 @@ export class DatabaseBackend implements StorageBackend {
           }
           prunedCount += batchResult.count;
           if (batchResult.skippedInProgress) skippedInProgress = true;
-          if (batchResult.concurrentMutation) concurrentMutation = true;
+          if (batchResult.concurrentMutation) {
+            concurrentMutation = true;
+            return false;
+          }
         }
         return true;
       });
