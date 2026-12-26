@@ -892,36 +892,40 @@ describe('dsh-storage dynamic database resolution', () => {
     ctx.emit('session/event', s1 as any, userEvent('before-rotation', 'm1') as any);
     await inFlightStarted;
 
-    // Rotate credentials AND start a concurrent second-scope write while s1 holds the sole budget slot.
-    activeTarget.retired = true;
-    const retiredRef = activeTarget;
-    activeTarget = nextTarget;
-    ctx.emit('session/event', s2 as any, userEvent('after-rotation', 'm2') as any);
-    await Promise.resolve();
-    await Promise.resolve();
+    try {
+      // Rotate credentials AND start a concurrent second-scope write while s1 holds the sole budget slot.
+      activeTarget.retired = true;
+      const retiredRef = activeTarget;
+      activeTarget = nextTarget;
+      ctx.emit('session/event', s2 as any, userEvent('after-rotation', 'm2') as any);
+      await Promise.resolve();
+      await Promise.resolve();
 
-    // s2 is queued waiting on the connection budget; retired backend stays open until s1 finishes.
-    expect(waitedCount).toBeGreaterThanOrEqual(1);
-    expect(retiredRef.closed).toBe(false);
-    expect(backendOld.close).not.toHaveBeenCalled();
+      // s2 is queued waiting on the connection budget; retired backend stays open until s1 finishes.
+      expect(waitedCount).toBeGreaterThanOrEqual(1);
+      expect(retiredRef.closed).toBe(false);
+      expect(backendOld.close).not.toHaveBeenCalled();
 
-    // Release s1's transaction and flush both: old backend closes after s1 releases, s2 lands on cred-v2.
-    releaseInFlight();
-    await Promise.all([
-      ctx.parallel('session/flush', s1 as any),
-      ctx.parallel('session/flush', s2 as any),
-    ]);
-    expect(retiredRef.closed).toBe(true);
-    expect(backendOld.close).toHaveBeenCalledTimes(1);
-    expect(backendOld.messages.has('s-1\0m1')).toBe(true);
-    expect(backendNew.messages.has('s-2\0m2')).toBe(true);
-    expect(peakLeases).toBe(maxConcurrentLeases);
+      // Release s1's transaction and flush both: old backend closes after s1 releases, s2 lands on cred-v2.
+      releaseInFlight();
+      await Promise.all([
+        ctx.parallel('session/flush', s1 as any),
+        ctx.parallel('session/flush', s2 as any),
+      ]);
+      expect(retiredRef.closed).toBe(true);
+      expect(backendOld.close).toHaveBeenCalledTimes(1);
+      expect(backendOld.messages.has('s-1\0m1')).toBe(true);
+      expect(backendNew.messages.has('s-2\0m2')).toBe(true);
+      expect(peakLeases).toBe(maxConcurrentLeases);
 
-    // Dispose drains cleanly without calling close() on host-owned backendNew.
-    await ctx.fiber.dispose();
-    expect(activeLeases).toBe(0);
-    expect(backendNew.close).not.toHaveBeenCalled();
-    await backendNew.close();
-    expect(backendNew.close).toHaveBeenCalledTimes(1);
+      // Dispose drains cleanly without calling close() on host-owned backendNew.
+      await ctx.fiber.dispose();
+      expect(activeLeases).toBe(0);
+      expect(backendNew.close).not.toHaveBeenCalled();
+      await backendNew.close();
+      expect(backendNew.close).toHaveBeenCalledTimes(1);
+    } finally {
+      releaseInFlight();
+    }
   });
 });

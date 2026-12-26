@@ -8,11 +8,12 @@
  *      and S3 archive (PostgreSQL + RustFS), with pruning off -> on + cold restore.
  */
 
-import { ok as assert, deepStrictEqual } from 'node:assert/strict';
-import { mkdirSync, rmSync } from 'node:fs';
+import { ok as assert, deepStrictEqual, rejects } from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { run } from './ci-shared.mjs';
@@ -32,7 +33,8 @@ function pushSchema(provider, url) {
   ]);
 }
 
-async function loadModules() {
+async function loadModules(workDir) {
+  const pkgDir = fileURLToPath(pkgUrl('.'));
   const pkgRequire = createRequire(pkgUrl('package.json'));
   const importFromPkg = (spec) => import(pathToFileURL(pkgRequire.resolve(spec)).href);
   const { CreateBucketCommand, HeadObjectCommand, ListObjectsV2Command, S3Client } =
@@ -45,7 +47,49 @@ async function loadModules() {
   ).default;
   const jsonl = await importFromPkg('@deepseek-ai/dsh-session-persistence-jsonl');
   const { Session } = await importFromPkg('@deepseek-ai/dsh-session-store');
-  const { apply, createDatabaseBackend } = await import(pkgUrl('lib/index.js').href);
+  const adapterPgPath = pkgRequire.resolve('@prisma/adapter-pg');
+  const { PrismaPg } = await import(pathToFileURL(adapterPgPath).href);
+  const pgMod = await import(pathToFileURL(createRequire(adapterPgPath).resolve('pg')).href);
+  const pg = pgMod.default ?? pgMod;
+
+  // Install the packed tarball into an isolated consumer directory and load @amaster.ai/dsh-storage
+  // through its published package.json#exports (no direct checkout lib/ imports).
+  const consumerDir = join(workDir, 'packed-consumer');
+  const installedPkgDir = join(consumerDir, 'node_modules', '@amaster.ai', 'dsh-storage');
+  mkdirSync(installedPkgDir, { recursive: true });
+  let tarballPath = process.env.DSH_PKG_TARBALL ? resolve(process.env.DSH_PKG_TARBALL) : '';
+  if (!tarballPath) {
+    const out = execFileSync('pnpm', ['--dir', pkgDir, 'pack', '--pack-destination', consumerDir], {
+      encoding: 'utf8',
+    });
+    tarballPath = out.trim().split('\n').at(-1).trim();
+  }
+  run('tar', ['-xzf', tarballPath, '-C', installedPkgDir, '--strip-components=1']);
+  writeFileSync(
+    join(consumerDir, 'package.json'),
+    JSON.stringify({ name: 'dsh-storage-packed-consumer', private: true, type: 'module' }),
+  );
+  for (const scope of ['@deepseek-ai', '@prisma']) {
+    symlinkSync(join(pkgDir, 'node_modules', scope), join(consumerDir, 'node_modules', scope));
+  }
+  const consumerRequire = createRequire(join(consumerDir, 'package.json'));
+  let blockedPrivateImport = false;
+  try {
+    consumerRequire.resolve('@amaster.ai/dsh-storage/lib/backends/database.js');
+  } catch (error) {
+    blockedPrivateImport = error?.code === 'ERR_PACKAGE_PATH_NOT_EXPORTED';
+  }
+  assert(
+    blockedPrivateImport,
+    'expected private subpath @amaster.ai/dsh-storage/lib/backends/database.js to fail with ERR_PACKAGE_PATH_NOT_EXPORTED',
+  );
+  const publicEntry = consumerRequire.resolve('@amaster.ai/dsh-storage');
+  const { apply, createDatabaseBackend } = await import(pathToFileURL(publicEntry).href);
+  assert(
+    typeof createDatabaseBackend === 'function',
+    'packed @amaster.ai/dsh-storage root must export createDatabaseBackend',
+  );
+
   return {
     CreateBucketCommand,
     HeadObjectCommand,
@@ -57,6 +101,8 @@ async function loadModules() {
     PersistedSessionDataService,
     jsonl,
     Session,
+    PrismaPg,
+    pg,
     apply,
     createDatabaseBackend,
   };
@@ -661,6 +707,178 @@ async function verifyCompactionTransitions(
   );
 }
 
+async function verifyAdapterPoolRotation(mods, { pgUrl }) {
+  const pool1 = new mods.pg.Pool({ connectionString: pgUrl, max: 1 });
+  const pool2 = new mods.pg.Pool({ connectionString: pgUrl, max: 1 });
+  const blocker = new mods.pg.Client({ connectionString: pgUrl });
+
+  const backend1 = mods.createDatabaseBackend({
+    provider: 'postgresql',
+    adapter: new mods.PrismaPg(pool1),
+  });
+  const backend2 = mods.createDatabaseBackend({
+    provider: 'postgresql',
+    adapter: new mods.PrismaPg(pool2),
+  });
+
+  await Promise.all([backend1.init(), backend2.init(), blocker.connect()]);
+
+  const target1 = {
+    id: 'pg-pool-v1',
+    backend: backend1,
+    pool: pool1,
+    refs: 0,
+    retired: false,
+    closed: false,
+  };
+  const target2 = {
+    id: 'pg-pool-v2',
+    backend: backend2,
+    pool: pool2,
+    refs: 0,
+    retired: false,
+    closed: false,
+  };
+  let activeTarget = target1;
+
+  let blockerTxOpen = false;
+  const rotCtx = new mods.Context();
+  try {
+    // Seed a row on backend1 so we can lock it with an independent PostgreSQL transaction.
+    await backend1.upsertMessage({
+      id: 'rot-lock-msg',
+      sessionId: 'sess-rot-1',
+      historyId: null,
+      type: 'user',
+      content: 'initial',
+      metadata: { id: 'rot-lock-msg', seq: 1 },
+      createdAt: new Date(1700010000000),
+    });
+
+    rotCtx.provide('dshStorageResolver', {
+      leaseBackend: async () => {
+        const target = activeTarget;
+        target.refs += 1;
+        let released = false;
+        return {
+          backend: target.backend,
+          targetId: target.id,
+          release: async () => {
+            if (released) return;
+            released = true;
+            target.refs -= 1;
+            if (target.retired && target.refs === 0 && !target.closed) {
+              target.closed = true;
+              await target.backend.close();
+              await target.pool.end();
+            }
+          },
+        };
+      },
+    });
+    mods.apply(rotCtx, {
+      enabled: true,
+      database: { enabled: false, provider: 'postgresql', url: '' },
+      archive: { enabled: false },
+    });
+    const service = rotCtx.get('dshStorage');
+    const sess1 = { id: 'sess-rot-1' };
+    const sess2 = { id: 'sess-rot-2' };
+    service.bindSession(sess1, 'rot-scope-1');
+    service.bindSession(sess2, 'rot-scope-2');
+
+    // Hold a real row-level lock so backend1's upsertEvent transaction stays genuinely in flight.
+    await blocker.query('BEGIN');
+    blockerTxOpen = true;
+    await blocker.query(`SELECT id FROM ai_messages WHERE session_id = 'sess-rot-1' FOR UPDATE`);
+
+    // Start sess1 write on backend1 (blocks on the PostgreSQL row lock).
+    await rotCtx.events.parallel('session/event', sess1, {
+      type: 'user/message',
+      seq: 2,
+      time: 1700010001000,
+      data: {
+        id: 'rot-lock-msg',
+        role: 'user',
+        content: [{ type: 'text', text: 'updated-after-lock' }],
+        source: { kind: 'user' },
+      },
+    });
+    // Wait until backend1's lease is active and its bounded pool (max: 1) holds the connection.
+    const deadline = Date.now() + 5000;
+    while (activeTarget.refs === 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert(
+      activeTarget.refs === 1,
+      `expected backend1 lease active, got refs=${activeTarget.refs}`,
+    );
+    assert(pool1.totalCount <= 1, `expected pool1 bounded to max=1, got ${pool1.totalCount}`);
+
+    // Rotate credentials mid-transaction: retire backend1 and route new leases to backend2.
+    activeTarget.retired = true;
+    const retiredTarget = activeTarget;
+    activeTarget = target2;
+    assert(!retiredTarget.closed, 'retired backend1 must stay open while transaction is in flight');
+
+    // New scope immediately uses rotated backend2 while backend1 is still blocked in flight.
+    await rotCtx.events.parallel('session/event', sess2, {
+      type: 'user/message',
+      seq: 1,
+      time: 1700010002000,
+      data: {
+        id: 'rot-new-msg',
+        role: 'user',
+        content: [{ type: 'text', text: 'written-on-v2' }],
+        source: { kind: 'user' },
+      },
+    });
+    await rotCtx.events.parallel('session/flush', sess2);
+    const v2Rows = await backend2.readMessages('sess-rot-2', 'rot-new-msg');
+    assert(
+      v2Rows.length === 1 && v2Rows[0].content === 'written-on-v2',
+      `expected backend2 write during rotation, got ${JSON.stringify(v2Rows)}`,
+    );
+    assert(pool2.totalCount <= 1, `expected pool2 bounded to max=1, got ${pool2.totalCount}`);
+    assert(!retiredTarget.closed, 'retired backend1 closed before in-flight transaction drained');
+
+    // Release the PostgreSQL row lock so backend1 drains its in-flight transaction and disposes cleanly.
+    await blocker.query('COMMIT');
+    blockerTxOpen = false;
+    await rotCtx.events.parallel('session/flush', sess1);
+    assert(retiredTarget.closed, 'expected retired backend1 to close once in-flight lease drained');
+
+    const v1Rows = await backend2.readMessages('sess-rot-1', 'rot-lock-msg');
+    assert(
+      v1Rows.length === 1 && v1Rows[0].content === 'updated-after-lock',
+      `expected in-flight backend1 transaction to commit, got ${JSON.stringify(v1Rows)}`,
+    );
+
+    await rotCtx.fiber.dispose();
+    // Ensure backend2 remains usable after plugin dispose (host owns close()).
+    const postDispose = await backend2.readMessages('sess-rot-2', 'rot-new-msg');
+    assert(postDispose.length === 1, 'expected host-owned backend2 to remain open after dispose');
+    await rejects(() => backend1.readMessages('sess-rot-1', 'rot-lock-msg'), /not initialized/i);
+    console.log(
+      'Scenario 4 passed: injected PrismaPg bounded pool (max=1) + mid-transaction rotation',
+    );
+  } finally {
+    if (blockerTxOpen) {
+      await blocker.query('ROLLBACK').catch(() => {});
+    }
+    await blocker.end().catch(() => {});
+    await rotCtx.fiber.dispose().catch(() => {});
+    if (!target1.closed) {
+      await backend1.close().catch(() => {});
+      await pool1.end().catch(() => {});
+    }
+    if (!target2.closed) {
+      await backend2.close().catch(() => {});
+      await pool2.end().catch(() => {});
+    }
+  }
+}
+
 export async function runDynamicMultiDbLeg() {
   const sqliteUrl = process.env.DSH_DB_URL;
   const mysqlUrl = process.env.DSH_MYSQL_URL;
@@ -692,7 +910,7 @@ export async function runDynamicMultiDbLeg() {
   pushSchema('mysql', mysqlUrl);
   pushSchema('postgresql', pgUrl);
 
-  const mods = await loadModules();
+  const mods = await loadModules(workDir);
   const s3 = new mods.S3Client({
     endpoint: s3Endpoint,
     region: 'us-east-1',
@@ -730,6 +948,7 @@ export async function runDynamicMultiDbLeg() {
       s3Bucket,
       s3Config,
     });
+    await verifyAdapterPoolRotation(mods, { pgUrl });
   } finally {
     s3.destroy();
     await Promise.all([sqliteBackend.close(), mysqlBackend.close(), pgBackend.close()]);

@@ -269,6 +269,35 @@ export class DatabaseBackend implements StorageBackend {
     return this.fixedCharPk && expectedId.length < 36 && storedId === expectedId.padEnd(36);
   }
 
+  private isLegacyCandidateForMessage(
+    row: { id?: unknown; metadata?: unknown },
+    messageId: string,
+  ): boolean {
+    if (!this.matchesPhysicalId(row.id, messageId)) return false;
+    const metaId = metadataOf(row.metadata).id;
+    return typeof metaId !== 'string' || metaId.length === 0 || metaId === messageId;
+  }
+
+  private async updateOwnedMessage(
+    client: any,
+    physicalId: string,
+    sessionId: string,
+    data: Record<string, unknown>,
+    options?: { activeOnly?: boolean },
+  ): Promise<void> {
+    const res = await client.aiMessage.updateMany({
+      where: {
+        id: physicalId,
+        sessionId,
+        ...(options?.activeOnly ? { deletedAt: null } : {}),
+      },
+      data,
+    });
+    if (res?.count !== 1) {
+      throw new Error('dsh-storage: message primary key is owned by a different session');
+    }
+  }
+
   private cacheActiveRollupId(sessionId: string, id: string): void {
     this.activeRollupIds.delete(sessionId);
     this.activeRollupIds.set(sessionId, id);
@@ -307,20 +336,20 @@ export class DatabaseBackend implements StorageBackend {
         if (ownsAdapter) {
           await new PrismaClient({ adapter }).$disconnect?.().catch(() => {});
         }
-        return;
+        throw new Error('dsh-storage database initialization canceled by close');
       }
       const prisma = new PrismaClient({ adapter });
       try {
         await prisma.$connect();
-        if (this.closeToken !== token) {
-          await prisma.$disconnect?.().catch(() => {});
-          return;
-        }
-        this.prisma = prisma;
       } catch (error) {
         await prisma.$disconnect?.().catch(() => {});
         throw error;
       }
+      if (this.closeToken !== token) {
+        await prisma.$disconnect?.().catch(() => {});
+        throw new Error('dsh-storage database initialization canceled by close');
+      }
+      this.prisma = prisma;
     })();
     this.initPromise = attempt;
     try {
@@ -362,28 +391,62 @@ export class DatabaseBackend implements StorageBackend {
     // NUL-separated: a space-joined pair would be ambiguous ('a b','c' ≡ 'a','b c').
     const hashedId = pk(`message ${row.sessionId}\0${row.id}`);
     const data = this.toDbData(row);
-    if (this.canMatchLegacyId(row.id) && row.id !== hashedId) {
+    if (this.config.legacyMessageIds) {
+      const checkLegacy = this.canMatchLegacyId(row.id) && row.id !== hashedId;
+      const lookupIds = checkLegacy ? [hashedId, row.id] : [hashedId];
       const existing =
         (await client.aiMessage.findMany({
-          where: { id: { in: [hashedId, row.id] } },
-          select: { id: true, sessionId: true, deletedAt: true },
+          where: { id: { in: lookupIds } },
+          select: { id: true, sessionId: true, deletedAt: true, metadata: true },
         })) ?? [];
-      const hasHashed = existing.some(
-        (candidate: any) =>
-          this.matchesPhysicalId(candidate?.id, hashedId) &&
-          matchesSessionId(candidate.sessionId, row.sessionId),
+      const hashedCandidate = existing.find((candidate: any) =>
+        this.matchesPhysicalId(candidate?.id, hashedId),
       );
-      if (!hasHashed) {
+      if (hashedCandidate && hashedCandidate.sessionId !== row.sessionId) {
+        throw new Error('dsh-storage: message primary key is owned by a different session');
+      }
+      if (hashedCandidate && hashedCandidate.deletedAt == null) {
+        await this.updateOwnedMessage(client, hashedCandidate.id, row.sessionId, data);
+        return;
+      }
+      if (checkLegacy) {
         const legacy = existing.find(
           (candidate: any) =>
-            this.matchesPhysicalId(candidate?.id, row.id) &&
             candidate.sessionId === row.sessionId &&
-            candidate.deletedAt == null,
+            candidate.deletedAt == null &&
+            this.isLegacyCandidateForMessage(candidate, row.id),
         );
         if (legacy) {
-          await client.aiMessage.update({ where: { id: legacy.id }, data });
+          await this.updateOwnedMessage(client, legacy.id, row.sessionId, data, {
+            activeOnly: true,
+          });
           return;
         }
+      }
+      if (hashedCandidate) {
+        await this.updateOwnedMessage(client, hashedCandidate.id, row.sessionId, data);
+        return;
+      }
+      try {
+        await client.aiMessage.create({
+          data: { id: hashedId, sessionId: row.sessionId, historyId: row.historyId, ...data },
+        });
+        return;
+      } catch (error: any) {
+        if (error?.code !== 'P2002') throw error;
+        const concurrent =
+          (await client.aiMessage.findMany({
+            where: { id: hashedId },
+            select: { id: true, sessionId: true },
+          })) ?? [];
+        const owner = concurrent.find((candidate: any) =>
+          this.matchesPhysicalId(candidate?.id, hashedId),
+        );
+        if (!owner || owner.sessionId !== row.sessionId) {
+          throw new Error('dsh-storage: message primary key is owned by a different session');
+        }
+        await this.updateOwnedMessage(client, owner.id, row.sessionId, data);
+        return;
       }
     }
     await client.aiMessage.upsert({
@@ -408,8 +471,8 @@ export class DatabaseBackend implements StorageBackend {
         },
         {
           exactSessionId: sessionId,
-          exactIds: [hashedId, messageId],
-          preferredId: hashedId,
+          hashedId,
+          legacyMessageId: messageId,
           take: 2,
         },
       );
@@ -523,8 +586,8 @@ export class DatabaseBackend implements StorageBackend {
     where: Record<string, unknown>,
     options?: {
       exactSessionId?: string;
-      exactIds?: readonly string[];
-      preferredId?: string;
+      hashedId?: string;
+      legacyMessageId?: string;
       take?: number;
     },
   ): Promise<MessageRow[]> {
@@ -535,15 +598,21 @@ export class DatabaseBackend implements StorageBackend {
         take: options?.take ?? 1,
       })) ?? [];
     const exactSessionId = options?.exactSessionId;
-    const exactIds = options?.exactIds;
+    const hashedId = options?.hashedId;
+    const legacyMessageId = options?.legacyMessageId;
     let matched = rows.filter((row: any) => {
       if (exactSessionId && !matchesSessionId(row.sessionId, exactSessionId)) return false;
-      if (exactIds && !exactIds.some((id) => this.matchesPhysicalId(row.id, id))) return false;
+      if (hashedId && legacyMessageId) {
+        return (
+          this.matchesPhysicalId(row.id, hashedId) ||
+          this.isLegacyCandidateForMessage(row, legacyMessageId)
+        );
+      }
       return true;
     });
     if (matched.length > 1) {
-      const preferred = options?.preferredId
-        ? matched.find((row: any) => this.matchesPhysicalId(row.id, options.preferredId!))
+      const preferred = hashedId
+        ? matched.find((row: any) => this.matchesPhysicalId(row.id, hashedId))
         : undefined;
       matched = [preferred ?? matched[0]];
     }
@@ -1321,9 +1390,13 @@ export class DatabaseBackend implements StorageBackend {
     if (!historyId) return null;
     const candidate = await tx.aiChatHistory.findFirst({
       where: { id: historyId },
-      select: { metadata: true },
+      select: { sessionId: true, metadata: true },
     });
-    return metadataOf(candidate?.metadata)[ARCHIVE_IN_PROGRESS] === true ? historyId : null;
+    if (metadataOf(candidate?.metadata)[ARCHIVE_IN_PROGRESS] !== true) return null;
+    if (candidate?.sessionId !== undefined && candidate.sessionId !== sessionId) {
+      throw new Error('dsh-storage: in-progress archive history is owned by a different session');
+    }
+    return historyId;
   }
 
   private async forEachMessagePage(

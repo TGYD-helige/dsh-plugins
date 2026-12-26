@@ -1877,6 +1877,83 @@ async function backendOnlyLeg(dbProvider) {
         untouchedOther?.content === 'other session untouched',
       `other session legacy row was mutated: ${JSON.stringify(untouchedOther)}`,
     );
+
+    // Regression: physical PK of (A, original) used as a second logical message ID in A must not alias,
+    // and an existing session-B row occupying A's computed hashed PK must fail closed.
+    const legGuard = createDatabaseBackend({ provider: dbProvider, url, legacyMessageIds: true });
+    await legGuard.init();
+    try {
+      const { createHash } = await import('node:crypto');
+      const pkOf = (sid, mid) =>
+        createHash('sha256').update(`message ${sid}\0${mid}`).digest('hex').slice(0, 36);
+      const guardSessA = 'legacy-guard-a';
+      const guardSessB = 'legacy-guard-b';
+      await legGuard.upsertMessage({
+        id: 'orig-1',
+        sessionId: guardSessA,
+        historyId: null,
+        type: 'user',
+        content: 'original-row-content',
+        metadata: { id: 'orig-1', seq: 1 },
+        createdAt: tLegacy,
+      });
+      const origPhysicalId = pkOf(guardSessA, 'orig-1');
+      assert(
+        (await legGuard.readMessages(guardSessA, origPhysicalId)).length === 0,
+        'readMessages aliased original row when queried by its physical PK as logical ID',
+      );
+      await legGuard.upsertMessage({
+        id: origPhysicalId,
+        sessionId: guardSessA,
+        historyId: null,
+        type: 'user',
+        content: 'second-row-content',
+        metadata: { id: origPhysicalId, seq: 2 },
+        createdAt: new Date(1700009003000),
+      });
+      const [origAgain] = await legGuard.readMessages(guardSessA, 'orig-1');
+      const [secondAgain] = await legGuard.readMessages(guardSessA, origPhysicalId);
+      assert(
+        origAgain?.content === 'original-row-content' &&
+          secondAgain?.content === 'second-row-content',
+        'both messages must remain independently readable',
+      );
+
+      // Seed session B with a raw PK equal to the computed hashed PK of (guardSessA, 'colliding').
+      const occupiedPk = pkOf(guardSessA, 'colliding');
+      await prisma.aiMessage.create({
+        data: {
+          id: occupiedPk,
+          sessionId: guardSessB,
+          type: 'user',
+          content: 'session-b-owner',
+          metadata: legacyJson({ id: occupiedPk }),
+          createdAt: tLegacy,
+        },
+      });
+      let ownershipRejected = false;
+      try {
+        await legGuard.upsertMessage({
+          id: 'colliding',
+          sessionId: guardSessA,
+          historyId: null,
+          type: 'user',
+          content: 'session-a-overwrite-attempt',
+          metadata: { id: 'colliding', seq: 3 },
+          createdAt: new Date(1700009004000),
+        });
+      } catch (err) {
+        ownershipRejected = /different session/i.test(String(err));
+      }
+      assert(ownershipRejected, 'expected upsertMessage to fail closed on foreign-owned PK');
+      const bRow = await prisma.aiMessage.findFirst({ where: { id: occupiedPk } });
+      assert(
+        bRow?.sessionId === guardSessB && bRow?.content === 'session-b-owner',
+        `session B row was mutated: ${JSON.stringify(bRow)}`,
+      );
+    } finally {
+      await legGuard.close();
+    }
   }
 
   await prisma.$disconnect();

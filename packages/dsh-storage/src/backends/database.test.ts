@@ -9,6 +9,7 @@ const prismaMock = vi.hoisted(() => {
   class PrismaClient {
     aiMessage = {
       upsert: vi.fn(),
+      create: vi.fn(),
       update: vi.fn(),
       findFirst: vi.fn(),
       findMany: vi.fn(),
@@ -1898,7 +1899,8 @@ describe('DatabaseBackend', () => {
       const closePromise = b2.close!();
       const reinitPromise = b2.init!();
       releaseSecond();
-      await Promise.all([initInFlight, closePromise, reinitPromise]);
+      await expect(initInFlight).rejects.toThrow(/canceled by close/i);
+      await Promise.all([closePromise, reinitPromise]);
 
       const abortedClient = prismaMock.instances[1];
       const freshClient = prismaMock.instances[2];
@@ -2043,10 +2045,11 @@ describe('DatabaseBackend', () => {
     expect(read).toHaveLength(1);
     expect(read[0].content).toBe('right-session');
 
-    // writeMessage updates the legacy row in place when owned by the exact same session.
+    // writeMessage updates the legacy row in place with ownership guard when owned by the exact same session.
     prisma.aiMessage.findMany.mockResolvedValueOnce([
-      { id: 'legacy-m1', sessionId: 'SessionA', deletedAt: null },
+      { id: 'legacy-m1', sessionId: 'SessionA', deletedAt: null, metadata: { id: 'legacy-m1' } },
     ]);
+    prisma.aiMessage.updateMany.mockResolvedValueOnce({ count: 1 });
     await backend.upsertMessage({
       ...messageRow,
       id: 'legacy-m1',
@@ -2054,29 +2057,127 @@ describe('DatabaseBackend', () => {
       type: 'model',
       toolCalls: [{ id: 'call-1', result: { ok: true } }],
     });
-    expect(prisma.aiMessage.update).toHaveBeenCalledWith({
-      where: { id: 'legacy-m1' },
+    expect(prisma.aiMessage.updateMany).toHaveBeenCalledWith({
+      where: { id: 'legacy-m1', sessionId: 'SessionA', deletedAt: null },
       data: expect.objectContaining({
         toolCalls: [{ id: 'call-1', result: { ok: true } }],
       }),
     });
-    expect(prisma.aiMessage.upsert).not.toHaveBeenCalled();
+    expect(prisma.aiMessage.create).not.toHaveBeenCalled();
 
     // When the legacy PK belongs to another session (even case-only different), writeMessage
-    // must NOT update it — it upserts under the current session's hashed PK instead.
-    prisma.aiMessage.update.mockClear();
+    // must NOT update it — it creates under the current session's hashed PK instead.
+    prisma.aiMessage.updateMany.mockClear();
     prisma.aiMessage.findMany.mockResolvedValueOnce([
-      { id: 'legacy-m1', sessionId: 'sessiona', deletedAt: null },
+      { id: 'legacy-m1', sessionId: 'sessiona', deletedAt: null, metadata: { id: 'legacy-m1' } },
     ]);
     await backend.upsertMessage({
       ...messageRow,
       id: 'legacy-m1',
       sessionId: 'SessionA',
     });
-    expect(prisma.aiMessage.update).not.toHaveBeenCalled();
-    expect(prisma.aiMessage.upsert).toHaveBeenCalledWith(
-      expect.objectContaining({ where: { id: hashedId } }),
+    expect(prisma.aiMessage.updateMany).not.toHaveBeenCalled();
+    expect(prisma.aiMessage.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({ id: hashedId, sessionId: 'SessionA' }),
+    });
+
+    // Soft-deleted hashed row must NOT shadow an active legacy row for the same logical message.
+    prisma.aiMessage.updateMany.mockClear();
+    prisma.aiMessage.create.mockClear();
+    prisma.aiMessage.findMany.mockResolvedValueOnce([
+      {
+        id: hashedId,
+        sessionId: 'SessionA',
+        deletedAt: new Date(1700000000000),
+        metadata: { id: 'legacy-m1' },
+      },
+      { id: 'legacy-m1', sessionId: 'SessionA', deletedAt: null, metadata: null },
+    ]);
+    prisma.aiMessage.updateMany.mockResolvedValueOnce({ count: 1 });
+    await backend.upsertMessage({
+      ...messageRow,
+      id: 'legacy-m1',
+      sessionId: 'SessionA',
+      content: 'updated-active-legacy',
+    });
+    expect(prisma.aiMessage.updateMany).toHaveBeenCalledWith({
+      where: { id: 'legacy-m1', sessionId: 'SessionA', deletedAt: null },
+      data: expect.objectContaining({ content: 'updated-active-legacy' }),
+    });
+
+    // Fail closed when the computed hashed PK is already occupied by a different session (direct and concurrent P2002).
+    prisma.aiMessage.updateMany.mockClear();
+    prisma.aiMessage.create.mockClear();
+    const otherHashedId = createHash('sha256')
+      .update('message A\0other')
+      .digest('hex')
+      .slice(0, 36);
+    prisma.aiMessage.findMany.mockResolvedValueOnce([
+      { id: otherHashedId, sessionId: 'B', deletedAt: null, metadata: null },
+    ]);
+    await expect(
+      backend.upsertMessage({ ...messageRow, id: 'other', sessionId: 'A', content: 'from-A' }),
+    ).rejects.toThrow(/different session/i);
+    expect(prisma.aiMessage.updateMany).not.toHaveBeenCalled();
+    expect(prisma.aiMessage.create).not.toHaveBeenCalled();
+
+    prisma.aiMessage.findMany
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ id: otherHashedId, sessionId: 'B' }]);
+    prisma.aiMessage.create.mockRejectedValueOnce(
+      Object.assign(new Error('dup'), { code: 'P2002' }),
     );
+    await expect(
+      backend.upsertMessage({ ...messageRow, id: 'other', sessionId: 'A', content: 'from-A' }),
+    ).rejects.toThrow(/different session/i);
+    expect(prisma.aiMessage.updateMany).not.toHaveBeenCalled();
+
+    // A hashed row's physical PK used as a second logical message ID must NOT alias the original row.
+    prisma.aiMessage.updateMany.mockClear();
+    prisma.aiMessage.create.mockClear();
+    const origPhysicalId = createHash('sha256')
+      .update('message A\0original')
+      .digest('hex')
+      .slice(0, 36);
+    const secondHashedId = createHash('sha256')
+      .update(`message A\0${origPhysicalId}`)
+      .digest('hex')
+      .slice(0, 36);
+    prisma.aiMessage.findMany.mockResolvedValueOnce([
+      {
+        id: origPhysicalId,
+        sessionId: 'A',
+        historyId: null,
+        type: 'user',
+        content: 'original-content',
+        metadata: { id: 'original' },
+        createdAt: new Date(1700000000000),
+      },
+    ]);
+    await expect(backend.readMessages('A', origPhysicalId)).resolves.toEqual([]);
+
+    prisma.aiMessage.findMany.mockResolvedValueOnce([
+      {
+        id: origPhysicalId,
+        sessionId: 'A',
+        deletedAt: null,
+        metadata: { id: 'original' },
+      },
+    ]);
+    await backend.upsertMessage({
+      ...messageRow,
+      id: origPhysicalId,
+      sessionId: 'A',
+      content: 'second-content',
+    });
+    expect(prisma.aiMessage.updateMany).not.toHaveBeenCalled();
+    expect(prisma.aiMessage.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        id: secondHashedId,
+        sessionId: 'A',
+        content: 'second-content',
+      }),
+    });
 
     // CI-collation read asymmetry guard: readMessages('SessionA', 'LEGACY-M1') must NOT match 'legacy-m1'.
     prisma.aiMessage.findMany.mockResolvedValueOnce([
@@ -2135,8 +2236,9 @@ describe('DatabaseBackend', () => {
     const paddedId = 'legacy-pg-1'.padEnd(36);
 
     prisma.aiMessage.findMany.mockResolvedValueOnce([
-      { id: paddedId, sessionId: 's1', deletedAt: null },
+      { id: paddedId, sessionId: 's1', deletedAt: null, metadata: { id: 'legacy-pg-1' } },
     ]);
+    prisma.aiMessage.updateMany.mockResolvedValueOnce({ count: 1 });
     await backend.upsertMessage({
       ...messageRow,
       id: 'legacy-pg-1',
@@ -2144,13 +2246,13 @@ describe('DatabaseBackend', () => {
       type: 'model',
       toolCalls: [{ id: 'c1', result: { ok: true } }],
     });
-    expect(prisma.aiMessage.update).toHaveBeenCalledWith({
-      where: { id: paddedId },
+    expect(prisma.aiMessage.updateMany).toHaveBeenCalledWith({
+      where: { id: paddedId, sessionId: 's1', deletedAt: null },
       data: expect.objectContaining({
         toolCalls: [{ id: 'c1', result: { ok: true } }],
       }),
     });
-    expect(prisma.aiMessage.upsert).not.toHaveBeenCalled();
+    expect(prisma.aiMessage.create).not.toHaveBeenCalled();
 
     prisma.aiMessage.findMany.mockResolvedValueOnce([
       {
@@ -2167,5 +2269,24 @@ describe('DatabaseBackend', () => {
     const read = await backend.readMessages('s1', 'legacy-pg-1');
     expect(read).toHaveLength(1);
     expect(read[0].content).toBe('padded-row');
+  });
+
+  it('fails closed in archiveSession when an in-progress history belongs to a different session', async () => {
+    await backend.init();
+    const prisma = prismaMock.instances[0];
+    prisma.aiMessage.aggregate.mockResolvedValueOnce({
+      _count: { _all: 1 },
+      _min: { createdAt: new Date(1700000000000) },
+      _max: { createdAt: new Date(1700000000000) },
+    });
+    prisma.aiMessage.findFirst.mockResolvedValueOnce({ historyId: 'hist-alice-upper' });
+    prisma.aiChatHistory.findFirst.mockResolvedValueOnce({
+      sessionId: 'Alice',
+      metadata: { 'dsh-storage:archive-in-progress': true },
+    });
+
+    await expect(backend.archiveSession('alice')).rejects.toThrow(/different session/i);
+    expect(prisma.aiMessage.updateMany).not.toHaveBeenCalled();
+    expect(prisma.aiChatHistory.update).not.toHaveBeenCalled();
   });
 });
