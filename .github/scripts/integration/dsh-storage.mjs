@@ -429,6 +429,17 @@ async function backendOnlyLeg(dbProvider) {
         attachments: [],
         provenance: 'native',
       });
+    for (const [scope, id] of [
+      ['Scope ', 'Alice'],
+      ['Scope', 'Alice '],
+    ]) {
+      await rejects(() => backend.readArchive(scope, id), /cannot end in a space/);
+      await rejects(() => publish(scope, id), /cannot end in a space/);
+      await rejects(
+        () => backend.recordArchiveBlocked(scope, id, 'collision'),
+        /cannot end in a space/,
+      );
+    }
     // Default CI collations must fail closed until the archive key upgrade.
     assert((await publish('Scope', 'Alice')).committed, 'initial manifest missing');
     const original = await backend.readArchive('Scope', 'Alice');
@@ -1885,6 +1896,52 @@ async function backendOnlyLeg(dbProvider) {
       },
     });
 
+    // Upgrades must still deliver late results without opting into ordinary legacy replay.
+    const [oldCall] = await backend.readToolCallMessages(legacySid, 'legacy-call-1');
+    assert(oldCall?.id === 'legacy-e2e-m1', 'default cold lookup lost original ID');
+    oldCall.toolCalls[0].result = { upgraded: true };
+    await backend.upsertMessage(oldCall);
+    const [warmOld] = await backend.readMessages(legacySid, oldCall.id, {
+      toolCallId: 'legacy-call-1',
+    });
+    assert(warmOld?.toolCalls[0].result.upgraded, 'default warm lookup lost original ID');
+
+    if (dbProvider === 'sqlserver') {
+      const { createRequire } = await import('node:module');
+      const { PrismaMssql } = createRequire(pkgUrl('package.json'))('@prisma/adapter-mssql');
+      const { mssqlConfig } = await import(pkgUrl('lib/backends/database.js').href);
+      const config = mssqlConfig(url);
+      config.options.abortTransactionOnError = true;
+      const host = createDatabaseBackend({
+        provider: dbProvider,
+        adapter: new PrismaMssql(config),
+      });
+      await host.init();
+      try {
+        const message = {
+          id: 'dup',
+          sessionId: 'abort-on-error',
+          type: 'user',
+          historyId: null,
+          content: 'first',
+          createdAt: tLegacy,
+        };
+        const session = { sessionId: message.sessionId, messageCount: 1, totalTokens: 0 };
+        await host.upsertEvent(message, session);
+        await host.upsertEvent({ ...message, content: 'second' }, { ...session, totalTokens: 2 });
+        assert(
+          (await host.readMessages(message.sessionId, message.id))[0]?.content === 'second',
+          'duplicate aborted host transaction',
+        );
+        assert(
+          Number((await host.readSession(message.sessionId)).totalTokens) === 2,
+          'rollup did not commit',
+        );
+      } finally {
+        await host.close();
+      }
+    }
+
     const leg1 = createDatabaseBackend({ provider: dbProvider, url, legacyMessageIds: true });
     await leg1.init();
     try {
@@ -2205,7 +2262,7 @@ async function backendOnlyLeg(dbProvider) {
         },
       });
       const [defaultCold] = await backend.readToolCallMessages(sid, 'shared');
-      assert(defaultCold?.content === 'current', 'an unwritable legacy row hid the canonical call');
+      assert(defaultCold?.content === 'current', 'a legacy row hid the canonical call');
       const [cold] = await legGuard.readToolCallMessages(sid, 'shared');
       assert(cold?.content === 'current', 'cold lookup missed the canonical shared call');
       await legGuard.upsertMessage({
@@ -2269,6 +2326,50 @@ async function backendOnlyLeg(dbProvider) {
         }
         await ctx.events.parallel('session/flush', session);
         deepStrictEqual({ scans, writes }, { scans: 1, writes: 3 });
+
+        for (const rawFirst of [false, true]) {
+          const coldSession = { id: rawFirst ? 'cold-redirect' : 'cold-overlap' };
+          ctx.get('dshStorage').bindSession(coldSession, 'owner');
+          for (const [id, ids, offset] of [
+            ['old', ['one', 'two'], 0],
+            ['new', ['two'], 1000],
+          ]) {
+            await backend.upsertMessage({
+              id,
+              sessionId: coldSession.id,
+              type: 'model',
+              historyId: null,
+              createdAt: new Date(tLegacy.getTime() + offset),
+              content: id,
+              toolCalls: ids.map((id) => ({ id })),
+            });
+          }
+          if (rawFirst)
+            await prisma.aiMessage.create({
+              data: {
+                sessionId: coldSession.id,
+                id: 'old',
+                type: 'model',
+                content: 'raw',
+                createdAt: new Date(tLegacy.getTime() + 2000),
+                metadata: legacyJson({ id: 'old' }),
+                toolCalls: legacyJson([{ id: 'one' }]),
+              },
+            });
+          for (const toolCallId of ['one', 'two']) {
+            ctx.events.emit('session/event', coldSession, {
+              type: 'tool/result',
+              data: { message: { toolCallId, content: [] } },
+            });
+          }
+          await ctx.events.parallel('session/flush', coldSession);
+          const [older] = await backend.readMessages(coldSession.id, 'old');
+          const [newest] = await backend.readMessages(coldSession.id, 'new');
+          assert(
+            older.toolCalls[0].result && !older.toolCalls[1].result && newest.toolCalls[0].result,
+            'cold batch stole a newer call',
+          );
+        }
       } finally {
         await ctx.fiber.dispose();
       }
@@ -2376,6 +2477,23 @@ async function backendOnlyLeg(dbProvider) {
       }
       const pending = await prisma.aiMessage.findUnique({ where: { id: 'mixed-new' } });
       assert(pending.historyId === null, 'mixed archive attached a new message');
+
+      // An operator verified this exact foreign link was active before interruption.
+      const repaired = await prisma.aiMessage.updateMany({
+        where: { id: 'mixed-other', historyId: history.id, sessionId: 'Mixed' },
+        data: { historyId: null },
+      });
+      assert(repaired.count === 1, 'unexpected link count during repair');
+      const resumed = await legGuard.archiveSession('mixed');
+      assert(
+        resumed &&
+          (await prisma.aiMessage.findUnique({ where: { id: 'mixed-new' } })).historyId === resumed,
+        'repaired archive did not resume',
+      );
+      assert(
+        (await prisma.aiMessage.findUnique({ where: { id: 'mixed-other' } })).historyId === null,
+        'sibling reattached during recovery',
+      );
 
       const guardSessA = 'legacy-guard-a';
       const guardSessB = guardSessA.toUpperCase();

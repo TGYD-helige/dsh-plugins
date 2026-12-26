@@ -28,7 +28,7 @@ import type {
   StorageBackend,
   VerifiedCompactionCheckpoint,
 } from '../types.js';
-import { mergedToolResult, separateToolCalls } from '../types.js';
+import { mergedToolResult, newerToolCalls, separateToolCalls } from '../types.js';
 
 export type DatabaseProvider = 'mysql' | 'postgresql' | 'sqlite' | 'sqlserver';
 
@@ -182,7 +182,7 @@ function maxDate(a: Date | null | undefined, b: Date | null | undefined): Date |
  * into a node-mssql config object. Values are URL-decoded — credentials with
  * special characters arrive percent-encoded.
  */
-function mssqlConfig(url: string): Record<string, unknown> {
+export function mssqlConfig(url: string): Record<string, unknown> {
   const decode = (value: string) => {
     try {
       return decodeURIComponent(value);
@@ -284,9 +284,9 @@ export class DatabaseBackend implements StorageBackend {
     return this.config.provider === 'postgresql' || this.config.provider === 'sqlserver';
   }
 
-  private canMatchLegacyId(messageId: string): boolean {
+  private canMatchLegacyId(messageId: string, toolLookup = false): boolean {
     return (
-      Boolean(this.config.legacyMessageIds) &&
+      (toolLookup || Boolean(this.config.legacyMessageIds)) &&
       (this.config.provider === 'sqlite' ||
         messageId.length <= 36 ||
         (messageId.length <= 72 && Array.from(messageId).length <= 36))
@@ -541,6 +541,13 @@ export class DatabaseBackend implements StorageBackend {
       const result = await client.aiMessage.createMany({ data: [data], skipDuplicates: true });
       return result.count === 1;
     }
+    // A host MSSQL adapter can enable XACT_ABORT. Reserve the key before
+    // inserting so a duplicate cannot invalidate the surrounding transaction.
+    if (this.config.provider === 'sqlserver' && this.config.adapter && client !== this.prisma) {
+      const rows = await client.$queryRaw`SELECT id FROM ai_messages WITH (UPDLOCK, HOLDLOCK)
+        WHERE id = CAST(${data.id} AS CHAR(36))`;
+      if (rows.length) return false;
+    }
     try {
       await client.aiMessage.create({ data, select: { id: true } });
       return true;
@@ -580,7 +587,10 @@ export class DatabaseBackend implements StorageBackend {
           }
         : this.toDbData(row);
     if (sourceId !== undefined && !this.config.legacyMessageIds) {
-      if (sourceId !== hashedId)
+      if (
+        sourceId !== hashedId &&
+        !(row[mergedToolResult] && this.matchesPhysicalId(sourceId, row.id))
+      )
         throw new Error('dsh-storage: tool result source does not match message');
       return this.updateOwnedMessage(client, sourceId, row.sessionId, data, source);
     }
@@ -670,7 +680,7 @@ export class DatabaseBackend implements StorageBackend {
   ): Promise<MessageRow[]> {
     const filter = lookup ? { historyId: null, type: 'model' } : {};
     const hashedId = pk(`message ${sessionId}\0${messageId}`);
-    const checkLegacy = this.canMatchLegacyId(messageId) && messageId !== hashedId;
+    const checkLegacy = this.canMatchLegacyId(messageId, Boolean(lookup)) && messageId !== hashedId;
     return this.readRows(
       {
         sessionId,
@@ -705,6 +715,11 @@ export class DatabaseBackend implements StorageBackend {
             : 'CAST(created_at AS TEXT)';
     let cursor: { id: string; time: string | Date | null } | undefined;
     let nullPhase = false;
+    // Remember at most one page of newer calls. Beyond that, resolve siblings
+    // independently instead of retaining history or guessing their owner.
+    const newer = new Set<string>();
+    const maxNewer = 100;
+
     for (;;) {
       const params: Array<string | Date | null> =
         provider === 'postgresql' ? [sessionId] : [sessionId, sessionId];
@@ -747,7 +762,8 @@ export class DatabaseBackend implements StorageBackend {
       const page = await prisma.$queryRawUnsafe(sql, ...params);
       for (const row of page) {
         if (sqlserver && row.session_id !== undefined && row.session_id !== sessionId) continue;
-        if (parseToolCalls(row.tool_calls)?.some((call) => call?.id === callId)) {
+        const calls = parseToolCalls(row.tool_calls);
+        if (calls?.some((call) => call?.id === callId)) {
           const matched = await this.readRows(
             {
               sessionId,
@@ -763,18 +779,39 @@ export class DatabaseBackend implements StorageBackend {
             !matched[0].toolCalls.some((call) => call?.id === callId)
           )
             continue;
-          const logicalId = matched[0].id;
+          const scannedRow = matched[0];
+          const logicalId = scannedRow.id;
           const hashedId = pk(`message ${sessionId}\0${logicalId}`);
           if (row.id !== hashedId) {
-            if (!this.config.legacyMessageIds || !this.matchesPhysicalId(row.id, logicalId))
-              continue;
+            if (!this.matchesPhysicalId(row.id, logicalId)) continue;
             const [canonical] = await this.readRows(
               { sessionId, deletedAt: null, historyId: null, type: 'model', id: hashedId },
               { exactSessionId: sessionId, hashedId, expectedLogicalId: logicalId },
             );
-            if (canonical) return [this.chooseToolOwner(canonical, matched[0], callId)];
+            if (canonical) matched[0] = this.chooseToolOwner(canonical, matched[0], callId);
+          }
+          // A raw hit may redirect to an older canonical row. Calls absent
+          // from the scanned row can belong to an intervening message.
+          const scanned =
+            matched[0] !== scannedRow
+              ? new Set(calls.slice(0, maxNewer).map((call) => call?.id))
+              : undefined;
+          if ((newer.size || scanned) && Array.isArray(matched[0].toolCalls)) {
+            const ambiguous = matched[0].toolCalls
+              .map((call) => call?.id)
+              .filter(
+                (id) =>
+                  id !== callId &&
+                  (newer.size >= maxNewer || newer.has(id) || (scanned && !scanned.has(id))),
+              );
+            if (ambiguous.length)
+              Object.assign(matched[0], { [newerToolCalls]: new Set(ambiguous) });
           }
           return matched;
+        }
+        for (const call of calls ?? []) {
+          if (newer.size >= maxNewer) break;
+          if (typeof call?.id === 'string') newer.add(call.id);
         }
       }
       if (page.length < 100) {
@@ -1301,7 +1338,16 @@ export class DatabaseBackend implements StorageBackend {
     return historyId;
   }
 
+  private checkArchiveKey(scope: string, sessionId: string): void {
+    // Both VARCHAR unique keys can ignore trailing spaces even under binary collations.
+    if (this.caseInsensitiveSessionCollation && (scope.endsWith(' ') || sessionId.endsWith(' ')))
+      throw new Error(
+        'dsh-storage: archive scope and session ID cannot end in a space on MySQL or SQL Server',
+      );
+  }
+
   async readArchive(scope: string, sessionId: string): Promise<SessionArchiveRecord | null> {
+    this.checkArchiveKey(scope, sessionId);
     const row = await this.client().dshSessionArchive.findUnique({
       where: { scope_sessionId: { scope, sessionId } },
     });
@@ -1373,6 +1419,7 @@ export class DatabaseBackend implements StorageBackend {
     data: Record<string, unknown>,
     revision?: number,
   ): Promise<'updated' | 'conflict' | 'missing'> {
+    this.checkArchiveKey(key.scope, key.sessionId);
     let where: typeof key | { id: string } = key;
     if (this.caseInsensitiveSessionCollation) {
       const existing = await client.dshSessionArchive.findUnique({
@@ -1428,6 +1475,7 @@ export class DatabaseBackend implements StorageBackend {
     client: any,
     input: PruneArchivedMessagesInput,
   ): Promise<{ ok: false; result: PruneArchivedMessagesResult } | ({ ok: true } & PruneContext)> {
+    this.checkArchiveKey(input.scope, input.sessionId);
     const archiveRow = await client.dshSessionArchive.findUnique({
       where: { scope_sessionId: { scope: input.scope, sessionId: input.sessionId } },
     });

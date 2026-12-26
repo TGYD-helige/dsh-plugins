@@ -87,7 +87,7 @@ import type {
   VerifiedCompactionCheckpoint,
   VerifiedToolResult,
 } from './types.js';
-import { separateToolCalls } from './types.js';
+import { newerToolCalls, separateToolCalls } from './types.js';
 
 export type {
   ArchiveDestination,
@@ -487,63 +487,73 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
   const requiresScope = router.isDynamic || Boolean(destinationRouter?.isDynamic);
   const scopeRegistry = new SessionScopeRegistry(requiresScope, resolver);
 
-  function rememberToolCalls(scopedKey: string, row: MessageRow | null): void {
-    if (row?.type !== 'model' || !Array.isArray(row.toolCalls)) return;
-    for (const call of row.toolCalls) {
-      if (typeof call?.id !== 'string') continue;
-      const calls = toolCallMessages.get(scopedKey) ?? new Map<string, string>();
-      // Bound each session's cache; Map iteration evicts the oldest insertion first.
-      if (!calls.has(call.id) && calls.size >= TOOL_CALL_CACHE_LIMIT) {
-        const oldest = calls.keys().next().value;
-        if (oldest !== undefined) calls.delete(oldest);
-      }
-      calls.set(call.id, row.id);
-      toolCallMessages.set(scopedKey, calls);
+  function rememberToolCall(
+    scopedKey: string,
+    callId: string,
+    messageId: string,
+    fromResult: boolean,
+  ) {
+    const calls = toolCallMessages.get(scopedKey) ?? new Map<string, string>();
+    if (fromResult && calls.has(callId)) return;
+    // Bound each session's cache; Map iteration evicts the oldest insertion first.
+    if (!calls.has(callId) && calls.size >= TOOL_CALL_CACHE_LIMIT) {
+      const oldest = calls.keys().next().value;
+      if (oldest !== undefined) calls.delete(oldest);
     }
+    calls.set(callId, messageId);
+    toolCallMessages.set(scopedKey, calls);
+  }
+
+  function knownMessageId(scopedKey: string, session: any, batch: ToolResultBatch, callId: string) {
+    const cached = toolCallMessages.get(scopedKey)?.get(callId);
+    if (cached || typeof session?.deriveMessages !== 'function') return cached;
+    // Resolve only the current batch (at most 32 IDs), once per restored surface.
+    if (!batch.owners) {
+      const pending = new Set(batch.events.map(toolResultCallId));
+      const owners = new Map<string, string>();
+      const messages = session.deriveMessages();
+      for (let index = messages.length - 1; index >= 0 && pending.size; index--) {
+        const message = messages[index];
+        if (
+          message.role !== 'assistant' ||
+          typeof message.id !== 'string' ||
+          !Array.isArray(message.content)
+        )
+          continue;
+        for (const block of message.content) {
+          if (block?.type === 'tool-call' && pending.delete(block.id))
+            owners.set(block.id, message.id);
+        }
+      }
+      batch.owners = owners;
+    }
+    return batch.owners.get(callId);
   }
 
   async function readToolResultRows(
     backend: StorageBackend,
-    scopedKey: string,
-    session: any,
     sessionId: string,
-    event: any,
+    callId: string,
+    messageId?: string,
   ): Promise<MessageRow[]> {
-    const callId = toolResultCallId(event);
-    if (!callId) return [];
-    let messageId = toolCallMessages.get(scopedKey)?.get(callId);
-    if (!messageId && typeof session?.deriveMessages === 'function') {
-      const messages = session.deriveMessages();
-      for (let index = messages.length - 1; index >= 0; index--) {
-        const message = messages[index];
-        if (
-          message.role === 'assistant' &&
-          typeof message.id === 'string' &&
-          Array.isArray(message.content) &&
-          message.content.some((block: any) => block?.type === 'tool-call' && block.id === callId)
-        ) {
-          messageId = message.id;
-          break;
-        }
-      }
-    }
     if (messageId) {
       const rows = await backend.readMessages(sessionId, messageId, { toolCallId: callId });
       // readMessages also returns archived rows for redelivery. Only an
       // active model call can satisfy the same lookup as readToolCallMessages.
       const active = rows.find(
         (row) =>
+          row.id === messageId &&
           row.historyId == null &&
           row.type === 'model' &&
           Array.isArray(row.toolCalls) &&
           row.toolCalls.some((call) => call?.id === callId),
       );
-      if (active) return [active];
+      // A call ID may be reused after archival. Never redirect a result
+      // with a known message ID to another message in the session.
+      return active ? [active] : [];
     }
     // Cold resume and eviction fall back to bounded database candidate pages.
-    const rows = await backend.readToolCallMessages(sessionId, callId);
-    for (const row of rows) rememberToolCalls(scopedKey, row);
-    return rows;
+    return backend.readToolCallMessages(sessionId, callId);
   }
 
   // Per-(scope, session) serialization: all event processing for one session runs
@@ -553,7 +563,7 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
   // stored row before any write (resume: constructor seeds are not re-emitted,
   // so history must come from the database, not from zero).
   const chains = new Map<string, Promise<void>>();
-  type ToolResultBatch = { events: any[]; index: number };
+  type ToolResultBatch = { events: any[]; index: number; owners?: Map<string, string> };
   const toolBatches = new Map<string, ToolResultBatch>();
 
   function enqueue(scopedKey: string, task: () => Promise<void>): void {
@@ -849,12 +859,14 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       if (row && session.header?.createdAt !== undefined) {
         row.metadata = { ...row.metadata, sessionCreatedAt: session.header.createdAt };
       }
-      const storedRows =
-        event?.type === 'tool/result'
-          ? await readToolResultRows(backend, scopedKey, session, sessionId, event)
-          : row
-            ? await backend.readMessages(sessionId, row.id)
-            : [];
+      const resultId = batch && toolResultCallId(event);
+      const knownOwner =
+        resultId && batch ? knownMessageId(scopedKey, session, batch, resultId) : undefined;
+      const storedRows = resultId
+        ? await readToolResultRows(backend, sessionId, resultId, knownOwner)
+        : row
+          ? await backend.readMessages(sessionId, row.id)
+          : [];
       let processedThrough = batch?.index;
       if (event?.type === 'tool/result') {
         row = mergeToolResult(event, storedRows);
@@ -866,8 +878,11 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
         ) {
           const following = batch.events[processedThrough + 1];
           const callId = toolResultCallId(following);
+          const owner = callId && knownMessageId(scopedKey, session, batch, callId);
           if (
             !callId ||
+            ((knownOwner || owner) && owner !== row.id) ||
+            row[newerToolCalls]?.has(callId) ||
             row[separateToolCalls]?.has(callId) ||
             !Array.isArray(row.toolCalls) ||
             !row.toolCalls.some((call: any) => call?.id === callId)
@@ -972,10 +987,26 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
           event.type === 'assistant/message' ? (existing ?? null) : undefined,
         );
       }
+      if (row?.type === 'model' && Array.isArray(row.toolCalls)) {
+        if (
+          batch &&
+          processedThrough !== undefined &&
+          (knownOwner || typeof session?.deriveMessages === 'function')
+        ) {
+          // A cold SQL hit is not proof of ownership for its sibling calls.
+          for (let i = batch.index; i <= processedThrough; i++) {
+            const id = toolResultCallId(batch.events[i]);
+            if (id) rememberToolCall(scopedKey, id, row.id, true);
+          }
+        } else {
+          for (const call of row.toolCalls)
+            if (typeof call?.id === 'string' && !row[newerToolCalls]?.has(call.id))
+              rememberToolCall(scopedKey, call.id, row.id, Boolean(batch));
+        }
+      }
       // Advance only after commit so a failed merged write cannot skip later results.
       if (batch && processedThrough !== undefined) batch.index = processedThrough;
       sessions.set(scopedKey, accum);
-      rememberToolCalls(scopedKey, row);
     });
   }
 

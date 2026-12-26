@@ -10,10 +10,14 @@
 // Never serialized into the host's message metadata.
 export const separateToolCalls = Symbol.for('@amaster.ai/dsh-storage/separateToolCalls');
 
+// Cold scans cannot cache a sibling call seen on a more recent message.
+export const newerToolCalls = Symbol.for('@amaster.ai/dsh-storage/newerToolCalls');
+
 export const mergedToolResult = Symbol.for('@amaster.ai/dsh-storage/mergedToolResult');
 
 /** One row in `ai_messages`. */
 export interface MessageRow {
+  readonly [newerToolCalls]?: ReadonlySet<string>;
   readonly [mergedToolResult]?: true;
   readonly [separateToolCalls]?: ReadonlySet<string>;
   id: string;
