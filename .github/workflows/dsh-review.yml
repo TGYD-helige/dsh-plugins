@@ -67,7 +67,7 @@ jobs:
 
       - name: Install DSH (pinned)
         run: |
-          npm install --global @deepseek-ai/dsh@0.3.0-rc.4
+          npm install --global @deepseek-ai/dsh@0.3.0-rc.5
           dsh --version
 
       - name: Prepare untrusted PR data for review
