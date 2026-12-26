@@ -1109,7 +1109,10 @@ describe('DatabaseBackend', () => {
     const prisma = prismaMock.instances[0];
     const first = new Date(1700000000000);
     const last = new Date(1700000001000);
-    prisma.$queryRawUnsafe.mockResolvedValueOnce([{ cnt: 1, min_at: first, max_at: last }]);
+    prisma.$queryRawUnsafe
+      .mockResolvedValueOnce([{ cnt: 1, min_at: first, max_at: last }])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ id: 'm1' }]);
     prisma.aiMessage.aggregate.mockResolvedValue({
       _count: { _all: 1 },
       _min: { createdAt: first },
@@ -1121,9 +1124,6 @@ describe('DatabaseBackend', () => {
       ])
       .mockResolvedValueOnce([]);
     prisma.aiChatHistory.findFirst.mockResolvedValueOnce({ metadata: {} });
-    prisma.aiMessage.findMany
-      .mockResolvedValueOnce([])
-      .mockResolvedValueOnce([{ id: 'm1', sessionId: 's1' }]);
     prisma.aiMessage.updateMany.mockResolvedValue({ count: 1 });
 
     await expect(backend.archiveSession('s1')).resolves.toBe('history-1');
@@ -1963,18 +1963,16 @@ describe('DatabaseBackend', () => {
     const session = await backend.readSession('SessionA');
     expect(session).toMatchObject({ sessionId: 'SessionA', title: 'upper', messageCount: 2 });
 
-    // archiveSession on MySQL pushes COUNT/MIN/MAX into one exact binary SQL query
-    // (O(1) regardless of row count) and attaches only exact-case rows, skipping siblings.
+    // archiveSession on MySQL pushes stats, recovery lookup, and candidate selection into
+    // indexed exact-binary SQL queries so sibling rows never cross the driver boundary.
     const tA = new Date(1700000005000);
-    prisma.$queryRawUnsafe.mockResolvedValueOnce([{ cnt: 1n, min_at: tA, max_at: tA }]);
-    prisma.aiMessage.findMany
-      // 1. findInProgressHistoryId page (no linked rows)
+    prisma.$queryRawUnsafe
+      // 1. activeMessageStats
+      .mockResolvedValueOnce([{ cnt: 1n, min_at: tA, max_at: tA }])
+      // 2. findInProgressHistoryId (no linked rows)
       .mockResolvedValueOnce([])
-      // 2. batch attach page (contains both cases; only SessionA's id may be updated)
-      .mockResolvedValueOnce([
-        { id: 'row-lower-1', sessionId: 'sessiona' },
-        { id: 'row-upper-1', sessionId: 'SessionA' },
-      ]);
+      // 3. batch attach candidates (only exact SessionA IDs returned by SQL)
+      .mockResolvedValueOnce([{ id: 'row-upper-1' }]);
     prisma.aiChatHistory.findFirst
       .mockResolvedValueOnce({
         id: 'hist-upper',
@@ -2001,11 +1999,13 @@ describe('DatabaseBackend', () => {
     });
 
     await expect(backend.archiveSession('SessionA')).resolves.toBe('hist-upper');
-    expect(prisma.$queryRawUnsafe).toHaveBeenCalledTimes(1);
+    expect(prisma.$queryRawUnsafe).toHaveBeenCalledTimes(3);
     const [statsSql, statsP1, statsP2] = prisma.$queryRawUnsafe.mock.calls[0];
     expect(statsSql).toContain('COUNT(*)');
     expect(statsSql).toContain('BINARY session_id = BINARY ?');
     expect([statsP1, statsP2]).toEqual(['SessionA', 'SessionA']);
+    expect(prisma.$queryRawUnsafe.mock.calls[1][0]).toContain('LIMIT 1');
+    expect(prisma.$queryRawUnsafe.mock.calls[2][0]).toContain('LIMIT 100');
     expect(prisma.aiMessage.updateMany).toHaveBeenCalledWith({
       where: { id: { in: ['row-upper-1'] }, historyId: null, deletedAt: null },
       data: { historyId: 'hist-upper' },
@@ -2013,7 +2013,7 @@ describe('DatabaseBackend', () => {
   });
 
   it.each(['mysql', 'sqlserver'] as const)(
-    'computes activeMessageStats in 1 SQL query on %s even across multi-page archives with case-only siblings',
+    'keeps archiveSession O(1) on %s for an empty target with large sibling history and still runs recovery',
     async (provider) => {
       backend = new DatabaseBackend({
         provider,
@@ -2024,53 +2024,55 @@ describe('DatabaseBackend', () => {
       });
       await backend.init();
       const prisma = prismaMock.instances[0];
-      const t0 = new Date(1700000000000);
-      const t1 = new Date(1700000005000);
 
-      // 250 active rows for SessionA (3 attach pages) — activeMessageStats must still be 1 SQL query.
-      prisma.$queryRawUnsafe.mockResolvedValueOnce([{ cnt: 250n, min_at: t0, max_at: t1 }]);
-      const makePage = (offset: number, count: number) =>
-        Array.from({ length: count }, (_, i) => ({
-          id: `id-${String(offset + i).padStart(4, '0')}`,
-          sessionId: i % 5 === 0 ? 'sessiona' : 'SessionA',
-        }));
-      prisma.aiMessage.findMany
-        // findInProgressHistoryId -> none
-        .mockResolvedValueOnce([])
-        // batch attach pages (each has 80 SessionA + 20 sibling rows, plus final page of 10)
-        .mockResolvedValueOnce(makePage(0, 100))
-        .mockResolvedValueOnce(makePage(100, 100))
-        .mockResolvedValueOnce(makePage(200, 100))
-        .mockResolvedValueOnce(
-          Array.from({ length: 10 }, (_, i) => ({ id: `id-03${i}`, sessionId: 'SessionA' })),
-        );
-      prisma.aiChatHistory.findMany.mockResolvedValueOnce([]).mockResolvedValueOnce([]);
-      prisma.aiChatHistory.create.mockResolvedValueOnce({ id: 'hist-multi' });
-      prisma.aiChatHistory.findFirst.mockResolvedValueOnce({
-        metadata: { 'dsh-storage:archive-in-progress': true },
-        totalTokens: 0n,
-        messageCount: 250,
-        firstMessageAt: t0,
-        lastMessageAt: t1,
-      });
-      prisma.aiMessage.updateMany
-        .mockResolvedValueOnce({ count: 80 })
-        .mockResolvedValueOnce({ count: 80 })
-        .mockResolvedValueOnce({ count: 80 })
-        .mockResolvedValueOnce({ count: 10 });
-      prisma.aiMessage.aggregate.mockResolvedValueOnce({
-        _count: { _all: 250 },
-        _min: { createdAt: t0 },
-        _max: { createdAt: t1 },
-      });
+      // Empty target 'alice' with a large 'Alice' sibling: 1 stats SQL + 1 TOP 1/LIMIT 1 recovery SQL, 0 findMany.
+      prisma.$queryRawUnsafe
+        .mockResolvedValueOnce([{ cnt: 0, min_at: null, max_at: null }])
+        .mockResolvedValueOnce([]);
+      await expect(backend.archiveSession('alice')).resolves.toBeNull();
+      expect(prisma.$queryRawUnsafe).toHaveBeenCalledTimes(2);
+      expect(prisma.aiMessage.findMany).not.toHaveBeenCalled();
 
-      await expect(backend.archiveSession('SessionA')).resolves.toBe('hist-multi');
-      expect(prisma.$queryRawUnsafe).toHaveBeenCalledTimes(1);
-      const [sql] = prisma.$queryRawUnsafe.mock.calls[0];
-      expect(sql).toContain('COUNT(*)');
+      const [statsSql] = prisma.$queryRawUnsafe.mock.calls[0];
+      const [recoverySql] = prisma.$queryRawUnsafe.mock.calls[1];
+      expect(statsSql).toContain('COUNT(*)');
+      expect(recoverySql).toContain(provider === 'sqlserver' ? 'TOP 1' : 'LIMIT 1');
       if (provider === 'sqlserver') {
-        expect(sql).toContain('CAST(session_id AS VARBINARY(200))');
+        const expectedPred =
+          'session_id = @P1 AND CAST(CAST(session_id AS NVARCHAR(MAX)) AS VARBINARY(MAX)) = CAST(CAST(@P2 AS NVARCHAR(MAX)) AS VARBINARY(MAX))';
+        expect(statsSql).toContain(expectedPred);
+        expect(recoverySql).toContain(expectedPred);
+      } else {
+        expect(statsSql).toContain('session_id = ? AND BINARY session_id = BINARY ?');
+        expect(recoverySql).toContain('session_id = ? AND BINARY session_id = BINARY ?');
       }
+
+      // Even when active count is 0, recovery MUST still run and finalize an interrupted history.
+      prisma.$queryRawUnsafe.mockClear();
+      const t0 = new Date(1700000000000);
+      prisma.$queryRawUnsafe
+        .mockResolvedValueOnce([{ cnt: 0, min_at: null, max_at: null }])
+        .mockResolvedValueOnce([{ history_id: 'hist-interrupted' }]);
+      prisma.aiChatHistory.findFirst
+        .mockResolvedValueOnce({
+          sessionId: 'alice',
+          metadata: { 'dsh-storage:archive-in-progress': true },
+        })
+        .mockResolvedValueOnce({
+          metadata: { 'dsh-storage:archive-in-progress': true },
+          totalTokens: 10n,
+          messageCount: 1,
+          firstMessageAt: t0,
+          lastMessageAt: t0,
+        });
+      prisma.aiChatHistory.findMany.mockResolvedValueOnce([]);
+      prisma.aiMessage.aggregate.mockResolvedValueOnce({
+        _count: { _all: 1 },
+        _min: { createdAt: t0 },
+        _max: { createdAt: t0 },
+      });
+      await expect(backend.archiveSession('alice')).resolves.toBe('hist-interrupted');
+      expect(prisma.$queryRawUnsafe).toHaveBeenCalledTimes(2);
     },
   );
 

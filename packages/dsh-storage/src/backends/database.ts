@@ -816,6 +816,21 @@ export class DatabaseBackend implements StorageBackend {
     });
   }
 
+  /**
+   * Indexed equality plus an exact binary residual predicate for case-insensitive
+   * collations (MySQL and SQL Server). Always takes `[sessionId, sessionId]` as its
+   * first two bind parameters.
+   *
+   * On SQL Server, `session_id` is VARCHAR(100) while the MSSQL driver binds JS
+   * strings as NVARCHAR, so both operands are normalized to NVARCHAR(MAX) before
+   * casting to VARBINARY(MAX) to compare identical UTF-16LE bytes without truncation.
+   */
+  private exactSessionSqlPredicate(): string {
+    return this.config.provider === 'mysql'
+      ? 'session_id = ? AND BINARY session_id = BINARY ?'
+      : 'session_id = @P1 AND CAST(CAST(session_id AS NVARCHAR(MAX)) AS VARBINARY(MAX)) = CAST(CAST(@P2 AS NVARCHAR(MAX)) AS VARBINARY(MAX))';
+  }
+
   private async activeMessageStats(
     tx: any,
     sessionId: string,
@@ -837,16 +852,10 @@ export class DatabaseBackend implements StorageBackend {
 
     // Push COUNT/MIN/MAX into one indexed SQL query with an exact binary residual
     // filter so MySQL/SQL Server CI collations isolate case-only siblings in O(1) calls.
-    const sql =
-      this.config.provider === 'mysql'
-        ? `SELECT COUNT(*) AS cnt, MIN(created_at) AS min_at, MAX(created_at) AS max_at
-           FROM ai_messages
-           WHERE session_id = ? AND BINARY session_id = BINARY ?
-             AND history_id IS NULL AND deleted_at IS NULL`
-        : `SELECT COUNT(*) AS cnt, MIN(created_at) AS min_at, MAX(created_at) AS max_at
-           FROM ai_messages
-           WHERE session_id = @P1 AND CAST(session_id AS VARBINARY(200)) = CAST(@P2 AS VARBINARY(200))
-             AND history_id IS NULL AND deleted_at IS NULL`;
+    const sql = `SELECT COUNT(*) AS cnt, MIN(created_at) AS min_at, MAX(created_at) AS max_at
+      FROM ai_messages
+      WHERE ${this.exactSessionSqlPredicate()}
+        AND history_id IS NULL AND deleted_at IS NULL`;
     const rows = (await tx.$queryRawUnsafe(sql, sessionId, sessionId)) ?? [];
     const row = rows[0];
     return {
@@ -912,34 +921,25 @@ export class DatabaseBackend implements StorageBackend {
     // entire active segment. The final aggregate is the correctness barrier.
     let updated = 0;
     if (this.caseInsensitiveSessionCollation) {
-      let cursorId: string | undefined;
+      const sqlserver = this.config.provider === 'sqlserver';
+      const candidateSql = `SELECT ${sqlserver ? 'TOP 100 ' : ''}id
+        FROM ai_messages
+        WHERE ${this.exactSessionSqlPredicate()}
+          AND history_id IS NULL AND deleted_at IS NULL
+        ORDER BY id ASC${sqlserver ? '' : ' LIMIT 100'}`;
       while (updated < expected) {
-        const candidates =
-          (await client.aiMessage.findMany({
-            where: {
-              sessionId,
-              historyId: null,
-              deletedAt: null,
-              ...(cursorId ? { id: { gt: cursorId } } : {}),
-            },
-            select: { id: true, sessionId: true },
-            orderBy: { id: 'asc' },
-            take: 100,
-          })) ?? [];
+        const candidates = (await client.$queryRawUnsafe(candidateSql, sessionId, sessionId)) ?? [];
         if (candidates.length === 0) break;
-        cursorId = candidates.at(-1).id as string;
-        const matchedIds = candidates
-          .filter((row: any) => matchesSessionId(row.sessionId, sessionId))
-          .map((row: any) => row.id);
-        if (matchedIds.length > 0) {
-          const batch = await client.aiMessage.updateMany({
-            where: { id: { in: matchedIds }, historyId: null, deletedAt: null },
-            data: { historyId },
-          });
-          if (batch.count === 0) break;
-          updated += batch.count;
-        }
-        if (candidates.length < 100) break;
+        const batch = await client.aiMessage.updateMany({
+          where: {
+            id: { in: candidates.map((row: any) => row.id) },
+            historyId: null,
+            deletedAt: null,
+          },
+          data: { historyId },
+        });
+        if (batch.count === 0) break;
+        updated += batch.count;
       }
     } else {
       while (updated < expected) {
@@ -1366,30 +1366,14 @@ export class DatabaseBackend implements StorageBackend {
   private async findInProgressHistoryId(tx: any, sessionId: string): Promise<string | null> {
     let historyId: string | null = null;
     if (this.caseInsensitiveSessionCollation) {
-      let cursorId: string | undefined;
-      const pageSize = 50;
-      for (;;) {
-        const rows =
-          (await tx.aiMessage.findMany({
-            where: { sessionId, historyId: { not: null }, deletedAt: null },
-            orderBy: [{ updatedAt: 'desc' }, { id: 'desc' }],
-            ...(cursorId ? { cursor: { id: cursorId }, skip: 1 } : {}),
-            select: { id: true, sessionId: true, historyId: true },
-            take: pageSize,
-          })) ?? [];
-        if (rows.length === 0) break;
-        const match = rows.find(
-          (row: any) => matchesSessionId(row.sessionId, sessionId) && row.historyId,
-        );
-        if (match) {
-          historyId = match.historyId as string;
-          break;
-        }
-        if (rows.length < pageSize) break;
-        const lastId = rows.at(-1)?.id;
-        if (typeof lastId !== 'string' || lastId === cursorId) break;
-        cursorId = lastId;
-      }
+      const sqlserver = this.config.provider === 'sqlserver';
+      const sql = `SELECT ${sqlserver ? 'TOP 1 ' : ''}history_id
+        FROM ai_messages
+        WHERE ${this.exactSessionSqlPredicate()}
+          AND history_id IS NOT NULL AND deleted_at IS NULL
+        ORDER BY updated_at DESC, id DESC${sqlserver ? '' : ' LIMIT 1'}`;
+      const rows = (await tx.$queryRawUnsafe(sql, sessionId, sessionId)) ?? [];
+      historyId = (rows[0]?.history_id as string | undefined) ?? null;
     } else {
       const latestLinked = await tx.aiMessage.findFirst({
         where: { sessionId, historyId: { not: null }, deletedAt: null },
