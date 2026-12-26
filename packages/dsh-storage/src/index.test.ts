@@ -383,6 +383,47 @@ describe('dsh-storage plugin', () => {
     expect(backend.upsertSession.mock.calls.at(-1)?.[0].messageCount).toBe(2);
   });
 
+  it('keeps an error-only legacy outcome on assistant replay', async () => {
+    apply(ctx, enabledConfig);
+    const backend = backends.instances[0];
+    const session = { id: 's1' };
+    const error = { name: 'failed' };
+    backend.readMessages.mockResolvedValue([
+      { id: 'a1', type: 'model', toolCalls: [{ id: 'c', error }] },
+    ]);
+    const event = assistantEvent('', undefined, 'a1') as any;
+    event.data.message.content.push({ type: 'tool-call', id: 'c', name: 'read', arguments: '{}' });
+    ctx.events.emit('session/event', session, event);
+    await ctx.events.parallel('session/flush', session);
+    expect(backend.upsertEvent.mock.calls[0][0].toolCalls[0]).toMatchObject({ id: 'c', error });
+  });
+
+  it('rejects replay of a completed ID with different arguments', async () => {
+    apply(ctx, enabledConfig);
+    const backend = backends.instances[0];
+    const session = { id: 's' };
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    onTestFinished(() => {
+      log.mockRestore();
+    });
+    backend.readMessages.mockResolvedValue([
+      {
+        id: 'a1',
+        type: 'model',
+        toolCalls: [{ id: 'c', name: 'read', arguments: 'old', result: 42 }],
+      },
+    ]);
+    const event = assistantEvent('', undefined, 'a1') as any;
+    event.data.message.content.push({ type: 'tool-call', id: 'c', name: 'read', arguments: 'new' });
+    ctx.events.emit('session/event', session, event);
+    await ctx.events.parallel('session/flush', session);
+    expect(backend.upsertEvent).not.toHaveBeenCalled();
+    expect(log).toHaveBeenCalledWith(
+      '[dsh-storage] mirror task error:',
+      expect.objectContaining({ message: expect.stringContaining('completed tool call') }),
+    );
+  });
+
   it('preserves a merged result when tool results and the assistant message are redelivered', async () => {
     const rows = new Map<string, any>();
     apply(ctx, enabledConfig);
@@ -502,7 +543,7 @@ describe('dsh-storage plugin', () => {
         type: 'model',
         content: 'old',
         toolCalls: [{ id: 'late' }, { id: 'late2' }, { id: 'shared' }],
-        [Symbol.for('@amaster.ai/dsh-storage/separateToolCalls')]: new Set(['shared']),
+        [Symbol.for('@amaster.ai/dsh-storage/toolWrite')]: { separate: new Set(['shared']) },
       },
     ]);
     backend.readMessages.mockResolvedValue([

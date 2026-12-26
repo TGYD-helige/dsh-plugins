@@ -292,7 +292,7 @@ async function backendOnlyLeg(dbProvider) {
   const pkgUrl = (rel) => new URL(`../../../packages/dsh-storage/${rel}`, import.meta.url);
 
   // 1. Create the tables with the shipped schema variant.
-  const pushSchema = () =>
+  const pushSchema = (databaseUrl = url) =>
     run('pnpm', [
       'dlx',
       'prisma@7.9.1',
@@ -301,7 +301,7 @@ async function backendOnlyLeg(dbProvider) {
       '--schema',
       fileURLToPath(pkgUrl(`prisma/schema.${dbProvider}.prisma`)),
       '--url',
-      url,
+      databaseUrl,
     ]);
   pushSchema();
 
@@ -1908,20 +1908,25 @@ async function backendOnlyLeg(dbProvider) {
 
     if (dbProvider === 'sqlserver') {
       const { createRequire } = await import('node:module');
+      await prisma.$executeRawUnsafe(
+        "IF SCHEMA_ID('tenant_a') IS NULL EXEC('CREATE SCHEMA tenant_a')",
+      );
+      pushSchema(`${url};schema=tenant_a`);
       const { PrismaMssql } = createRequire(pkgUrl('package.json'))('@prisma/adapter-mssql');
       const { mssqlConfig } = await import(pkgUrl('lib/backends/database.js').href);
       const config = mssqlConfig(url);
       config.options.abortTransactionOnError = true;
       const host = createDatabaseBackend({
         provider: dbProvider,
-        adapter: new PrismaMssql(config),
+        adapter: new PrismaMssql(config, { schema: 'tenant_a' }),
       });
       await host.init();
       try {
         const message = {
           id: 'dup',
           sessionId: 'abort-on-error',
-          type: 'user',
+          type: 'model',
+          toolCalls: [{ id: 'c1' }],
           historyId: null,
           content: 'first',
           createdAt: tLegacy,
@@ -1937,6 +1942,74 @@ async function backendOnlyLeg(dbProvider) {
           Number((await host.readSession(message.sessionId)).totalTokens) === 2,
           'rollup did not commit',
         );
+        await host.upsertMessage(
+          mergeToolResult(resultEvent, await host.readToolCallMessages(message.sessionId, 'c1')),
+        );
+        assert(await host.archiveSession(message.sessionId), 'custom schema archive failed');
+        assert(
+          !(await backend.readMessages(message.sessionId, message.id)).length,
+          'wrong schema modified',
+        );
+      } finally {
+        await host.close();
+      }
+    }
+
+    if (dbProvider === 'mysql') {
+      const { createRequire } = await import('node:module');
+      const { PrismaMariaDb } = createRequire(pkgUrl('package.json'))('@prisma/adapter-mariadb');
+      const db = new URL(url);
+      const host = createDatabaseBackend({
+        provider: dbProvider,
+        adapter: new PrismaMariaDb({
+          host: db.hostname,
+          port: Number(db.port || 3306),
+          user: decodeURIComponent(db.username),
+          password: decodeURIComponent(db.password),
+          database: db.pathname.slice(1),
+          foundRows: false,
+        }),
+      });
+      await host.init();
+      try {
+        const message = {
+          id: 'unchanged',
+          sessionId: 'unchanged',
+          type: 'model',
+          metadata: { seq: 1 },
+          content: 'same',
+          historyId: null,
+          createdAt: tLegacy,
+        };
+        for (const totalTokens of [1, 2, 3])
+          await host.upsertEvent(message, {
+            sessionId: message.sessionId,
+            messageCount: 1,
+            totalTokens,
+          });
+        assert(
+          (await host.readSession(message.sessionId)).totalTokens === 3,
+          'unchanged replay rolled back session',
+        );
+        await host.archiveSession(message.sessionId);
+        const key = { scope: 'host', sessionId: message.sessionId, coveredSeq: 1 };
+        await host.commitArchiveRevision({
+          ...key,
+          expectedRevision: 0,
+          destinationId: 'test',
+          objectKey: 'test',
+          relativePath: 'test',
+          sha256: 'a'.repeat(64),
+          sizeBytes: 1,
+          attachments: [],
+          provenance: 'native',
+        });
+        const cleanup = await host.pruneArchivedMessages({
+          ...key,
+          expectedRevision: 1,
+          verifiedMessageEvents: [{ id: message.id, seq: 1 }],
+        });
+        assert(cleanup.prunedCount === 1, 'same-second MySQL lock lost an unchanged model');
       } finally {
         await host.close();
       }
@@ -2068,6 +2141,15 @@ async function backendOnlyLeg(dbProvider) {
         const [withoutCalls] = await writer.readMessages(sessionId, assistant.id);
         const resultCalls = [{ id: 'done', result: { ok: true } }];
         await writer.upsertMessage({ ...assistant, toolCalls: resultCalls });
+        await rejects(
+          () =>
+            writer.upsertEvent(
+              assistant,
+              { sessionId, messageCount: 1, totalTokens: 0 },
+              structuredClone(withoutCalls),
+            ),
+          /snapshot required/,
+        );
         for (const previous of [null, withoutCalls]) {
           await rejects(
             () =>
@@ -2085,6 +2167,44 @@ async function backendOnlyLeg(dbProvider) {
         );
         assert(!(await writer.readSession(sessionId)), 'stale replay created a rollup');
       }
+
+      // Independent writers can receive different results from the same snapshot.
+      const dual = {
+        sessionId: 'dual',
+        id: 'dual',
+        historyId: null,
+        type: 'model',
+        content: '',
+        createdAt: tLegacy,
+        toolCalls: [{ id: 'c1' }, { id: 'c2' }],
+      };
+      await backend.upsertMessage(dual);
+      const first = mergeToolResult(resultEvent, await backend.readToolCallMessages('dual', 'c1'));
+      const second = mergeToolResult(
+        { type: 'tool/result', data: { message: { toolCallId: 'c2', content: [] } } },
+        await legGuard.readToolCallMessages('dual', 'c2'),
+      );
+      const conflicting = mergeToolResult(
+        { type: 'tool/result', data: { message: { toolCallId: 'c1', content: [] } } },
+        await legGuard.readToolCallMessages('dual', 'c1'),
+      );
+      await backend.upsertMessage(first);
+      const dualSession = { sessionId: 'dual', messageCount: 1, totalTokens: 2 };
+      await legGuard.upsertEvent(second, dualSession);
+      await rejects(
+        () => legGuard.upsertEvent(conflicting, { ...dualSession, totalTokens: 99 }),
+        /source changed/,
+      );
+      const [both] = await backend.readMessages('dual', 'dual');
+      deepStrictEqual(
+        both.toolCalls.map((c) => c.result.toolCallId),
+        ['c1', 'c2'],
+      );
+      deepStrictEqual(both.metadata.attachments, first.metadata.attachments);
+      assert(
+        (await backend.readSession('dual')).totalTokens === 2,
+        'conflicting write changed rollup',
+      );
 
       // A legacy row can have SQL NULL metadata until replay adds the model source.
       const emptyMeta = {
@@ -2327,6 +2447,33 @@ async function backendOnlyLeg(dbProvider) {
         await ctx.events.parallel('session/flush', session);
         deepStrictEqual({ scans, writes }, { scans: 1, writes: 3 });
 
+        const deep = { id: 'deep-batch' };
+        ctx.get('dshStorage').bindSession(deep, 'owner');
+        await backend.upsertMessage({
+          ...dual,
+          sessionId: deep.id,
+          id: 'older',
+          toolCalls: lateCalls,
+        });
+        await backend.upsertMessage({
+          ...dual,
+          sessionId: deep.id,
+          id: 'newer',
+          createdAt: new Date(tLegacy.getTime() + 1000),
+          toolCalls: Array.from({ length: 101 }, (_, i) => ({ id: `noise${i}` })),
+        });
+        for (const { id: toolCallId } of lateCalls)
+          ctx.events.emit('session/event', deep, {
+            type: 'tool/result',
+            data: { message: { toolCallId, content: [] } },
+          });
+        await ctx.events.parallel('session/flush', deep);
+        deepStrictEqual({ scans, writes }, { scans: 2, writes: 4 });
+        assert(
+          (await backend.readMessages(deep.id, 'older'))[0].toolCalls.every((c) => c.result),
+          'incomplete deep batch',
+        );
+
         for (const rawFirst of [false, true]) {
           const coldSession = { id: rawFirst ? 'cold-redirect' : 'cold-overlap' };
           ctx.get('dshStorage').bindSession(coldSession, 'owner');
@@ -2451,6 +2598,87 @@ async function backendOnlyLeg(dbProvider) {
         (await legGuard.archiveSession(replay.sessionId)) === interrupted.id,
         'replay hid an unfinished archive after its last batch',
       );
+
+      // A pre-upgrade writer reads only the session hash, including after archival.
+      for (const sessionId of ['rollback-raw', 'rollback-pair', 'rollback-live']) {
+        const duplicate = sessionId !== 'rollback-raw';
+        const old = {
+          ...dual,
+          sessionId,
+          id: sessionId,
+          toolCalls: [...dual.toolCalls, { id: 'error', error: { name: 'failed' } }],
+        };
+        await prisma.aiMessage.create({
+          data: {
+            ...old,
+            toolCalls: legacyJson(old.toolCalls),
+            metadata: legacyJson({ id: old.id }),
+          },
+        });
+        const hit = await backend.readToolCallMessages(sessionId, 'c1');
+        await backend.upsertMessage(mergeToolResult(resultEvent, hit));
+        if (duplicate)
+          await backend.upsertMessage({
+            ...old,
+            toolCalls: [{ id: 'c1' }, { id: 'c2', result: 42 }, { id: 'error' }],
+          });
+        const live = sessionId === 'rollback-live';
+        const hid = live ? null : await backend.archiveSession(sessionId);
+        assert(live || hid, 'missing history for rollback');
+        await backend.prepareMessageRollback(sessionId, old.id);
+        await backend.prepareMessageRollback(sessionId, old.id);
+        if (live) {
+          const active = await prisma.aiMessage.findMany({
+            where: { sessionId, deletedAt: null, historyId: null, type: 'model' },
+          });
+          deepStrictEqual(
+            active.map((row) => row.id),
+            [pkOf(sessionId, old.id)],
+          );
+        }
+        const [visible] = await backend.readMessages(sessionId, old.id);
+        assert(
+          visible?.historyId === hid && visible.toolCalls[0].result.toolCallId === 'c1',
+          'old reader lost result',
+        );
+        assert(visible.toolCalls[2].error.name === 'failed', 'error-only legacy outcome lost');
+        if (duplicate) assert(visible.toolCalls[1].result === 42, 'existing result lost');
+        deepStrictEqual(visible.metadata.attachments, first.metadata.attachments);
+      }
+
+      const held = await prisma.aiChatHistory.create({
+        data: {
+          sessionId: 'hold',
+          metadata: legacyJson({ 'dsh-storage:archive-in-progress': true }),
+        },
+      });
+      await prisma.aiMessage.create({
+        data: {
+          id: 'held-other',
+          sessionId: 'Hold',
+          historyId: held.id,
+          type: 'user',
+          content: 'evidence',
+          createdAt: tLegacy,
+        },
+      });
+      await backend.upsertMessage({ ...dual, sessionId: 'hold', id: 'safe' });
+      await rejects(
+        () => backend.quarantineInterruptedArchive('Hold', held.id, 1, 'held-other'),
+        /owner/,
+      );
+      await rejects(
+        () => backend.quarantineInterruptedArchive('hold', held.id, 2, 'held-other'),
+        /count/,
+      );
+      await backend.quarantineInterruptedArchive('hold', held.id, 1, 'held-other');
+      const evidence = await prisma.aiMessage.findUnique({ where: { id: 'held-other' } });
+      assert(
+        evidence.deletedAt && evidence.historyId === held.id && evidence.content === 'evidence',
+        'lost quarantined link',
+      );
+      assert((await backend.archiveSession('hold')) !== held.id, 'quarantined history reused');
+      assert((await backend.readMessages('hold', 'safe'))[0].historyId, 'active row still blocked');
 
       // Older case-insensitive linking could attach a sibling to an interrupted archive.
       const history = await prisma.aiChatHistory.create({

@@ -18,6 +18,7 @@
  * @module dsh-storage
  */
 
+import { isDeepStrictEqual } from 'node:util';
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-session';
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence';
@@ -68,6 +69,7 @@ import {
   type DatabaseProvider,
 } from './backends/database.js';
 import { compressionSnapshot } from './compaction.js';
+import { mergeAttachments } from './message-results.js';
 import { mergeToolResult, projectEvent, toolResultCallId, usageSampleOf } from './projector.js';
 import { SessionScopeRegistry } from './scope-registry.js';
 import type {
@@ -87,7 +89,7 @@ import type {
   VerifiedCompactionCheckpoint,
   VerifiedToolResult,
 } from './types.js';
-import { newerToolCalls, separateToolCalls } from './types.js';
+import { toolWrite } from './types.js';
 
 export type {
   ArchiveDestination,
@@ -534,6 +536,7 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
     backend: StorageBackend,
     sessionId: string,
     callId: string,
+    batch: ToolResultBatch,
     messageId?: string,
   ): Promise<MessageRow[]> {
     if (messageId) {
@@ -553,7 +556,9 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       return active ? [active] : [];
     }
     // Cold resume and eviction fall back to bounded database candidate pages.
-    return backend.readToolCallMessages(sessionId, callId);
+    if (batch.events.length === 1) return backend.readToolCallMessages(sessionId, callId);
+    const ids = new Set(batch.events.map(toolResultCallId).filter((id): id is string => !!id));
+    return backend.readToolCallMessages(sessionId, callId, ids);
   }
 
   // Per-(scope, session) serialization: all event processing for one session runs
@@ -863,7 +868,7 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       const knownOwner =
         resultId && batch ? knownMessageId(scopedKey, session, batch, resultId) : undefined;
       const storedRows = resultId
-        ? await readToolResultRows(backend, sessionId, resultId, knownOwner)
+        ? await readToolResultRows(backend, sessionId, resultId, batch, knownOwner)
         : row
           ? await backend.readMessages(sessionId, row.id)
           : [];
@@ -882,8 +887,8 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
           if (
             !callId ||
             ((knownOwner || owner) && owner !== row.id) ||
-            row[newerToolCalls]?.has(callId) ||
-            row[separateToolCalls]?.has(callId) ||
+            row[toolWrite]?.newer?.has(callId) ||
+            row[toolWrite]?.separate?.has(callId) ||
             !Array.isArray(row.toolCalls) ||
             !row.toolCalls.some((call: any) => call?.id === callId)
           )
@@ -895,37 +900,34 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
       const existing = row && storedRows.find((storedRow) => storedRow.id === row?.id);
       if (event?.type === 'assistant/message' && row && existing) {
         if (Array.isArray(row.toolCalls)) {
+          const byId = new Map(
+            (Array.isArray(existing.toolCalls) ? existing.toolCalls : []).map((call) => [
+              call?.id,
+              call,
+            ]),
+          );
           row.toolCalls = row.toolCalls.map((call: any) => {
-            const previous = Array.isArray(existing.toolCalls)
-              ? existing.toolCalls.find((storedCall: any) => storedCall?.id === call?.id)
-              : undefined;
-            return previous && 'result' in previous
-              ? {
-                  ...call,
-                  result: previous.result,
-                  ...(previous.error ? { error: previous.error } : {}),
-                }
-              : call;
+            const previous = byId.get(call?.id);
+            if (previous?.result === undefined && previous?.error === undefined) return call;
+            if (
+              (previous.name !== undefined && previous.name !== call.name) ||
+              (previous.arguments !== undefined &&
+                !isDeepStrictEqual(previous.arguments, call.arguments))
+            )
+              throw new Error('dsh-storage: replay changed a completed tool call');
+            return {
+              ...call,
+              ...(previous.result !== undefined ? { result: previous.result } : {}),
+              ...(previous.error !== undefined ? { error: previous.error } : {}),
+            };
           });
         }
-        const existingAttachments = Array.isArray(existing.metadata?.attachments)
-          ? (existing.metadata.attachments as TypedAttachmentRef[])
-          : [];
-        if (existingAttachments.length > 0) {
-          const currentAttachments = Array.isArray(row.metadata?.attachments)
-            ? (row.metadata.attachments as TypedAttachmentRef[])
-            : [];
-          const seen = new Set(currentAttachments.map((a) => `${a.kind}:${a.ref.attachmentId}`));
-          const mergedAttachments = [...currentAttachments];
-          for (const item of existingAttachments) {
-            const k = `${item.kind}:${item.ref.attachmentId}`;
-            if (!seen.has(k)) {
-              seen.add(k);
-              mergedAttachments.push(item);
-            }
-          }
-          row.metadata = { ...(row.metadata ?? {}), attachments: mergedAttachments };
-        }
+        const attachments = existing.metadata?.attachments;
+        if (Array.isArray(attachments) && attachments.length)
+          row.metadata = {
+            ...row.metadata,
+            attachments: mergeAttachments(row.metadata?.attachments, attachments),
+          };
       }
       if (!row && event?.type === 'tool/result') {
         console.error('[dsh-storage] no matching model tool call for result');
@@ -1000,7 +1002,7 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
           }
         } else {
           for (const call of row.toolCalls)
-            if (typeof call?.id === 'string' && !row[newerToolCalls]?.has(call.id))
+            if (typeof call?.id === 'string' && !row[toolWrite]?.newer?.has(call.id))
               rememberToolCall(scopedKey, call.id, row.id, Boolean(batch));
         }
       }

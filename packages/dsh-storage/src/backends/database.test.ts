@@ -29,6 +29,7 @@ const prismaMock = vi.hoisted(() => {
       create: vi.fn(),
       updateMany: vi.fn(),
     };
+    $queryRaw = vi.fn(async () => []);
     $queryRawUnsafe = vi.fn(async () => []);
     $executeRawUnsafe = vi.fn(async () => 0);
     $transaction = vi.fn(async (run: (client: PrismaClient) => Promise<unknown>) => run(this));
@@ -109,6 +110,60 @@ describe('DatabaseBackend', () => {
     expect(prisma.options).toEqual({ adapter: expect.any(adapterMocks.PrismaLibSql) });
     expect(adapterMocks.calls.sqlite).toEqual([{ url }]);
     expect(prisma.$connect).toHaveBeenCalledTimes(1);
+  });
+
+  it('reserves SQL Server keys and scans in the schema reported by the connected adapter', async () => {
+    const adapter = {
+      provider: 'sqlserver',
+      adapterName: 'test',
+      connect: async () => ({ getConnectionInfo: () => ({ schemaName: 'tenant]?a' }) }),
+    };
+    backend = new DatabaseBackend({ provider: 'sqlserver', adapter });
+    await backend.init();
+    const prisma = prismaMock.instances[0];
+    await prisma.options.adapter.connect();
+    prisma.$transaction.mockImplementation((fn: any) => fn({ ...prisma }));
+    await backend.upsertEvent(messageRow, sessionRow);
+    await backend.readToolCallMessages('s1', 'call');
+    expect(prisma.$queryRawUnsafe).toHaveBeenCalledTimes(2);
+    for (const [query] of prisma.$queryRawUnsafe.mock.calls)
+      expect(query).toContain('FROM [tenant]]?a].ai_messages');
+  });
+
+  it('accepts a zero-change MySQL replay only when the guarded row still matches', async () => {
+    backend = new DatabaseBackend({
+      provider: 'mysql',
+      adapter: { provider: 'mysql', adapterName: 'mock', connect: async () => ({}) },
+    });
+    await backend.init();
+    const prisma = prismaMock.instances[0];
+    const id = createHash('sha256').update('message s1\0m1').digest('hex').slice(0, 36);
+    prisma.aiMessage.create.mockRejectedValue({ code: 'P2002' });
+    prisma.$queryRawUnsafe.mockResolvedValue([{ id, session_id: 's1', meta_id: 'm1' }]);
+    prisma.aiMessage.updateMany.mockResolvedValue({ count: 0 });
+    prisma.aiMessage.findFirst
+      .mockResolvedValueOnce({ id, sessionId: 's1' })
+      .mockResolvedValueOnce(null);
+    await backend.upsertEvent(messageRow, sessionRow);
+    await expect(backend.upsertEvent(messageRow, sessionRow)).rejects.toThrow(/different session/);
+    expect(prisma.aiChatHistory.create).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a lossy SQL Server identity before committing a new row', async () => {
+    backend = new DatabaseBackend({
+      provider: 'sqlserver',
+      url: 'sqlserver://host;database=db;user=u;password=p',
+    });
+    await backend.init();
+    const prisma = prismaMock.instances[0];
+    prisma.dshSessionArchive.findUnique.mockResolvedValue(null);
+    prisma.dshSessionArchive.create.mockResolvedValue({ scope: '?', sessionId: 's' });
+    await expect(backend.recordArchiveBlocked('甲', 's', 'blocked')).rejects.toThrow(/represent/);
+    prisma.aiMessage.create.mockResolvedValue({ id: 'k', sessionId: '?' });
+    await expect(backend.upsertMessage({ ...messageRow, sessionId: '甲' })).rejects.toThrow(
+      /represent/,
+    );
+    expect(prisma.$transaction).toHaveBeenCalledTimes(2);
   });
 
   it('does not retain a failed connection and can initialize again', async () => {
@@ -544,7 +599,7 @@ describe('DatabaseBackend', () => {
     const { data, skipDuplicates } = prisma.aiMessage.createMany.mock.calls[0][0];
     expect(skipDuplicates).toBe(true);
     expect(prisma.aiMessage.updateMany).toHaveBeenCalledWith({
-      where: { id: data[0].id, sessionId: messageRow.sessionId },
+      where: { id: data[0].id, sessionId: messageRow.sessionId, deletedAt: null },
       data: expect.objectContaining({ content: messageRow.content }),
     });
     expect(prisma.aiChatHistory.create).toHaveBeenCalledTimes(1);
@@ -1917,13 +1972,24 @@ describe('DatabaseBackend', () => {
       /adapter/i,
     );
 
-    const hostAdapter = { kind: 'host-pool-adapter', maxConnections: 4 };
+    expect(() => createDatabaseBackend({ provider: 'postgresql', adapter: {} as any })).toThrow(
+      /adapter/,
+    );
+    const hostAdapter = {
+      provider: 'postgres',
+      adapterName: 'host-pool-adapter',
+      connect: async () => ({}),
+    };
+    expect(() => createDatabaseBackend({ provider: 'mysql', adapter: hostAdapter })).toThrow(
+      /adapter/,
+    );
     const created = createDatabaseBackend({ provider: 'postgresql', adapter: hostAdapter });
     await created.init?.();
     await created.init?.(); // idempotent
 
     expect(prismaMock.instances).toHaveLength(1);
-    expect(prismaMock.instances[0].options).toEqual({ adapter: hostAdapter });
+    await prismaMock.instances[0].options.adapter.connect();
+    expect(prismaMock.instances[0].options.adapter.provider).toBe('postgres');
     expect(prismaMock.instances[0].$connect).toHaveBeenCalledTimes(1);
     expect(adapterMocks.calls.pg).toHaveLength(0);
     await created.close?.();
@@ -2632,7 +2698,7 @@ describe('DatabaseBackend', () => {
     });
     expect(prisma.$executeRawUnsafe).not.toHaveBeenCalled();
     expect(prisma.aiMessage.updateMany).toHaveBeenCalledWith({
-      where: { id: pgHashedId, sessionId: 's1' },
+      where: { id: pgHashedId, sessionId: 's1', deletedAt: null },
       data: expect.objectContaining({ content: 'hello' }),
     });
     expect(prisma.aiChatHistory.create).toHaveBeenCalledTimes(1);

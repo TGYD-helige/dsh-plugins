@@ -6,20 +6,17 @@
  * the source project's tables.
  */
 
-// Internal hint for rows whose other calls may have a different write target.
-// Never serialized into the host's message metadata.
-export const separateToolCalls = Symbol.for('@amaster.ai/dsh-storage/separateToolCalls');
-
-// Cold scans cannot cache a sibling call seen on a more recent message.
-export const newerToolCalls = Symbol.for('@amaster.ai/dsh-storage/newerToolCalls');
-
-export const mergedToolResult = Symbol.for('@amaster.ai/dsh-storage/mergedToolResult');
+// Shared across separately installed plugin/backend copies, never serialized.
+export const toolWrite = Symbol.for('@amaster.ai/dsh-storage/toolWrite');
 
 /** One row in `ai_messages`. */
 export interface MessageRow {
-  readonly [newerToolCalls]?: ReadonlySet<string>;
-  readonly [mergedToolResult]?: true;
-  readonly [separateToolCalls]?: ReadonlySet<string>;
+  readonly [toolWrite]?: {
+    /** Same logical ID but a different physical row. */
+    readonly separate?: ReadonlySet<string>;
+    /** A newer message may own this call. Do not batch or cache it. */
+    readonly newer?: ReadonlySet<string>;
+  };
   id: string;
   sessionId: string;
   historyId: string | null;
@@ -64,7 +61,11 @@ export interface StorageBackend {
     lookup?: { toolCallId: string },
   ): Promise<MessageRow[]>;
   /** Find the newest active model message containing this exact tool call. Tool lookups may omit thoughts and tokens. */
-  readToolCallMessages(sessionId: string, callId: string): Promise<MessageRow[]>;
+  readToolCallMessages(
+    sessionId: string,
+    callId: string,
+    batchIds?: ReadonlySet<string>,
+  ): Promise<MessageRow[]>;
   upsertMessage(row: MessageRow): Promise<void>;
   upsertSession(row: SessionRow): Promise<void>;
   /** Persist event and rollup atomically. An assistant snapshot guards against intervening results. Pass null for an observed miss, omit for an unconditional projection. */
