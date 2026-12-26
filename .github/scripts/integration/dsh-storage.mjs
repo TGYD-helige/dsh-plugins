@@ -18,7 +18,7 @@
  *   exit   : non-zero on any failure
  */
 
-import { deepStrictEqual } from 'node:assert/strict';
+import { deepStrictEqual, rejects } from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -1660,7 +1660,7 @@ async function backendOnlyLeg(dbProvider) {
   // (including MySQL/SQL Server CI collations), and opt-in legacyMessageIds writeback
   // across backend recreation.
   {
-    const { createDatabaseBackend } = await import(pkgUrl('lib/index.js').href);
+    const { createDatabaseBackend, apply } = await import(pkgUrl('lib/index.js').href);
     const isoBackend = createDatabaseBackend({ provider: dbProvider, url });
     await isoBackend.init();
     try {
@@ -1732,6 +1732,21 @@ async function backendOnlyLeg(dbProvider) {
 
       const upperArchivedId = await isoBackend.archiveSession(upperSid);
       assert(upperArchivedId, 'expected upper case-only session archive id');
+
+      const linked = await prisma.aiMessage.findMany({
+        where: { sessionId: upperSid },
+        select: { sessionId: true, historyId: true },
+      });
+      assert(
+        linked.some((row) => row.sessionId === upperSid && row.historyId === upperArchivedId),
+        'target message was not linked',
+      );
+      if (dbProvider === 'mysql') {
+        assert(
+          linked.some((row) => row.sessionId === lowerSid && row.historyId === null),
+          'expected case-insensitive MySQL lookup with an unlinked sibling',
+        );
+      }
 
       // Archiving upperSid must leave lowerSid active messages and rollup untouched.
       const lowerActive = await isoBackend.readToolCallMessages(lowerSid, 'case-call-1');
@@ -1890,6 +1905,108 @@ async function backendOnlyLeg(dbProvider) {
       const { createHash } = await import('node:crypto');
       const pkOf = (sid, mid) =>
         createHash('sha256').update(`message ${sid}\0${mid}`).digest('hex').slice(0, 36);
+      // A replay may already have written a second copy under the hashed PK.
+      const sid = 'legacy-tool-owner';
+      const original = {
+        sessionId: sid,
+        type: 'model',
+        createdAt: tLegacy,
+        metadata: legacyJson({ id: 'm' }),
+      };
+      const calls = [{ id: 'current', result: { keep: true } }, { id: 'shared' }];
+      await prisma.aiMessage.create({
+        data: {
+          ...original,
+          id: 'm',
+          content: 'old',
+          toolCalls: legacyJson([{ id: 'late' }, { id: 'shared' }]),
+        },
+      });
+      await prisma.aiMessage.create({
+        data: { ...original, id: pkOf(sid, 'm'), content: 'current', toolCalls: legacyJson(calls) },
+      });
+      const [cold] = await legGuard.readToolCallMessages(sid, 'shared');
+      assert(cold?.content === 'current', 'cold lookup missed the canonical shared call');
+      const { createRequire } = await import('node:module');
+      const { Context } = await import(
+        createRequire(pkgUrl('package.json')).resolve('@deepseek-ai/cordis')
+      );
+      const ctx = new Context();
+      try {
+        apply(ctx, {
+          enabled: true,
+          database: { enabled: true, provider: dbProvider, url, legacyMessageIds: true },
+        });
+        const session = { id: sid };
+        for (const toolCallId of ['late', 'shared']) {
+          ctx.events.emit('session/event', session, {
+            type: 'tool/result',
+            data: { message: { toolCallId, content: [] } },
+          });
+        }
+        await ctx.events.parallel('session/flush', session);
+      } finally {
+        await ctx.fiber.dispose();
+      }
+      const [current] = await legGuard.readMessages(sid, 'm');
+      assert(current.content === 'current', 'late result overwrote the newer hashed message');
+      deepStrictEqual(current.toolCalls[0], calls[0]);
+      const [late] = await legGuard.readToolCallMessages(sid, 'late');
+      assert(
+        late.toolCalls[0].result?.toolCallId === 'late',
+        'late result missed its original row',
+      );
+      assert(
+        current.toolCalls[1].result?.toolCallId === 'shared',
+        'batched result missed its canonical row',
+      );
+
+      if (dbProvider !== 'sqlserver') {
+        const id = 'encoded-metadata';
+        await prisma.aiMessage.create({
+          data: {
+            ...original,
+            id,
+            content: 'preserve',
+            metadata: JSON.stringify({ id: 'different' }),
+          },
+        });
+        deepStrictEqual(await legGuard.readMessages(sid, id), []);
+        await rejects(
+          () =>
+            legGuard.upsertMessage({
+              sessionId: sid,
+              type: 'user',
+              createdAt: tLegacy,
+              id,
+              content: 'overwrite',
+            }),
+          /invalid metadata/i,
+        );
+        const preserved = await prisma.aiMessage.findUnique({ where: { id } });
+        assert(preserved.content === 'preserve', 'overwrote encoded metadata owner');
+      }
+
+      // Older case-insensitive linking could attach a sibling to an interrupted archive.
+      const history = await prisma.aiChatHistory.create({
+        data: {
+          sessionId: 'mixed',
+          metadata: legacyJson({ 'dsh-storage:archive-in-progress': true }),
+        },
+      });
+      for (const [id, sessionId, historyId] of [
+        ['mixed-own', 'mixed', history.id],
+        ['mixed-other', 'Mixed', history.id],
+        ['mixed-new', 'mixed', null],
+      ]) {
+        await prisma.aiMessage.create({
+          data: { id, sessionId, historyId, type: 'user', content: id, createdAt: tLegacy },
+        });
+      }
+      await rejects(() => legGuard.archiveSession('mixed'), /different session/i);
+      const pending = await prisma.aiMessage.findUnique({ where: { id: 'mixed-new' } });
+      assert(pending.historyId === null, 'mixed archive attached a new message');
+
       const guardSessA = 'legacy-guard-a';
       const guardSessB = 'legacy-guard-b';
       await legGuard.upsertMessage({

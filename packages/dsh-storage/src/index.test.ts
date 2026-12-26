@@ -491,6 +491,38 @@ describe('dsh-storage plugin', () => {
     },
   );
 
+  it('honors independent tool lookups requested by a separately installed backend', async () => {
+    onTestFinished(() => ctx.fiber.dispose());
+    apply(ctx, enabledConfig);
+    const backend = backends.instances[0];
+    // The host and the plugin may load different copies of dsh-storage.
+    backend.readToolCallMessages.mockResolvedValueOnce([
+      {
+        id: 'm',
+        type: 'model',
+        content: 'old',
+        toolCalls: [{ id: 'late' }, { id: 'shared' }],
+        [Symbol.for('@amaster.ai/dsh-storage/singleToolResult')]: true,
+      },
+    ]);
+    backend.readMessages.mockResolvedValue([
+      { id: 'm', type: 'model', content: 'current', toolCalls: [{ id: 'shared' }] },
+    ]);
+    const session = { id: 's' };
+    for (const toolCallId of ['late', 'shared']) {
+      ctx.events.emit(
+        'session/event',
+        session,
+        ev('tool/result', { message: { toolCallId, content: [] } }),
+      );
+    }
+    await ctx.events.parallel('session/flush', session);
+    expect(backend.upsertEvent.mock.calls.map(([row]: any[]) => row.content)).toEqual([
+      'old',
+      'current',
+    ]);
+  });
+
   it('keeps message groups ordered and continues after a failed merged write', async () => {
     apply(ctx, enabledConfig);
     const backend = backends.instances[0];
@@ -626,6 +658,38 @@ describe('dsh-storage plugin', () => {
     await ctx.events.parallel('session/flush', session);
     expect(backend.readMessages).toHaveBeenCalledExactlyOnceWith('s1', 'restored-message');
     expect(backend.readToolCallMessages).not.toHaveBeenCalled();
+  });
+
+  it('skips archived copies when a resumed session resolves the call by message ID', async () => {
+    onTestFinished(() => ctx.fiber.dispose());
+    apply(ctx, enabledConfig);
+    const backend = backends.instances[0];
+    const row = {
+      id: 'm',
+      sessionId: 's',
+      type: 'model',
+      historyId: null,
+      content: 'active',
+      toolCalls: [{ id: 'call' }],
+    };
+    backend.readMessages.mockResolvedValue([{ ...row, historyId: 'history', content: 'archived' }]);
+    backend.readToolCallMessages.mockResolvedValue([row]);
+    const session = {
+      id: 's',
+      deriveMessages: () => [
+        { role: 'assistant', id: 'm', content: [{ type: 'tool-call', id: 'call' }] },
+      ],
+    };
+    ctx.events.emit(
+      'session/event',
+      session,
+      ev('tool/result', { message: { toolCallId: 'call', content: [] } }),
+    );
+    await ctx.events.parallel('session/flush', session);
+    expect(backend.upsertEvent.mock.calls[0][0]).toMatchObject({
+      historyId: null,
+      content: 'active',
+    });
   });
 
   it('does not query message history when a tool result has no call id', async () => {

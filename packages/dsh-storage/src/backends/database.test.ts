@@ -360,7 +360,9 @@ describe('DatabaseBackend', () => {
       "FORMAT(created_at, 'yyyy-MM-ddTHH:mm:ss.fffffff') AS sort_time",
     );
     const [nextSql, ...params] = prisma.$queryRawUnsafe.mock.calls[1];
-    expect(nextSql).toContain('created_at < @P');
+    expect(nextSql).toContain('created_at < @P3');
+    expect(nextSql).toContain('VARBINARY');
+    expect(params.slice(0, 2)).toEqual(['s1', 's1']);
     expect(params).toContainEqual(boundary);
     expect(prisma.aiMessage.findMany.mock.calls[0][0].where.id).toBe('target');
   });
@@ -1005,7 +1007,9 @@ describe('DatabaseBackend', () => {
     prisma.aiChatHistory.update
       .mockRejectedValueOnce(new Error('final update failed'))
       .mockResolvedValue({ id: 'history-1' });
-    prisma.aiMessage.findFirst.mockResolvedValue({ historyId: 'history-1' });
+    prisma.aiMessage.findFirst.mockImplementation(({ where }: any) =>
+      where.historyId === 'history-1' ? null : { historyId: 'history-1' },
+    );
     prisma.aiMessage.findMany.mockResolvedValue([{ id: 'a1' }, { id: 'a2' }]);
     prisma.aiMessage.updateMany.mockResolvedValue({ count: 2 });
 
@@ -2081,7 +2085,8 @@ describe('DatabaseBackend', () => {
         _max: { createdAt: t0 },
       });
       await expect(backend.archiveSession('alice')).resolves.toBe('hist-interrupted');
-      expect(prisma.$queryRawUnsafe).toHaveBeenCalledTimes(2);
+      expect(prisma.$queryRawUnsafe).toHaveBeenCalledTimes(3);
+      expect(prisma.$queryRawUnsafe.mock.calls[2][0]).toContain('NOT (session_id');
     },
   );
 
@@ -2204,7 +2209,7 @@ describe('DatabaseBackend', () => {
       toolCalls: [{ id: 'call-1', result: { ok: true } }],
     });
     expect(prisma.$queryRawUnsafe.mock.calls.at(-1)?.[0]).toMatch(
-      /^SELECT id, session_id, deleted_at, CASE\b.*AS meta_id FROM ai_messages\b/i,
+      /^SELECT id, session_id, deleted_at, CASE\b.*AS meta_id, .*AS invalid_metadata FROM ai_messages\b/i,
     );
     expect(prisma.aiMessage.updateMany).toHaveBeenCalledWith({
       where: { id: 'legacy-m1', sessionId: 'SessionA', deletedAt: null },

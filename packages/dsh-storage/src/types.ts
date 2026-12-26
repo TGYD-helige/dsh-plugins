@@ -6,6 +6,10 @@
  * the source project's tables.
  */
 
+// Internal hint for rows whose other calls may have a different write target.
+// Never serialized into the host's message metadata.
+export const singleToolResult = Symbol.for('@amaster.ai/dsh-storage/singleToolResult');
+
 /** One row in `ai_messages`. */
 export interface MessageRow {
   id: string;

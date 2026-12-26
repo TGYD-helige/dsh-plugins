@@ -832,7 +832,10 @@ describe('dsh-storage dynamic database resolution', () => {
     const maxConcurrentLeases = 1;
     let activeLeases = 0;
     let peakLeases = 0;
-    let waitedCount = 0;
+    let signalQueued!: () => void;
+    const queued = new Promise<void>((resolve) => {
+      signalQueued = resolve;
+    });
     const waiters: Array<() => void> = [];
 
     let releaseInFlight!: () => void;
@@ -853,7 +856,7 @@ describe('dsh-storage dynamic database resolution', () => {
     const resolver: DshStorageResolverService = {
       leaseBackend: vi.fn(async () => {
         while (activeLeases >= maxConcurrentLeases) {
-          waitedCount++;
+          signalQueued();
           await new Promise<void>((resolve) => waiters.push(resolve));
         }
         activeLeases++;
@@ -898,11 +901,8 @@ describe('dsh-storage dynamic database resolution', () => {
       const retiredRef = activeTarget;
       activeTarget = nextTarget;
       ctx.emit('session/event', s2 as any, userEvent('after-rotation', 'm2') as any);
-      await Promise.resolve();
-      await Promise.resolve();
-
+      await queued;
       // s2 is queued waiting on the connection budget; retired backend stays open until s1 finishes.
-      expect(waitedCount).toBeGreaterThanOrEqual(1);
       expect(retiredRef.closed).toBe(false);
       expect(backendOld.close).not.toHaveBeenCalled();
 

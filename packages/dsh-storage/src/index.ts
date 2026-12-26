@@ -87,6 +87,7 @@ import type {
   VerifiedCompactionCheckpoint,
   VerifiedToolResult,
 } from './types.js';
+import { singleToolResult } from './types.js';
 
 export type {
   ArchiveDestination,
@@ -528,13 +529,16 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
     }
     if (messageId) {
       const rows = await backend.readMessages(sessionId, messageId);
-      if (
-        rows.some(
-          (row) =>
-            Array.isArray(row.toolCalls) && row.toolCalls.some((call) => call?.id === callId),
-        )
-      )
-        return rows;
+      // readMessages also returns archived rows for redelivery. Only an
+      // active model call can satisfy the same lookup as readToolCallMessages.
+      const active = rows.find(
+        (row) =>
+          row.historyId == null &&
+          row.type === 'model' &&
+          Array.isArray(row.toolCalls) &&
+          row.toolCalls.some((call) => call?.id === callId),
+      );
+      if (active) return [active];
     }
     // Cold resume and eviction fall back to bounded database candidate pages.
     const rows = await backend.readToolCallMessages(sessionId, callId);
@@ -858,7 +862,8 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
           row &&
           batch &&
           processedThrough !== undefined &&
-          processedThrough + 1 < batch.events.length
+          processedThrough + 1 < batch.events.length &&
+          !(singleToolResult in row)
         ) {
           const following = batch.events[processedThrough + 1];
           const callId = toolResultCallId(following);

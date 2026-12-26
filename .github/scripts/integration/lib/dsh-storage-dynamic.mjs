@@ -117,8 +117,16 @@ async function emitEvent(ctx, session, type, data, opts) {
   return ev;
 }
 
-async function readSessionMessages(backend, sessionId) {
-  const rows = await backend.client().aiMessage.findMany({
+// Independent test observers inspect physical rows, including duplicates that
+// the packed consumer's single-message API intentionally hides.
+async function openObserver(provider, url) {
+  const { PrismaClient } = await import(pkgUrl(`lib/generated/${provider}/client.js`).href);
+  const { createAdapter } = await import(pkgUrl('lib/backends/database.js').href);
+  return new PrismaClient({ adapter: await createAdapter({ provider, url }) });
+}
+
+async function readSessionMessages(observer, sessionId) {
+  const rows = await observer.aiMessage.findMany({
     where: { sessionId, deletedAt: null },
     orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
   });
@@ -143,13 +151,14 @@ async function bootSessionContext(mods, { sessionsRoot, withSessionData = true, 
   };
 }
 
-async function verifyDynamicRouting(mods, { sqliteBackend, mysqlBackend, pgBackend }) {
+async function verifyDynamicRouting(mods, { sqliteBackend, mysqlBackend, pgBackend, observers }) {
   const backendsByScope = new Map([
     [
       'scope-sqlite',
       {
         sessionId: 'sess-dyn-sqlite',
         backend: sqliteBackend,
+        observer: observers.sqlite,
         targetId: 'db-sqlite',
         text: 'sqlite-only-payload',
       },
@@ -159,6 +168,7 @@ async function verifyDynamicRouting(mods, { sqliteBackend, mysqlBackend, pgBacke
       {
         sessionId: 'sess-dyn-mysql',
         backend: mysqlBackend,
+        observer: observers.mysql,
         targetId: 'db-mysql',
         text: 'mysql-only-payload',
       },
@@ -168,6 +178,7 @@ async function verifyDynamicRouting(mods, { sqliteBackend, mysqlBackend, pgBacke
       {
         sessionId: 'sess-dyn-pg',
         backend: pgBackend,
+        observer: observers.postgresql,
         targetId: 'db-pg',
         text: 'pg-only-payload',
       },
@@ -265,24 +276,30 @@ async function verifyDynamicRouting(mods, { sqliteBackend, mysqlBackend, pgBacke
 
   const allSessionIds = [...backendsByScope.values()].map((e) => e.sessionId);
   for (const [scope, entry] of backendsByScope) {
-    const rows = await readSessionMessages(entry.backend, entry.sessionId);
+    const rows = await entry.backend.readMessages(entry.sessionId, `msg-${entry.sessionId}`);
     assert(
       rows.length === 1 && rows[0].content === entry.text,
       `${scope} expected 1 message '${entry.text}' for ${entry.sessionId}, got ${JSON.stringify(rows)}`,
     );
-    const overlapRows = await readSessionMessages(entry.backend, 'shared-overlap-sess');
+    const overlapRows = await entry.backend.readMessages(
+      'shared-overlap-sess',
+      'shared-overlap-msg',
+    );
     assert(
       overlapRows.length === 1 && overlapRows[0].content === `overlap-${entry.text}`,
       `${scope} overlap isolation failed: ${JSON.stringify(overlapRows)}`,
     );
-    for (const otherId of allSessionIds) {
-      if (otherId === entry.sessionId) continue;
-      const leaked = await readSessionMessages(entry.backend, otherId);
-      assert(leaked.length === 0, `${scope} unexpectedly received rows from ${otherId}`);
-    }
-    assert(
-      (await readSessionMessages(entry.backend, 'unbound-dyn-sess')).length === 0,
-      `${scope} unexpectedly wrote unbound session`,
+    const physical = await entry.observer.aiMessage.findMany({
+      where: {
+        sessionId: { in: [...allSessionIds, 'shared-overlap-sess', 'unbound-dyn-sess'] },
+        deletedAt: null,
+      },
+      select: { sessionId: true },
+    });
+    deepStrictEqual(
+      physical.map((row) => row.sessionId).sort(),
+      [entry.sessionId, 'shared-overlap-sess'].sort(),
+      `${scope} has duplicate, foreign or unbound rows`,
     );
     const rollup = await entry.backend.readSession(entry.sessionId);
     assert(
@@ -295,7 +312,7 @@ async function verifyDynamicRouting(mods, { sqliteBackend, mysqlBackend, pgBacke
 
 async function verifyArchiveToggle(
   mods,
-  { workDir, sqliteUrl, sqliteBackend, s3, s3Bucket, s3Config },
+  { workDir, sqliteUrl, sqliteBackend, observer, s3, s3Bucket, s3Config },
 ) {
   // 2a. archive.enabled: false with dsh_session_archives dropped AND real S3 config supplied
   //     (must not touch dsh_session_archives and must upload zero objects to the bucket).
@@ -436,7 +453,7 @@ async function verifyArchiveToggle(
     onHead.ContentLength === onManifest.sizeBytes,
     'RustFS object size mismatch for archive=true',
   );
-  const onSqlRows = await readSessionMessages(sqliteBackend, onSessId);
+  const onSqlRows = await readSessionMessages(observer, onSessId);
   assert(
     onSqlRows.length === 1 && onSqlRows[0].logicalId === 'on-u1',
     'SQL row should stay intact when pruning is off',
@@ -446,7 +463,7 @@ async function verifyArchiveToggle(
 
 async function verifyCompactionTransitions(
   mods,
-  { workDir, pgUrl, pgBackend, s3, s3Bucket, s3Config },
+  { workDir, pgUrl, pgBackend, observer, s3, s3Bucket, s3Config },
 ) {
   const cmpRoot = join(workDir, 'pg-compaction-sessions');
   const cmpSessId = mods.SessionId('sess-pg-compaction-e2e');
@@ -549,7 +566,7 @@ async function verifyCompactionTransitions(
     `Phase A sync failed: ${JSON.stringify(syncA)}`,
   );
 
-  const sqlPhaseA = await readSessionMessages(pgBackend, cmpSessId);
+  const sqlPhaseA = await readSessionMessages(observer, cmpSessId);
   assert(
     sqlPhaseA.some((r) => r.logicalId === 'cmp-u1') &&
       sqlPhaseA.some(
@@ -618,7 +635,7 @@ async function verifyCompactionTransitions(
   await cmpSession.data.close();
   await cmp.ctx.fiber.dispose();
 
-  const sqlPhaseB = await readSessionMessages(pgBackend, cmpSessId);
+  const sqlPhaseB = await readSessionMessages(observer, cmpSessId);
   assert(
     sqlPhaseB.some((r) => r.logicalId === 'cmp-u1') &&
       sqlPhaseB.some((r) => r.logicalId === 'cmp-a1') &&
@@ -663,7 +680,7 @@ async function verifyCompactionTransitions(
   await prune.service.drainArchive();
   await prune.ctx.fiber.dispose();
 
-  const sqlPhaseC = await readSessionMessages(pgBackend, cmpSessId);
+  const sqlPhaseC = await readSessionMessages(observer, cmpSessId);
   assert(
     !sqlPhaseC.some((r) => r.logicalId === 'cmp-u1') &&
       !sqlPhaseC.some((r) => r.logicalId === 'cmp-a1') &&
@@ -713,6 +730,10 @@ async function verifyCompactionTransitions(
 async function verifyAdapterPoolRotation(mods, { pgUrl }) {
   const pool1 = new mods.pg.Pool({ connectionString: pgUrl, max: 1 });
   const pool2 = new mods.pg.Pool({ connectionString: pgUrl, max: 1 });
+  let writerPid;
+  pool1.on('connect', (client) => {
+    writerPid = client.processID;
+  });
   const blocker = new mods.pg.Client({ connectionString: pgUrl });
   const inspector = new mods.pg.Client({ connectionString: pgUrl });
 
@@ -789,6 +810,16 @@ async function verifyAdapterPoolRotation(mods, { pgUrl }) {
     const sess2 = { id: 'sess-rot-2' };
     service.bindSession(sess1, 'rot-scope-1');
     service.bindSession(sess2, 'rot-scope-2');
+    const queued = { id: 'sess-rot-queued' };
+    service.bindSession(queued, 'rot-scope-queued');
+    async function write(session, id, text, seq = 1) {
+      await rotCtx.events.parallel('session/event', session, {
+        type: 'user/message',
+        seq,
+        time: 1700010000000 + seq * 1000,
+        data: { id, role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' } },
+      });
+    }
 
     // Hold a real row-level lock so backend1's upsertEvent transaction stays genuinely in flight.
     await blocker.query('BEGIN');
@@ -796,32 +827,27 @@ async function verifyAdapterPoolRotation(mods, { pgUrl }) {
     await blocker.query(`SELECT id FROM ai_messages WHERE session_id = 'sess-rot-1' FOR UPDATE`);
 
     // Start sess1 write on backend1 (blocks on the PostgreSQL row lock).
-    await rotCtx.events.parallel('session/event', sess1, {
-      type: 'user/message',
-      seq: 2,
-      time: 1700010001000,
-      data: {
-        id: 'rot-lock-msg',
-        role: 'user',
-        content: [{ type: 'text', text: 'updated-after-lock' }],
-        source: { kind: 'user' },
-      },
-    });
-    // Wait until backend1's write statement is genuinely blocked on the PostgreSQL ai_messages row lock.
-    const deadline = Date.now() + 5000;
-    let blocked = false;
-    while (!blocked && Date.now() < deadline) {
+    await write(sess1, 'rot-lock-msg', 'updated-after-lock', 2);
+    const deadline = Date.now() + 4000;
+    while (true) {
       const { rows } = await inspector.query(
-        `SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query ILIKE '%ai_messages%'`,
+        'SELECT $1::int = ANY(pg_blocking_pids($2::int)) AS blocked',
+        [blocker.processID, writerPid],
       );
-      blocked = rows.length > 0;
-      if (!blocked) await new Promise((r) => setTimeout(r, 25));
+      if (rows[0].blocked) break;
+      assert(Date.now() < deadline, 'the injected pool did not block on the test row lock');
+      await new Promise((resolve) => setTimeout(resolve, 20));
     }
-    assert(blocked, 'expected backend1 write to block on the ai_messages row lock before rotation');
+    // A different scope must borrow the same pool before rotation.
+    await write(queued, 'queued-msg', 'queued-on-v1');
+    while (pool1.waitingCount === 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
     assert(
-      activeTarget.refs === 1,
-      `expected backend1 lease active during lock, got refs=${activeTarget.refs}`,
+      pool1.totalCount === 1 && pool1.waitingCount === 1,
+      'expected one connection and one queued borrower',
     );
+    assert(activeTarget.refs === 2, 'expected two leases on the retiring target');
 
     // Rotate credentials mid-transaction: retire backend1 and route new leases to backend2.
     activeTarget.retired = true;
@@ -830,17 +856,7 @@ async function verifyAdapterPoolRotation(mods, { pgUrl }) {
     assert(!retiredTarget.closed, 'retired backend1 must stay open while transaction is in flight');
 
     // New scope immediately uses rotated backend2 while backend1 is still blocked in flight.
-    await rotCtx.events.parallel('session/event', sess2, {
-      type: 'user/message',
-      seq: 1,
-      time: 1700010002000,
-      data: {
-        id: 'rot-new-msg',
-        role: 'user',
-        content: [{ type: 'text', text: 'written-on-v2' }],
-        source: { kind: 'user' },
-      },
-    });
+    await write(sess2, 'rot-new-msg', 'written-on-v2');
     await rotCtx.events.parallel('session/flush', sess2);
     const v2Rows = await backend2.readMessages('sess-rot-2', 'rot-new-msg');
     assert(
@@ -852,7 +868,11 @@ async function verifyAdapterPoolRotation(mods, { pgUrl }) {
     // Release the PostgreSQL row lock so backend1 drains its in-flight transaction and disposes cleanly.
     await blocker.query('COMMIT');
     blockerTxOpen = false;
-    await rotCtx.events.parallel('session/flush', sess1);
+    await Promise.all(
+      [sess1, queued].map((session) => rotCtx.events.parallel('session/flush', session)),
+    );
+    const [queuedRow] = await backend2.readMessages(queued.id, 'queued-msg');
+    assert(queuedRow?.content === 'queued-on-v1', 'queued v1 write was lost during rotation');
     assert(retiredTarget.closed, 'expected retired backend1 to close once in-flight lease drained');
 
     const v1Rows = await backend2.readMessages('sess-rot-1', 'rot-lock-msg');
@@ -937,13 +957,18 @@ export async function runDynamicMultiDbLeg() {
   const mysqlBackend = mods.createDatabaseBackend({ provider: 'mysql', url: mysqlUrl });
   const pgBackend = mods.createDatabaseBackend({ provider: 'postgresql', url: pgUrl });
 
+  const observers = {};
   try {
+    observers.sqlite = await openObserver('sqlite', sqliteUrl);
+    observers.mysql = await openObserver('mysql', mysqlUrl);
+    observers.postgresql = await openObserver('postgresql', pgUrl);
     await Promise.all([sqliteBackend.init(), mysqlBackend.init(), pgBackend.init()]);
-    await verifyDynamicRouting(mods, { sqliteBackend, mysqlBackend, pgBackend });
+    await verifyDynamicRouting(mods, { sqliteBackend, mysqlBackend, pgBackend, observers });
     await verifyArchiveToggle(mods, {
       workDir,
       sqliteUrl,
       sqliteBackend,
+      observer: observers.sqlite,
       s3,
       s3Bucket,
       s3Config,
@@ -952,6 +977,7 @@ export async function runDynamicMultiDbLeg() {
       workDir,
       pgUrl,
       pgBackend,
+      observer: observers.postgresql,
       s3,
       s3Bucket,
       s3Config,
@@ -959,7 +985,12 @@ export async function runDynamicMultiDbLeg() {
     await verifyAdapterPoolRotation(mods, { pgUrl });
   } finally {
     s3.destroy();
-    await Promise.all([sqliteBackend.close(), mysqlBackend.close(), pgBackend.close()]);
+    await Promise.all([
+      sqliteBackend.close(),
+      mysqlBackend.close(),
+      pgBackend.close(),
+      ...Object.values(observers).map((client) => client.$disconnect()),
+    ]);
   }
 
   console.log('SCENARIO_OK dynamic (multi-db + archive toggle + compaction E2E)');

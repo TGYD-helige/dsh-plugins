@@ -27,6 +27,7 @@ import type {
   StorageBackend,
   VerifiedCompactionCheckpoint,
 } from '../types.js';
+import { singleToolResult } from '../types.js';
 
 export type DatabaseProvider = 'mysql' | 'postgresql' | 'sqlite' | 'sqlserver';
 
@@ -106,6 +107,10 @@ function pk(value: string): string {
   return createHash('sha256').update(value).digest('hex').slice(0, 36);
 }
 
+// Survives mergeToolResult's object spread without entering serialized message data.
+const toolSourceId = Symbol('toolSourceId');
+type ToolSourceRow = MessageRow & { [toolSourceId]?: string };
+
 const ARCHIVE_IN_PROGRESS = 'dsh-storage:archive-in-progress';
 const TOKEN_BASELINE_KEY = 'dsh-storage:token-baseline';
 const MESSAGE_COUNT_BASELINE_KEY = 'dsh-storage:message-count-baseline';
@@ -136,8 +141,8 @@ function matchesSessionId(rowSessionId: unknown, expected: string): boolean {
   return rowSessionId === undefined || rowSessionId === expected;
 }
 
-function storedLogicalIdOf(metadata: unknown): string | undefined {
-  const id = metadataOf(metadata).id;
+function storedLogicalIdOf(metadata: Record<string, unknown>): string | undefined {
+  const id = metadata.id;
   return typeof id === 'string' && id.length > 0 ? id : undefined;
 }
 
@@ -321,15 +326,16 @@ export class DatabaseBackend implements StorageBackend {
           : provider === 'sqlserver'
             ? "(SELECT [value] FROM OPENJSON(CASE WHEN ISJSON(metadata) = 1 THEN metadata ELSE N'{}' END) WHERE [key] = N'id' AND [type] = 1)"
             : "CASE WHEN json_valid(metadata) AND json_type(metadata, '$.id') = 'text' THEN json_extract(metadata, '$.id') ELSE NULL END";
-    const invalidMetadata =
-      provider === 'sqlite'
-        ? 'metadata IS NOT NULL AND NOT json_valid(metadata)'
-        : provider === 'sqlserver'
-          ? 'ISJSON(metadata) = 0'
-          : undefined;
-    const validity = invalidMetadata
-      ? `, CASE WHEN ${invalidMetadata} THEN 1 ELSE 0 END AS invalid_metadata`
-      : '';
+    // Native JSON columns may hold a second layer of encoded JSON. Its
+    // missing top-level $.id is not proof that the raw key owns this message.
+    const invalidMetadata = {
+      sqlite:
+        "CASE WHEN metadata IS NULL THEN 0 WHEN json_valid(metadata) THEN json_type(metadata) = 'text' ELSE 1 END = 1",
+      sqlserver: 'ISJSON(metadata) = 0',
+      mysql: "JSON_TYPE(metadata) = 'STRING'",
+      postgresql: "jsonb_typeof(metadata::jsonb) = 'string'",
+    }[provider];
+    const validity = `, CASE WHEN ${invalidMetadata} THEN 1 ELSE 0 END AS invalid_metadata`;
     const placeholders = ids
       .map((_, i) =>
         provider === 'postgresql' ? `$${i + 1}` : provider === 'sqlserver' ? `@P${i + 1}` : '?',
@@ -475,7 +481,7 @@ export class DatabaseBackend implements StorageBackend {
     }
   }
 
-  private async writeMessage(client: any, row: MessageRow): Promise<void> {
+  private async writeMessage(client: any, row: ToolSourceRow): Promise<void> {
     const hashedId = pk(`message ${row.sessionId}\0${row.id}`);
     const data = this.toDbData(row);
     const create = { id: hashedId, sessionId: row.sessionId, historyId: row.historyId, ...data };
@@ -489,10 +495,9 @@ export class DatabaseBackend implements StorageBackend {
       return;
     }
     const checkLegacy = this.canMatchLegacyId(row.id) && row.id !== hashedId;
-    const existing = await this.readMessageOwnership(
-      client,
-      checkLegacy ? [hashedId, row.id] : [hashedId],
-    );
+    const sourceId = row[toolSourceId];
+    const ids = sourceId !== undefined ? [sourceId] : checkLegacy ? [hashedId, row.id] : [hashedId];
+    const existing = await this.readMessageOwnership(client, ids);
     const requireValidMetadata = (candidate: (typeof existing)[number]) => {
       if (candidate.invalidMetadata)
         throw new Error('dsh-storage: invalid metadata in stored message');
@@ -521,6 +526,12 @@ export class DatabaseBackend implements StorageBackend {
         await this.updateOwnedMessage(client, legacy.id, row.sessionId, data, { activeOnly: true });
         return;
       }
+    }
+    if (sourceId !== undefined) {
+      if (!owner || owner.deletedAt !== null)
+        throw new Error('dsh-storage: tool result source no longer matches the message');
+      await this.updateOwnedMessage(client, owner.id, row.sessionId, data, { activeOnly: true });
+      return;
     }
     if (!owner) {
       if (await this.insertMessage(client, create)) return;
@@ -581,7 +592,7 @@ export class DatabaseBackend implements StorageBackend {
     let nullPhase = false;
     for (;;) {
       const params: Array<string | Date | null> =
-        provider === 'mysql' || provider === 'sqlite' ? [sessionId, sessionId] : [sessionId];
+        provider === 'postgresql' ? [sessionId] : [sessionId, sessionId];
       let before = '';
       if (provider === 'postgresql') {
         // PostgreSQL defaults to NULLS FIRST, which cannot be paginated with a
@@ -610,19 +621,16 @@ export class DatabaseBackend implements StorageBackend {
       const orderBy =
         provider === 'postgresql' && nullPhase ? 'id DESC' : 'created_at DESC, id DESC';
       let sql = `SELECT ${sqlserver ? 'TOP 100 ' : ''}id, ${sqlserver ? 'session_id, ' : ''}tool_calls, ${sortTime} AS sort_time
-        FROM ai_messages WHERE session_id = ?
+        FROM ai_messages WHERE ${this.caseInsensitiveSessionCollation ? this.exactSessionSqlPredicate() : 'session_id = ?'}
         ${provider === 'sqlite' ? 'AND session_id COLLATE BINARY = ?' : ''}
-        ${provider === 'mysql' ? 'AND BINARY session_id = BINARY ?' : ''}
         AND deleted_at IS NULL AND history_id IS NULL AND type = 'model' AND tool_calls IS NOT NULL
         ${before} ORDER BY ${orderBy} ${sqlserver ? '' : 'LIMIT 100'}`;
       if (sqlserver || provider === 'postgresql') {
-        let index = 0;
+        let index = sqlserver ? 2 : 0;
         sql = sql.replaceAll('?', () => `${sqlserver ? '@P' : '$'}${++index}`);
       }
       const page = await prisma.$queryRawUnsafe(sql, ...params);
       for (const row of page) {
-        // The SQL Server index can seek on session_id without a collation
-        // expression; verify exact identity here instead of losing index use.
         if (sqlserver && row.session_id !== undefined && row.session_id !== sessionId) continue;
         let calls = row.tool_calls;
         if (typeof calls === 'string') {
@@ -633,7 +641,7 @@ export class DatabaseBackend implements StorageBackend {
           }
         }
         if (Array.isArray(calls) && calls.some((call: any) => call?.id === callId)) {
-          return this.readRows(
+          const matched = await this.readRows(
             {
               sessionId,
               deletedAt: null,
@@ -643,6 +651,25 @@ export class DatabaseBackend implements StorageBackend {
             },
             { exactSessionId: sessionId },
           );
+          if (!this.config.legacyMessageIds || !matched.length) return matched;
+          const logicalId = matched[0].id;
+          const hashedId = pk(`message ${sessionId}\0${logicalId}`);
+          // A replay may have copied this call into the canonical row. Prefer
+          // it on cold lookup too, but keep raw-only calls on their own row.
+          if (row.id !== hashedId) {
+            const [canonical] = await this.readRows(
+              { sessionId, deletedAt: null, historyId: null, type: 'model', id: hashedId },
+              { exactSessionId: sessionId, hashedId, expectedLogicalId: logicalId },
+            );
+            if (
+              Array.isArray(canonical?.toolCalls) &&
+              canonical.toolCalls.some((call) => call?.id === callId)
+            ) {
+              return [Object.assign(canonical, { [toolSourceId]: hashedId })];
+            }
+            if (canonical) Object.assign(matched[0], { [singleToolResult]: true });
+          }
+          return [Object.assign(matched[0], { [toolSourceId]: row.id })];
         }
       }
       if (page.length < 100) {
@@ -674,47 +701,48 @@ export class DatabaseBackend implements StorageBackend {
         orderBy: { createdAt: 'asc' },
         take: options?.take ?? 1,
       })) ?? [];
-    const exactSessionId = options?.exactSessionId;
-    const hashedId = options?.hashedId;
-    const expectedLogicalId = options?.expectedLogicalId;
-    const includeLegacyId = Boolean(options?.includeLegacyId);
-    let matched = rows.filter((row: any) => {
-      if (exactSessionId && !matchesSessionId(row.sessionId, exactSessionId)) return false;
-      if (hashedId && expectedLogicalId) {
-        const stored = storedLogicalIdOf(row.metadata);
-        if (this.matchesPhysicalId(row.id, hashedId)) return stored === expectedLogicalId;
-        return includeLegacyId && this.matchesRawMessage(row.id, stored, expectedLogicalId);
-      }
-      return true;
-    });
-    if (matched.length > 1) {
-      const preferred = hashedId
-        ? matched.find((row: any) => this.matchesPhysicalId(row.id, hashedId))
-        : undefined;
-      matched = [preferred ?? matched[0]];
-    }
     const json = (value: unknown) => (typeof value === 'string' ? JSON.parse(value) : value);
-    return matched.map((row: any) => {
-      const metadata = json(row.metadata) ?? {};
-      const storedThoughts = json(row.thoughts);
-      const thoughts = Array.isArray(storedThoughts)
-        ? storedThoughts.map((thought) => {
-            if (
-              thought &&
-              typeof thought === 'object' &&
-              !('content' in thought) &&
-              'description' in thought
-            ) {
-              const { description, ...rest } = thought;
-              return { ...rest, content: description };
-            }
-            return thought;
-          })
-        : typeof storedThoughts === 'string'
-          ? [{ content: storedThoughts }]
-          : storedThoughts;
-      return {
-        id: this.decodeLogicalId(storedLogicalIdOf(metadata), row.id),
+    const { exactSessionId, hashedId, expectedLogicalId, includeLegacyId } = options ?? {};
+    let selected: { row: any; metadata: Record<string, unknown>; id: string } | undefined;
+    for (const row of rows) {
+      if (exactSessionId !== undefined && !matchesSessionId(row.sessionId, exactSessionId))
+        continue;
+      const metadata = metadataOf(row.metadata);
+      const stored = storedLogicalIdOf(metadata);
+      const hashed = row.id === hashedId;
+      if (hashedId && expectedLogicalId !== undefined) {
+        if (
+          hashed
+            ? stored !== expectedLogicalId
+            : !includeLegacyId || !this.matchesRawMessage(row.id, stored, expectedLogicalId)
+        )
+          continue;
+      }
+      selected = { row, metadata, id: this.decodeLogicalId(stored, row.id) };
+      if (hashed || !hashedId) break;
+    }
+    if (!selected) return [];
+    const { row, metadata, id } = selected;
+    const storedThoughts = json(row.thoughts);
+    const thoughts = Array.isArray(storedThoughts)
+      ? storedThoughts.map((thought) => {
+          if (
+            thought &&
+            typeof thought === 'object' &&
+            !('content' in thought) &&
+            'description' in thought
+          ) {
+            const { description, ...rest } = thought;
+            return { ...rest, content: description };
+          }
+          return thought;
+        })
+      : typeof storedThoughts === 'string'
+        ? [{ content: storedThoughts }]
+        : storedThoughts;
+    return [
+      {
+        id,
         sessionId: row.sessionId,
         historyId: row.historyId,
         type: row.type,
@@ -726,8 +754,8 @@ export class DatabaseBackend implements StorageBackend {
         agentId: row.agentId,
         metadata,
         createdAt: row.createdAt,
-      };
-    });
+      },
+    ];
   }
 
   /**
@@ -1373,6 +1401,28 @@ export class DatabaseBackend implements StorageBackend {
     if (candidate?.sessionId !== undefined && candidate.sessionId !== sessionId) {
       throw new Error('dsh-storage: in-progress archive history is owned by a different session');
     }
+    // Older case-insensitive batches could link another session's messages
+    // to this history. Never resume or finalize a mixed archive.
+    const sqlserver = this.config.provider === 'sqlserver';
+    const foreign = this.caseInsensitiveSessionCollation
+      ? (
+          await tx.$queryRawUnsafe(
+            `SELECT ${sqlserver ? 'TOP 1 ' : ''}id FROM ai_messages
+           WHERE NOT (${this.exactSessionSqlPredicate()})
+             AND history_id = ${sqlserver ? '@P3' : '?'} AND deleted_at IS NULL${sqlserver ? '' : ' LIMIT 1'}`,
+            sessionId,
+            sessionId,
+            historyId,
+          )
+        )[0]
+      : await tx.aiMessage.findFirst({
+          where: { historyId, deletedAt: null, sessionId: { not: sessionId } },
+          select: { id: true },
+        });
+    if (foreign)
+      throw new Error(
+        'dsh-storage: interrupted archive contains messages from a different session',
+      );
     return historyId;
   }
 
