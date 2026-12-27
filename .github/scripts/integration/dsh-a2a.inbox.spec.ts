@@ -199,7 +199,9 @@ async function boot(
       })
       .toBe('TASK_STATE_COMPLETED');
   };
-  return { ctx, adapter, bridge, inbox, store, backend, server, rpc, send, completed };
+  const history = async (id: string) =>
+    (await rpc('GetTask', { id })).result.history.map((message) => message.parts[0].text);
+  return { ctx, adapter, bridge, inbox, store, backend, server, rpc, send, completed, history };
 }
 
 describe('official protocol bindings', () => {
@@ -1601,6 +1603,88 @@ it('keeps only the accepted answer when request-finish retries a successful atte
   }
 });
 
+async function retryAcrossFollowUp(
+  timing: 'task' | 'session' | 'after',
+  outcome: 'cancel' | 'cancel-next' | 'complete',
+) {
+  const f = await boot({
+    script: [
+      textResponse('discarded'),
+      outcome === 'cancel' ? 'hang' : textResponse('answer one'),
+      outcome === 'complete' ? textResponse('answer two') : 'hang',
+    ],
+  });
+  const retry = Promise.withResolvers<void>();
+  const writing = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  cleanups.push(async () => {
+    retry.resolve();
+    release.resolve();
+  });
+  f.ctx.once('agent/request-finish', async () => {
+    await retry.promise;
+    return { kind: 'retry' as const };
+  });
+  const { id } = await f.send('first');
+  await expect.poll(() => f.history(id)).toEqual(['first', 'discarded']);
+
+  const blockWrite = () => {
+    writing.resolve();
+    return release.promise;
+  };
+  if (timing === 'session') f.ctx.once('session/flush', blockWrite);
+  if (timing === 'task') {
+    const save = f.backend.save.bind(f.backend);
+    vi.spyOn(f.backend, 'save').mockImplementationOnce(async (task, context) => {
+      await blockWrite();
+      await save(task, context);
+    });
+  }
+  const followUp = f.send('second', {}, id);
+  if (timing === 'after') await followUp;
+  else await writing.promise;
+  retry.resolve();
+  await expect.poll(() => f.adapter.requests.length).toBeGreaterThanOrEqual(2);
+  if (outcome === 'complete' && timing === 'task')
+    await (await f.inbox.resolve('native-test')).whenIdle();
+  release.resolve();
+  await followUp;
+  return { f, id };
+}
+
+it.each(['task', 'after'] as const)(
+  'keeps discarded text out of recovery and cancellation (retry timing: %s)',
+  async (timing) => {
+    const { f, id } = await retryAcrossFollowUp(timing, 'cancel');
+    await expect.poll(() => f.history(id)).toEqual(['first', 'second']);
+    const cold = new SanitizedTaskStore(f.backend);
+    await expect
+      .poll(async () => {
+        const snapshot = await cold.load(id, new ServerCallContext());
+        return snapshot?.history.map((message) => message.parts[0].content?.value);
+      })
+      .toEqual(['first', 'second']);
+    expect((await f.rpc('CancelTask', { id })).result.status.state).toBe('TASK_STATE_CANCELED');
+    expect(await f.history(id)).not.toContain('discarded');
+  },
+);
+
+it('keeps the accepted retry when the next turn is canceled', async () => {
+  const { f, id } = await retryAcrossFollowUp('after', 'cancel-next');
+  await expect.poll(() => f.history(id)).toEqual(['first', 'answer one', 'second']);
+  expect((await f.rpc('CancelTask', { id })).result.status.state).toBe('TASK_STATE_CANCELED');
+  expect((await f.history(id)).slice(0, 3)).toEqual(['first', 'answer one', 'second']);
+});
+
+it.each(['task', 'session'] as const)(
+  'preserves the accepted retry that finishes during a follow-up %s write',
+  async (timing) => {
+    const { f, id } = await retryAcrossFollowUp(timing, 'complete');
+    await f.completed(id);
+    expect(await f.history(id)).toEqual(['first', 'answer one', 'second', 'answer two']);
+  },
+);
+
 it('does not replay a discard over accepted deltas when a follow-up checkpoints the task', async () => {
   const f = await boot({
     script: [textResponse('discarded'), textResponse('answer one'), textResponse('answer two')],
@@ -1616,13 +1700,11 @@ it('does not replay a discard over accepted deltas when a follow-up checkpoints 
     return next();
   });
   const { id } = await f.send('first');
-  const history = async () =>
-    (await f.rpc('GetTask', { id })).result.history.map((message) => message.parts[0].text);
-  await expect.poll(history).toEqual(['first', 'answer one']);
+  await expect.poll(() => f.history(id)).toEqual(['first', 'answer one']);
   await f.send('second', {}, id);
   release();
   await f.completed(id);
-  expect(await history()).toEqual(['first', 'answer one', 'second', 'answer two']);
+  expect(await f.history(id)).toEqual(['first', 'answer one', 'second', 'answer two']);
 });
 
 it('accepts controls without negotiation and rejects steering without an active task', async () => {

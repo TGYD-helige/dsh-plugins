@@ -440,7 +440,8 @@ describe('SanitizedTaskStore', () => {
   });
 
   it('keeps unrelated data parts and earlier text when an attempt is discarded', async () => {
-    const store = new SanitizedTaskStore(new MemoryTaskStore());
+    const backend = new MemoryTaskStore();
+    const store = new SanitizedTaskStore(backend);
     const running = task(TaskState.TASK_STATE_WORKING);
     const reply = agentTextMessage('t1', 'c1', 'ok🐳retry', 'answer');
     const tool = agentTextMessage('t1', 'c1', '', 'tool');
@@ -455,11 +456,14 @@ describe('SanitizedTaskStore', () => {
       value: { kind: 'attempt-discarded', truncateTo: 4 },
     };
     await store.save(correction, ctx);
-    expect((await store.load('t1', ctx))!.history).toEqual([
-      running.history[0],
-      agentTextMessage('t1', 'c1', 'ok🐳', 'answer'),
-      tool,
-    ]);
+    const prefix = [running.history[0], agentTextMessage('t1', 'c1', 'ok🐳', 'answer')];
+    expect((await store.load('t1', ctx))!.history).toEqual([...prefix, tool]);
+    const recovered = await new SanitizedTaskStore(backend).load('t1', ctx);
+    expect(recovered!.history).toEqual(prefix);
+    expect(recovered!.status?.message).toEqual(tool);
+    const save = vi.spyOn(backend, 'save');
+    await store.save(correction, ctx);
+    expect(save).not.toHaveBeenCalled();
   });
 
   it.each([TaskState.TASK_STATE_INPUT_REQUIRED, TaskState.TASK_STATE_COMPLETED])(

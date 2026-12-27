@@ -24,6 +24,8 @@ import type { A2aServer } from './server.js';
 import { coalesceStreamUpdates, flushStreamUpdates } from './stream-update-coalescer.js';
 import {
   commitInboxInput,
+  commitReply,
+  discardAttempt,
   findRecoveryCandidates,
   isInboxInputPending,
   isTerminalTask,
@@ -201,6 +203,8 @@ export function validateInboxPage(page?: InboxPageOptions): void {
 
 interface TaskRun {
   task: Task;
+  admittingHistory?: Message[];
+  lastDiscardSeq?: SessionEvent['seq'];
   translator: SessionTranslator;
   bus: ExecutionEventBus;
   done: Promise<void>;
@@ -1861,19 +1865,23 @@ export class NativeInbox implements A2aInbox {
             throw error;
           }
         }
-        let acceptedHistory: Message[];
-        try {
+        const lastDiscardSeq = task.lastDiscardSeq;
+        const readHistory = async () => {
           // Let the SDK process the previous delta before reading live history for this follow-up.
           if (task.task.history.length) {
             flushStreamUpdates(task.bus);
             await this.store.drainWrites?.(task.task.id, abort.signal);
           }
           const saved = await this.store.load(task.task.id, context);
+          return saved?.history ?? task.task.history;
+        };
+        let acceptedHistory: Message[];
+        try {
+          const history = await readHistory();
           if (unavailable()) {
             await releaseReservation();
             assertAvailable();
           }
-          const history = saved?.history ?? task.task.history;
           acceptedHistory = history.some((item) => item.messageId === a2aMessage.messageId)
             ? history
             : [...history, markInboxInputPending(a2aMessage)];
@@ -1884,7 +1892,12 @@ export class NativeInbox implements A2aInbox {
           finishReservation?.();
         }
         committed = true;
-        await this.checkpoint({ ...task.task, history: acceptedHistory }, context);
+        task.admittingHistory = acceptedHistory;
+        try {
+          await this.checkpoint({ ...task.task, history: acceptedHistory }, context);
+        } finally {
+          task.admittingHistory = undefined;
+        }
         // The durable checkpoint is the admission commit point. A later abort may
         // reject the caller, but must not strand history without its native input.
         task.task.history = acceptedHistory;
@@ -1916,6 +1929,10 @@ export class NativeInbox implements A2aInbox {
         };
         run.unconfirmedAdmissions.set(a2aMessage.messageId, unconfirmed);
         await this.confirmAdmission(run, unconfirmed, accepted);
+        // A retry can finish while either store is flushing. Don't publish
+        // the pre-retry history over the SDK's replacement answer.
+        if (lastDiscardSeq !== task.lastDiscardSeq && !task.settled)
+          task.task.history = await readHistory();
       };
       if (coordinator?.coordinate) {
         return coordinator.coordinate(
@@ -2345,14 +2362,16 @@ export class NativeInbox implements A2aInbox {
 
   private publish(task: TaskRun, event: SessionEvent) {
     for (const output of task.translator.handle(event)) {
-      // A follow-up can checkpoint this status after the retry has already streamed new text.
-      // Deliver attempt corrections once on the bus, like the deltas they retract.
-      if (
-        event.type !== 'assistant/attempt' &&
-        output.kind === 'statusUpdate' &&
-        output.data.status
-      )
-        task.task.status = output.data.status;
+      if (output.kind === 'statusUpdate' && output.data.status) {
+        const { status } = output.data;
+        if (event.type === 'assistant/attempt' && status.message) {
+          // Cancellation and shutdown reuse these snapshots. Never replay a
+          // correction as the current status after the retry starts streaming.
+          task.lastDiscardSeq = event.seq;
+          discardAttempt(task.task.history, status.message);
+          if (task.admittingHistory) discardAttempt(task.admittingHistory, status.message);
+        } else task.task.status = status;
+      }
       task.bus.publish(output);
     }
   }
@@ -2434,11 +2453,16 @@ export class NativeInbox implements A2aInbox {
       if (this.stopping) return true;
       const outputs = task.translator.handle(event);
       task.final = outputs.at(-1);
+      // An inbox task can span multiple turns. A later cancellation must keep
+      // this turn's accepted reply even if a follow-up captured an earlier attempt.
+      const status = task.final?.kind === 'statusUpdate' ? task.final.data.status : undefined;
+      if (status?.state === TaskState.TASK_STATE_INPUT_REQUIRED && status.message) {
+        commitReply(task.task.history, status.message);
+        if (task.admittingHistory) commitReply(task.admittingHistory, status.message);
+      }
       if (
-        task.final?.kind === 'statusUpdate' &&
-        [TaskState.TASK_STATE_FAILED, TaskState.TASK_STATE_CANCELED].includes(
-          task.final.data.status!.state,
-        )
+        status &&
+        [TaskState.TASK_STATE_FAILED, TaskState.TASK_STATE_CANCELED].includes(status.state)
       ) {
         // Official inbox edits append session events; wait until turn/end publication exits.
         void Promise.resolve()

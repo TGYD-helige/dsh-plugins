@@ -158,7 +158,7 @@ Task updates use standard A2A streaming/subscriptions, snapshots, and optional [
 
 Opt into `inbox: { enabled: true, shutdown: retain-pending }` to retain unclaimed A2A steering and future turns across graceful host restarts. Retain both the session persistence and TaskStore storage; hosts still discover and wake eligible work. Explicit cancellation and context clearing remain terminal. See [the shutdown contract](packages/dsh-a2a/README.md#graceful-host-shutdown).
 
-A2A task snapshots are separate from the full conversation log: `dsh-a2a` ships pluggable `TaskStore` backends — in-memory (default), filesystem (private atomic JSON snapshots), Redis (task JSON + TTL), and GCS (gzipped task JSON). The snapshots retain A2A history and artifacts at task-state transitions; `dsh-storage` separately records the full conversation. Streamed text deltas stay in process until the next state change, so token-rate events never reach Redis or GCS. Redis and GCS keys are scoped to the A2A tenant and user; older unscoped records require migration or expiry.
+`dsh-a2a` stores task snapshots in memory by default, with optional filesystem (private atomic JSON snapshots), Redis (task JSON + TTL) and GCS (gzipped task JSON) backends. Snapshots retain A2A history and artifacts at task-state transitions and inbox follow-ups. Discarded attempts correct affected snapshots without per-token backend writes. `dsh-storage` separately records the full conversation. Redis and GCS keys are scoped to the A2A tenant and user. Older unscoped records require migration or expiry.
 
 ## Security
 

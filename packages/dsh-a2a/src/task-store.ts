@@ -61,6 +61,38 @@ export function commitInboxInput(history: Message[], message: Message): void {
   });
 }
 
+/** A settled reply replaces any partial text published under the same message ID. */
+export function commitReply(history: Message[], reply: Message): void {
+  const index = history.findIndex((message) => message.messageId === reply.messageId);
+  if (index >= 0) history[index] = reply;
+  else history.push(reply);
+}
+
+/** Apply the same retry correction to a live history or an earlier admission snapshot. */
+export function discardAttempt(history: Message[], update: Message): boolean {
+  const part = update.parts[0]?.content;
+  if (
+    update.role !== Role.ROLE_AGENT ||
+    part?.$case !== 'data' ||
+    part.value?.kind !== 'attempt-discarded' ||
+    typeof part.value.truncateTo !== 'number'
+  )
+    return false;
+  const index = history.findIndex(
+    (item) => item.role === Role.ROLE_AGENT && item.messageId === update.messageId,
+  );
+  if (index < 0) return false;
+  const content = history[index].parts[0]?.content;
+  if (content?.$case === 'text' && part.value.truncateTo > 0) {
+    if (content.value.length <= part.value.truncateTo) return false;
+    content.value = content.value.slice(0, part.value.truncateTo);
+  } else {
+    // The SDK may have appended the correction itself when no delta was stored.
+    history.splice(index, 1);
+  }
+  return true;
+}
+
 /** Omit an unfinished current message from a WORKING snapshot. */
 export function sanitizeTask(task: Task): Task {
   const current =
@@ -256,28 +288,16 @@ export class SanitizedTaskStore implements ManagedTaskStore {
     const history = structuredClone(task.history ?? []);
     const current = task.status?.message;
     if (current?.role === Role.ROLE_USER) commitInboxInput(history, current);
-    if (task.status?.state === TaskState.TASK_STATE_WORKING && current?.role === Role.ROLE_AGENT) {
+    const discarded =
+      state === TaskState.TASK_STATE_WORKING && current && discardAttempt(history, current);
+    if (!discarded && state === TaskState.TASK_STATE_WORKING && current?.role === Role.ROLE_AGENT) {
       const previous = this.liveHistory
         .get(task.id)
         ?.history.find((message) => message.messageId === current.messageId);
       const index = history.findIndex((message) => message.messageId === current.messageId);
       const before = previous?.parts[0]?.content;
       const delta = current.parts[0]?.content;
-      // The SDK keeps the first message with this ID. Apply a discarded attempt's
-      // correction before accumulating any deltas from the next request.
-      if (
-        history[index]?.role === Role.ROLE_AGENT &&
-        delta?.$case === 'data' &&
-        delta.value?.kind === 'attempt-discarded' &&
-        typeof delta.value.truncateTo === 'number'
-      ) {
-        const content = history[index].parts[0]?.content;
-        if (content?.$case === 'text' && delta.value.truncateTo > 0) {
-          content.value = content.value.slice(0, delta.value.truncateTo);
-        } else {
-          history.splice(index, 1);
-        }
-      } else if (index >= 0 && before?.$case === 'text' && delta?.$case === 'text') {
+      if (index >= 0 && before?.$case === 'text' && delta?.$case === 'text') {
         history[index] = {
           ...history[index],
           parts: [
@@ -293,10 +313,7 @@ export class SanitizedTaskStore implements ManagedTaskStore {
       (state === TaskState.TASK_STATE_INPUT_REQUIRED || state === TaskState.TASK_STATE_COMPLETED) &&
       current
     ) {
-      const final = structuredClone(current);
-      const index = history.findIndex((message) => message.messageId === final.messageId);
-      if (index >= 0) history[index] = final;
-      else history.push(final);
+      commitReply(history, structuredClone(current));
     }
     const previousHistory = this.liveHistory.get(task.id);
     const scope = scopeOf(context);
@@ -306,15 +323,24 @@ export class SanitizedTaskStore implements ManagedTaskStore {
       committed: previousHistory?.scope === scope ? previousHistory.committed : undefined,
     };
     this.liveHistory.set(task.id, live);
-    if (!checkpoint && state !== undefined && this.lastState.get(task.id) === state) return;
-    const snapshot = sanitizeTask({ ...task, history });
+    const unchanged = !checkpoint && state !== undefined && this.lastState.get(task.id) === state;
+    if (unchanged && !discarded) return;
+    let snapshot = sanitizeTask({ ...task, history });
     const write = (this.writes.get(task.id) ?? Promise.resolve()).then(async () => {
-      await (checkpoint && this.inner.checkpoint
+      if (unchanged && discarded) {
+        // A follow-up may have saved the now-discarded deltas. Correct only that
+        // checkpoint, after its write finishes, without persisting later live output.
+        const latest = this.liveHistory.get(task.id);
+        if (latest?.scope !== scope || !latest.committed) return;
+        snapshot = structuredClone(latest.committed);
+        if (!discardAttempt(snapshot.history, current)) return;
+      }
+      await ((checkpoint || discarded) && this.inner.checkpoint
         ? this.inner.checkpoint(snapshot, context)
         : this.inner.save(snapshot, context));
       // A concurrent load must see committed state, not this save's pending one.
-      const current = this.liveHistory.get(task.id);
-      if (current?.scope === scope) current.committed = structuredClone(snapshot);
+      const active = this.liveHistory.get(task.id);
+      if (active?.scope === scope) active.committed = structuredClone(snapshot);
     });
     const tail = write.catch(() => {});
     this.writes.set(task.id, tail);
