@@ -38,7 +38,7 @@ import {
 } from './lib/langfuse-shared.mjs';
 
 const require = createRequire(new URL('../../../packages/dsh-a2a/package.json', import.meta.url));
-const { TaskState } = await import(pathToFileURL(require.resolve('@a2a-js/sdk')).href);
+const { Message, TaskState } = await import(pathToFileURL(require.resolve('@a2a-js/sdk')).href);
 const { ServerCallContext } = await import(
   pathToFileURL(require.resolve('@a2a-js/sdk/server')).href
 );
@@ -1564,9 +1564,10 @@ it('drains parked official inbox input on a real waking send in FIFO order', asy
   expect(insertions).toEqual(messages.map((event) => event.data.id));
 });
 
-function retryFirstStop(ctx: Context) {
+function retryFirstStop(ctx: Context, wait?: Promise<void>) {
   ctx.once('agent/request-finish', async ({ reason }, next) => {
     if (reason.kind !== 'stop') return next();
+    if (wait) await wait;
     return { kind: 'retry' as const };
   });
 }
@@ -1603,6 +1604,89 @@ it('keeps only the accepted answer when request-finish retries a successful atte
   }
 });
 
+function retryGate() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((release) => {
+    resolve = release;
+  });
+  return { promise, resolve };
+}
+
+async function pauseRetry(f: Awaited<ReturnType<typeof boot>>) {
+  const retry = retryGate();
+  const writing = retryGate();
+  const release = retryGate();
+  cleanups.push(async () => {
+    retry.resolve();
+    release.resolve();
+  });
+  retryFirstStop(f.ctx, retry.promise);
+  const { id } = await f.send('first');
+  await expect.poll(() => f.history(id)).toEqual(['first', 'discarded']);
+  return { id, retry, writing, release };
+}
+
+it.each(['saved', 'failed'])(
+  'only publishes durable retry corrections to task subscribers (write %s)',
+  async (outcome) => {
+    const root = await mkdtemp(join(tmpdir(), 'a2a-retry-checkpoint-'));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const backend = new FilesystemTaskStore({ root });
+    const store = new SanitizedTaskStore(backend);
+    cleanups.push(() => store.close());
+    const f = await boot({
+      store,
+      script: [textResponse('discarded'), textResponse('accepted'), textResponse('done')],
+    });
+    const { id, retry, writing, release } = await pauseRetry(f);
+    await f.inbox.enqueue(
+      id,
+      Message.fromJSON({ messageId: 'second', role: 'ROLE_USER', parts: [{ text: 'second' }] }),
+    );
+    const coldHistory = async () => {
+      const task = await new FilesystemTaskStore({ root }).load(id, new ServerCallContext());
+      return task?.history.map((message) => message.parts[0].content?.value);
+    };
+    const response = await fetch(`http://127.0.0.1:${f.server.port}/a2a/`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'A2A-Version': '1.0' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'SubscribeToTask', params: { id } }),
+    });
+    let output = '';
+    const reading = (async () => {
+      for await (const chunk of response.body!) output += Buffer.from(chunk).toString();
+    })();
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    cleanups.push(async () => errors.mockRestore());
+    const save = backend.save.bind(backend);
+    vi.spyOn(backend, 'save').mockImplementationOnce(async (task, context) => {
+      writing.resolve();
+      await release.promise;
+      if (outcome === 'failed') throw new Error('correction write failed');
+      await save(task, context);
+    });
+    retry.resolve();
+    await writing.promise;
+    // Inspect the restart snapshot while the replacement write is still blocked.
+    expect(await coldHistory()).toEqual(['first', 'discarded', 'second']);
+    const pending = output;
+    release.resolve();
+    await reading;
+    expect(pending).not.toMatch(/attempt-discarded|accepted/);
+    if (outcome === 'failed') {
+      expect(output).not.toMatch(/attempt-discarded|accepted/);
+      expect(errors.mock.calls.flat().join(' ')).toContain('correction write failed');
+      await expect
+        .poll(async () => (await f.rpc('GetTask', { id })).result.status.state)
+        .toBe('TASK_STATE_FAILED');
+    } else {
+      expect(output).toMatch(/attempt-discarded.*accepted/s);
+      expect(await coldHistory()).not.toContain('discarded');
+      await f.completed(id);
+    }
+  },
+);
+
 async function retryAcrossFollowUp(
   timing: 'task' | 'session' | 'after',
   outcome: 'cancel' | 'cancel-next' | 'complete',
@@ -1614,19 +1698,7 @@ async function retryAcrossFollowUp(
       outcome === 'complete' ? textResponse('answer two') : 'hang',
     ],
   });
-  const retry = Promise.withResolvers<void>();
-  const writing = Promise.withResolvers<void>();
-  const release = Promise.withResolvers<void>();
-  cleanups.push(async () => {
-    retry.resolve();
-    release.resolve();
-  });
-  f.ctx.once('agent/request-finish', async () => {
-    await retry.promise;
-    return { kind: 'retry' as const };
-  });
-  const { id } = await f.send('first');
-  await expect.poll(() => f.history(id)).toEqual(['first', 'discarded']);
+  const { id, retry, writing, release } = await pauseRetry(f);
 
   const blockWrite = () => {
     writing.resolve();

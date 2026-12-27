@@ -466,6 +466,29 @@ describe('SanitizedTaskStore', () => {
     expect(save).not.toHaveBeenCalled();
   });
 
+  it('does not acknowledge a late retraction if the cancellation checkpoint fails', async () => {
+    const backend = new MemoryTaskStore();
+    const store = new SanitizedTaskStore(backend);
+    const running = task(TaskState.TASK_STATE_WORKING);
+    const draft = agentTextMessage('t1', 'c1', 'draft', 'answer');
+    running.history.push(draft);
+    await store.checkpoint(running, ctx);
+    const failure = new Error('cancellation not persisted');
+    vi.spyOn(backend, 'save').mockRejectedValueOnce(failure);
+    const cancel = store.checkpoint(task(TaskState.TASK_STATE_CANCELED), ctx);
+    const correction = structuredClone(draft);
+    correction.parts[0].content = {
+      $case: 'data',
+      value: { kind: 'attempt-discarded', truncateTo: 0 },
+    };
+    running.status!.message = correction;
+    await Promise.all([
+      expect(cancel).rejects.toBe(failure),
+      expect(store.save(running, ctx)).rejects.toBe(failure),
+    ]);
+    expect((await backend.load(running.id, ctx))?.history).toContainEqual(draft);
+  });
+
   it.each([TaskState.TASK_STATE_INPUT_REQUIRED, TaskState.TASK_STATE_COMPLETED])(
     'recovers a settled reply through a fresh store wrapper at state %s',
     async (state) => {

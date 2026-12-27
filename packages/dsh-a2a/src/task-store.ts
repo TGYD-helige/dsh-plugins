@@ -68,24 +68,35 @@ export function commitReply(history: Message[], reply: Message): void {
   else history.push(reply);
 }
 
-/** Apply the same retry correction to a live history or an earlier admission snapshot. */
-export function discardAttempt(history: Message[], update: Message): boolean {
+/** Zero retracts the whole message. Other updates have no truncation length. */
+function attemptTruncateTo(update: Message): number | undefined {
   const part = update.parts[0]?.content;
   if (
-    update.role !== Role.ROLE_AGENT ||
-    part?.$case !== 'data' ||
-    part.value?.kind !== 'attempt-discarded' ||
-    typeof part.value.truncateTo !== 'number'
+    update.role === Role.ROLE_AGENT &&
+    part?.$case === 'data' &&
+    part.value?.kind === 'attempt-discarded' &&
+    typeof part.value.truncateTo === 'number'
   )
-    return false;
+    return part.value.truncateTo;
+}
+
+export function correctionId(status: Task['status']) {
+  if (status?.state !== TaskState.TASK_STATE_WORKING || !status.message) return;
+  if (attemptTruncateTo(status.message) !== undefined) return status.message.messageId;
+}
+
+/** Apply the same retry correction to a live history or an earlier admission snapshot. */
+export function discardAttempt(history: Message[], update: Message): boolean {
+  const truncateTo = attemptTruncateTo(update);
+  if (truncateTo === undefined) return false;
   const index = history.findIndex(
     (item) => item.role === Role.ROLE_AGENT && item.messageId === update.messageId,
   );
   if (index < 0) return false;
   const content = history[index].parts[0]?.content;
-  if (content?.$case === 'text' && part.value.truncateTo > 0) {
-    if (content.value.length <= part.value.truncateTo) return false;
-    content.value = content.value.slice(0, part.value.truncateTo);
+  if (content?.$case === 'text' && truncateTo > 0) {
+    if (content.value.length <= truncateTo) return false;
+    content.value = content.value.slice(0, truncateTo);
   } else {
     // The SDK may have appended the correction itself when no delta was stored.
     history.splice(index, 1);
@@ -207,7 +218,7 @@ const TERMINAL_REOPEN_GUARD_MS = 24 * 60 * 60 * 1000;
 /** Saves task snapshots on state transitions while keeping active deltas in process. */
 export class SanitizedTaskStore implements ManagedTaskStore {
   private readonly lastState = new Map<string, TaskState>();
-  private readonly writes = new Map<string, Promise<void>>();
+  private readonly writes = new Map<string, { committed: Promise<void>; settled: Promise<void> }>();
   private readonly terminalStates = new Map<string, { state: TaskState; expiresAt: number }>();
   // `committed` is the last snapshot this process wrote, so SDK per-event loads skip the backend.
   private readonly liveHistory = new Map<
@@ -226,9 +237,9 @@ export class SanitizedTaskStore implements ManagedTaskStore {
   async close(): Promise<void> {
     let pending: Promise<void>[];
     do {
-      pending = [...this.writes.values()];
+      pending = [...this.writes.values()].map((write) => write.settled);
       await Promise.all(pending);
-    } while ([...this.writes.values()].some((write) => !pending.includes(write)));
+    } while ([...this.writes.values()].some((write) => !pending.includes(write.settled)));
     this.liveHistory.clear();
     this.terminalStates.clear();
     await this.inner.close?.();
@@ -242,7 +253,7 @@ export class SanitizedTaskStore implements ManagedTaskStore {
 
   async delete(taskId: string, context: ServerCallContext): Promise<void> {
     this.suppress(taskId);
-    await this.writes.get(taskId);
+    await this.writes.get(taskId)?.settled;
     await this.inner.delete(taskId, context);
     this.lastState.delete(taskId);
     this.writes.delete(taskId);
@@ -252,12 +263,12 @@ export class SanitizedTaskStore implements ManagedTaskStore {
   async drainWrites(taskId: string, signal: AbortSignal): Promise<void> {
     let pending: Promise<void> | undefined;
     do {
-      pending = this.writes.get(taskId);
+      pending = this.writes.get(taskId)?.settled;
       if (pending) await abortable(pending, signal);
       // SDK event processing resumes after save and can queue another write.
       await new Promise<void>((resolve) => setImmediate(resolve));
       signal.throwIfAborted();
-    } while (this.writes.get(taskId) !== pending);
+    } while (this.writes.get(taskId)?.settled !== pending);
   }
 
   checkpoint(task: Task, context: ServerCallContext): Promise<void> {
@@ -270,7 +281,12 @@ export class SanitizedTaskStore implements ManagedTaskStore {
     const now = Date.now();
     const terminal = this.terminalStates.get(task.id);
     if (terminal && terminal.expiresAt <= now) this.terminalStates.delete(task.id);
-    else if (terminal && state !== terminal.state) return;
+    else if (terminal && state !== terminal.state) {
+      // Cancellation already includes the correction. Its write can still
+      // fail, so a subscriber must wait for the commit, not just queue order.
+      if (correctionId(task.status)) await this.writes.get(task.id)?.committed;
+      return;
+    }
     if (state !== undefined && isTerminalTask(task)) {
       // Map order matches expiry order: only the expired prefix needs scanning.
       for (const [id, guard] of this.terminalStates) {
@@ -326,7 +342,7 @@ export class SanitizedTaskStore implements ManagedTaskStore {
     const unchanged = !checkpoint && state !== undefined && this.lastState.get(task.id) === state;
     if (unchanged && !discarded) return;
     let snapshot = sanitizeTask({ ...task, history });
-    const write = (this.writes.get(task.id) ?? Promise.resolve()).then(async () => {
+    const write = (this.writes.get(task.id)?.settled ?? Promise.resolve()).then(async () => {
       if (unchanged && discarded) {
         // A follow-up may have saved the now-discarded deltas. Correct only that
         // checkpoint, after its write finishes, without persisting later live output.
@@ -342,7 +358,7 @@ export class SanitizedTaskStore implements ManagedTaskStore {
       const active = this.liveHistory.get(task.id);
       if (active?.scope === scope) active.committed = structuredClone(snapshot);
     });
-    const tail = write.catch(() => {});
+    const tail = { committed: write, settled: write.catch(() => {}) };
     this.writes.set(task.id, tail);
     try {
       await write;
