@@ -50,6 +50,7 @@ import {
 } from '@a2a-js/sdk/server/express';
 import express, { type RequestHandler } from 'express';
 import { AdmissionGate } from './admission.js';
+import { abortable } from './content.js';
 import type { NativeInbox } from './inbox.js';
 import { inboxRpcHandler } from './inbox-api.js';
 import { legacyStreamHandler } from './legacy-stream.js';
@@ -58,7 +59,7 @@ import {
   subscriptionBus,
   withStreamConnection,
 } from './stream-connection.js';
-import { correctionId } from './task-store.js';
+import { discardAttempt, retryCorrection } from './task-store.js';
 
 const isWorking = (state?: TaskState) =>
   state === TaskState.TASK_STATE_WORKING || state === TaskState.TASK_STATE_SUBMITTED;
@@ -105,6 +106,8 @@ export interface A2aServerOptions {
 }
 
 export interface A2aServer {
+  /** Wait for the SDK to apply a retraction before taking another history snapshot. */
+  drainCorrections(taskId: string, signal: AbortSignal): Promise<void>;
   /** Reattach persistence and task subscriptions without admitting another message. */
   restoreTask(task: Task, context: ServerCallContext): DefaultExecutionEventBus;
   /** The bound HTTP port, or 0 when the host owns HTTP. */
@@ -220,8 +223,13 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
     broadcast: DefaultExecutionEventBus;
     requests: Set<DefaultExecutionEventBus>;
     replay: AgentExecutionEvent[];
-    corrections?: { messageId: string; events: AgentExecutionEvent[] }[];
-    persistenceFailed?: boolean;
+    corrections?: {
+      message: Message;
+      events: AgentExecutionEvent[];
+      settled?: Promise<void>;
+      finish?: () => void;
+    }[];
+    persistenceFailure?: { corrections: Message[] };
     cleanupPending?: boolean;
   };
   const taskBuses = new Map<string, TaskBusRecord>();
@@ -243,7 +251,10 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
   };
   const stopBroadcast = (taskId: string, record: TaskBusRecord) => {
     // A stopped ResultManager can never acknowledge later corrections.
-    record.persistenceFailed = true;
+    record.persistenceFailure ??= {
+      corrections: record.corrections?.map(({ message }) => message) ?? [],
+    };
+    for (const correction of record.corrections ?? []) correction.finish?.();
     record.corrections = undefined;
     record.replay = [];
     record.broadcast.finished();
@@ -251,9 +262,10 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
   };
   const publishCorrection = (taskId: string, record: TaskBusRecord, status: Task['status']) => {
     const queue = record.corrections;
-    if (!queue?.length || queue[0].messageId !== correctionId(status)) return;
+    if (!queue?.length || queue[0].message.messageId !== retryCorrection(status)?.messageId) return;
     const correction = queue.shift()!;
     for (const event of correction.events) record.broadcast.publish(event);
+    correction.finish?.();
     if (record.cleanupPending) finalizeTaskCleanup(taskId, record);
   };
   const busManager = {
@@ -341,11 +353,11 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
       // The SDK saves events before sending them to the original caller. Keep
       // subscriptions and replay behind that same save for each retraction.
       requestBus.on('event', (event) => {
-        if (task.persistenceFailed) return;
-        const messageId = event.kind === 'statusUpdate' && correctionId(event.data.status);
-        if (messageId) {
+        if (task.persistenceFailure) return;
+        const message = event.kind === 'statusUpdate' && retryCorrection(event.data.status);
+        if (message) {
           task.corrections ??= [];
-          task.corrections.push({ messageId, events: [] });
+          task.corrections.push({ message, events: [] });
         }
         const pending = task.corrections?.at(-1);
         if (pending) pending.events.push(event);
@@ -385,6 +397,12 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
     save: async (task, context) => {
       const consumer = consumers.get(context);
       try {
+        // The SDK skips the remaining events after a write fails, then saves FAILED.
+        // Apply queued text and reasoning retractions to that final snapshot too.
+        const failure = consumer?.record.persistenceFailure;
+        if (failure && task.status?.state === TaskState.TASK_STATE_FAILED) {
+          for (const message of failure.corrections) discardAttempt(task.history, message);
+        }
         await options.taskStore.save(task, context);
       } catch (error) {
         if (consumer) stopBroadcast(task.id, consumer.record);
@@ -553,7 +571,7 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
     ): AsyncGenerator<StreamResponse, void, undefined> {
       await options.beforeTask?.(args[0].id, args[1]);
       const task = taskBuses.get(args[0].id);
-      if (task?.persistenceFailed)
+      if (task?.persistenceFailure)
         throw new UnsupportedOperationError('Task persistence failed. Read the task with GetTask.');
       if (!task) {
         yield* observeTask(super.resubscribe(...args));
@@ -889,6 +907,17 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
   }
 
   return {
+    async drainCorrections(taskId, signal) {
+      const record = taskBuses.get(taskId);
+      while (record?.corrections?.length) {
+        const tail = record.corrections.at(-1)!;
+        tail.settled ??= new Promise<void>((resolve) => {
+          tail.finish = resolve;
+        });
+        await abortable(tail.settled, signal);
+      }
+      if (record?.persistenceFailure) throw new Error('Task persistence failed.');
+    },
     restoreTask(task: Task, context: ServerCallContext) {
       const bus = busManager.createOrGetByTaskId(task.id, 'restore');
       const record = taskBuses.get(task.id)!;

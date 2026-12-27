@@ -196,6 +196,28 @@ describe('sanitizeTask', () => {
     expect(clean.status?.state).toBe(TaskState.TASK_STATE_WORKING);
     expect(clean.metadata).toEqual({ dshAgent: { kind: 'state-change' } });
   });
+
+  it('keeps confirmed prefixes without exposing the draft in status or changing live history', () => {
+    const live = task(TaskState.TASK_STATE_WORKING);
+    const text = agentTextMessage('t1', 'c1', 'ok🐳 draft', 'answer');
+    const thought = agentTextMessage('t1', 'c1', 'draft', 'thought');
+    live.history.push(text, thought);
+    live.status!.message = text;
+    const snapshot = sanitizeTask(
+      live,
+      new Map([
+        ['answer', 4],
+        ['thought', 0],
+      ]),
+    );
+    expect(snapshot.history).toEqual([
+      live.history[0],
+      agentTextMessage('t1', 'c1', 'ok🐳', 'answer'),
+    ]);
+    expect(snapshot.status?.message).toBeUndefined();
+    expect(live.status?.message?.parts[0].content?.value).toBe('ok🐳 draft');
+    expect(live.history.slice(1)).toEqual([text, thought]);
+  });
 });
 
 it('keeps memory task shells scoped to their A2A tenant', async () => {

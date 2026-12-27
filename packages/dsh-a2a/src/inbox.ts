@@ -27,10 +27,11 @@ import {
   commitReply,
   discardAttempt,
   findRecoveryCandidates,
+  type InboxTaskStore,
   isInboxInputPending,
   isTerminalTask,
-  type ManagedTaskStore,
   markInboxInputPending,
+  sanitizeTask,
   taskScopeKey,
 } from './task-store.js';
 import { agentTextMessage, SessionTranslator, terminalStatusUpdate } from './translator.js';
@@ -286,7 +287,7 @@ export class NativeInbox implements A2aInbox {
   constructor(
     private readonly ctx: Context,
     private readonly bridge: A2aBridge,
-    private readonly store: ManagedTaskStore,
+    private readonly store: InboxTaskStore,
     private readonly retainPending = false,
     notifications = false,
     private readonly streamUpdateIntervalMs = 0,
@@ -562,7 +563,7 @@ export class NativeInbox implements A2aInbox {
             ? markInboxInputPending(structuredClone(message))
             : item,
         );
-        await this.checkpoint(task.task, task.context);
+        await this.checkpointRun(task);
       },
       page,
     );
@@ -626,7 +627,7 @@ export class NativeInbox implements A2aInbox {
             task.task.history = task.task.history.filter((message) => !ids.has(message.messageId));
             if (run.active !== task && !run.claimed.has(task) && !pending.has(task))
               await this.cancelTask(run, task, false);
-            else await this.checkpoint(task.task, task.context);
+            else await this.checkpointRun(task);
           } catch (error) {
             if (!errors.length) errors.push(error);
           }
@@ -796,7 +797,7 @@ export class NativeInbox implements A2aInbox {
     };
     target.pendingRequests++;
     try {
-      await this.checkpoint(target.task, target.context);
+      await this.checkpointRun(target);
       if (!valid())
         throw new RequestMalformedError('Promotion raced input consumption or task settlement.');
       target.task.history = [...target.task.history, markInboxInputPending(original)];
@@ -842,7 +843,7 @@ export class NativeInbox implements A2aInbox {
         throw new RequestMalformedError('Promotion was interrupted by context disposal.');
       source.controller.abort();
       try {
-        await this.checkpoint(target.task, target.context);
+        await this.checkpointRun(target);
       } finally {
         await this.cancel(source.task.id);
       }
@@ -891,10 +892,11 @@ export class NativeInbox implements A2aInbox {
           throw new Error('Retained input has already been partially resumed.');
         const id = resumed.values().next().value!;
         await this.flush(run.entry.handle.agent.session);
-        const replacement = run.tasks.get(id)?.task ?? (await this.store.load(id, context));
+        const owner = run.tasks.get(id);
+        const replacement = owner?.task ?? (await this.store.load(id, context));
         if (!replacement) throw new Error('Resumed task is unavailable.');
         clearRetainedSnapshot(replacement);
-        await this.checkpoint(replacement, context);
+        await this.checkpoint(replacement, context, owner);
         clearRetainedSnapshot(previous);
         await this.checkpoint(previous, context);
         for (const message of replacement.history) run.canceledMessages.delete(message.messageId);
@@ -1318,11 +1320,18 @@ export class NativeInbox implements A2aInbox {
     if (sessions) await sessions.flush(session);
     else await this.ctx.parallel('session/flush', session);
   }
-  private checkpoint(task: Task, context: ServerCallContext): Promise<void> {
-    return this.store.checkpoint
-      ? this.store.checkpoint(task, context)
-      : this.store.save(task, context);
+
+  private checkpointRun(owner: TaskRun, task = owner.task) {
+    return this.checkpoint(task, owner.context, owner);
   }
+
+  private checkpoint(task: Task, context: ServerCallContext, owner?: TaskRun) {
+    const prefixes = owner?.translator.committedPrefixes();
+    return this.store.checkpoint
+      ? this.store.checkpoint(task, context, prefixes)
+      : this.store.save(prefixes ? sanitizeTask(task, prefixes) : task, context);
+  }
+
   private pending(run: ContextRun) {
     return [...run.entry.handle.agent.inbox.nextStep, ...run.entry.handle.agent.inbox.nextTurn];
   }
@@ -1736,7 +1745,7 @@ export class NativeInbox implements A2aInbox {
     const task = run.tasks.get(taskId) ?? (await this.restoreTask(run, snapshot, context));
     if (task.settled) {
       await task.done;
-      await this.checkpoint(structuredClone(task.task), task.context);
+      await this.checkpointRun(task, structuredClone(task.task));
     }
   }
 
@@ -1865,23 +1874,33 @@ export class NativeInbox implements A2aInbox {
             throw error;
           }
         }
-        const lastDiscardSeq = task.lastDiscardSeq;
-        const readHistory = async () => {
-          // Let the SDK process the previous delta before reading live history for this follow-up.
-          if (task.task.history.length) {
-            flushStreamUpdates(task.bus);
-            await this.store.drainWrites?.(task.task.id, abort.signal);
+        const refreshHistory = async () => {
+          // The model can finish a retry before the SDK has applied its retraction.
+          // Never pair the new reply's committed lengths with the old draft.
+          for (;;) {
+            const seq = task.lastDiscardSeq;
+            if (task.task.history.length) {
+              flushStreamUpdates(task.bus);
+              if (seq !== undefined)
+                await this.server?.drainCorrections(task.task.id, abort.signal);
+              await this.store.drainWrites?.(task.task.id, abort.signal);
+            }
+            const saved = await this.store.load(task.task.id, context);
+            if (seq !== task.lastDiscardSeq) continue;
+            // Install the history synchronously so a retry in the next microtask can correct it.
+            if (saved && !unavailable()) task.task.history = saved.history;
+            return seq;
           }
-          const saved = await this.store.load(task.task.id, context);
-          return saved?.history ?? task.task.history;
         };
+        let lastDiscardSeq: TaskRun['lastDiscardSeq'];
         let acceptedHistory: Message[];
         try {
-          const history = await readHistory();
+          lastDiscardSeq = await refreshHistory();
           if (unavailable()) {
             await releaseReservation();
             assertAvailable();
           }
+          const history = task.task.history;
           acceptedHistory = history.some((item) => item.messageId === a2aMessage.messageId)
             ? history
             : [...history, markInboxInputPending(a2aMessage)];
@@ -1894,7 +1913,7 @@ export class NativeInbox implements A2aInbox {
         committed = true;
         task.admittingHistory = acceptedHistory;
         try {
-          await this.checkpoint({ ...task.task, history: acceptedHistory }, context);
+          await this.checkpoint({ ...task.task, history: acceptedHistory }, context, task);
         } finally {
           task.admittingHistory = undefined;
         }
@@ -1931,8 +1950,7 @@ export class NativeInbox implements A2aInbox {
         await this.confirmAdmission(run, unconfirmed, accepted);
         // A retry can finish while either store is flushing. Don't publish
         // the pre-retry history over the SDK's replacement answer.
-        if (lastDiscardSeq !== task.lastDiscardSeq && !task.settled)
-          task.task.history = await readHistory();
+        if (lastDiscardSeq !== task.lastDiscardSeq && !task.settled) await refreshHistory();
       };
       if (coordinator?.coordinate) {
         return coordinator.coordinate(
@@ -2637,7 +2655,7 @@ export class NativeInbox implements A2aInbox {
       try {
         if (flush) await this.flush(run.entry.handle.agent.session);
       } finally {
-        await this.checkpoint(structuredClone(task.task), task.context);
+        await this.checkpointRun(task, structuredClone(task.task));
       }
     } finally {
       task.bus.publish(task.final);
@@ -2941,7 +2959,7 @@ export class NativeInbox implements A2aInbox {
                       ...task.task.metadata,
                       [RETAINED_INPUTS]: JSON.stringify(pending),
                     };
-                    await this.checkpoint(structuredClone(task.task), task.context);
+                    await this.checkpointRun(task, structuredClone(task.task));
                   } else {
                     task.final = terminalStatusUpdate(
                       task.task.id,
@@ -2951,7 +2969,7 @@ export class NativeInbox implements A2aInbox {
                     );
                     if (task.final.kind === 'statusUpdate')
                       task.task.status = task.final.data.status;
-                    await this.checkpoint(structuredClone(task.task), task.context);
+                    await this.checkpointRun(task, structuredClone(task.task));
                     task.bus.publish(task.final);
                   }
                   task.settled = true;

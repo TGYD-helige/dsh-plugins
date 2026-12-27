@@ -163,6 +163,17 @@ export class SessionTranslator {
     this.sawAssistantMessage = false;
   }
 
+  /** A checkpoint and a retry keep the same prefix of each provisional message. */
+  committedPrefixes(): ReadonlyMap<string, number> | undefined {
+    const text = this.deltaText.length > this.committed.text;
+    const thought = this.thoughtLength > this.committed.thought;
+    if (!text && !thought) return;
+    const prefixes = new Map<string, number>();
+    if (text) prefixes.set(this.textMessageId, this.committed.text);
+    if (thought) prefixes.set(this.thoughtMessageId, this.committed.thought);
+    return prefixes;
+  }
+
   /** Translate one session event into zero or more A2A events. Never throws on unknown types. */
   handle(event: SessionEvent): AgentExecutionEvent[] {
     switch (event.type) {
@@ -178,16 +189,11 @@ export class SessionTranslator {
       case 'assistant/attempt': {
         // A retried request can have streamed a complete reply, even after a successful stop.
         this.recordUsage(lastAssistantStreamChunk(event.data.stream, 'usage')?.usage);
-        const updates: AgentExecutionEvent[] = [];
-        if (this.deltaText.length > this.committed.text) {
-          this.deltaText = this.deltaText.slice(0, this.committed.text);
-          updates.push(this.truncate(this.textMessageId, this.committed.text));
-        }
-        if (this.thoughtLength > this.committed.thought) {
-          this.thoughtLength = this.committed.thought;
-          updates.push(this.truncate(this.thoughtMessageId, this.committed.thought));
-        }
-        return updates;
+        const prefixes = this.committedPrefixes();
+        if (!prefixes) return [];
+        this.deltaText = this.deltaText.slice(0, this.committed.text);
+        this.thoughtLength = this.committed.thought;
+        return Array.from(prefixes, ([id, length]) => this.truncate(id, length));
       }
       case 'assistant/message': {
         this.committed = { text: this.deltaText.length, thought: this.thoughtLength };
@@ -272,7 +278,8 @@ export class SessionTranslator {
     switch (reason.kind) {
       case 'completed':
       case 'max-tokens':
-        // The task stays continuable; the reason records which ceiling hit.
+        // A settled reply can contain more than the streamed deltas.
+        this.committed.text = text.length;
         return this.status(
           TaskState.TASK_STATE_INPUT_REQUIRED,
           { kind: 'state-change', reason: reason.kind },

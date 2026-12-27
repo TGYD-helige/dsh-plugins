@@ -874,7 +874,7 @@ describe('native A2A inbox', () => {
     }
   });
 
-  it('preserves buffered text in the HTTP follow-up snapshot and managed history', async () => {
+  it('checkpoints only committed text and reasoning while a live follow-up sees the draft', async () => {
     let resume!: () => void;
     const hold = new Promise<void>((resolve) => {
       resume = resolve;
@@ -908,18 +908,44 @@ describe('native A2A inbox', () => {
     try {
       const { id } = await send('one');
       await vi.waitFor(() => expect(f.consumed).toHaveLength(1));
-      f.ctx.emit('agent/assistant-stream', {
-        agent: f.agent,
-        frame: { type: 'chunk', chunk: { type: 'text-delta', index: 0, text: 'earlier' } },
-      } as never);
+      const save = vi.spyOn(backend, 'save');
+      const load = vi.spyOn(backend, 'load');
+      const stream = (type: 'text-delta' | 'reasoning-delta', text: string) =>
+        f.ctx.emit('agent/assistant-stream', {
+          agent: f.agent,
+          frame: { type: 'chunk', chunk: { type, index: 0, text } },
+        } as never);
+      stream('reasoning-delta', 'thought');
+      stream('text-delta', 'ok🐳');
+      f.agent.session.append(
+        'assistant/message',
+        {
+          turn: 1,
+          step: 1,
+          message: { role: 'assistant', content: [{ type: 'text', text: 'ok🐳' }] },
+        } as never,
+        { surfaceOp: 'append' },
+      );
+      stream('reasoning-delta', ' draft');
+      stream('text-delta', ' earlier');
       const snapshot = await send('two', id);
       const context = new ServerCallContext();
-      for (const task of [snapshot, await store.load(id, context), await backend.load(id, context)])
+      for (const task of [snapshot, await store.load(id, context)])
         expect(task?.history.map((m) => m.parts[0].content?.value)).toEqual([
           'one',
-          'earlier',
+          'thought draft',
+          'ok🐳 earlier',
           'two',
         ]);
+      expect(load).not.toHaveBeenCalled();
+      expect(save).toHaveBeenCalledOnce();
+      const cold = await backend.load(id, context);
+      expect(cold?.history.map((m) => m.parts[0].content?.value)).toEqual([
+        'one',
+        'thought',
+        'ok🐳',
+        'two',
+      ]);
     } finally {
       resume();
       await f.agent.whenIdle();

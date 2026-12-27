@@ -1572,18 +1572,17 @@ function retryFirstStop(ctx: Context, wait?: Promise<void>) {
   });
 }
 
+function discardedResponse(): StreamChunk[] {
+  return [
+    { type: 'block-start', index: 1, blockType: 'reasoning' },
+    { type: 'reasoning-delta', index: 1, text: 'discarded thought' },
+    { type: 'block-end', index: 1, block: { type: 'reasoning', text: 'discarded thought' } },
+    ...textResponse('discarded'),
+  ];
+}
+
 it('keeps only the accepted answer when request-finish retries a successful attempt', async () => {
-  const f = await boot({
-    script: [
-      [
-        { type: 'block-start', index: 1, blockType: 'reasoning' },
-        { type: 'reasoning-delta', index: 1, text: 'discarded thought' },
-        { type: 'block-end', index: 1, block: { type: 'reasoning', text: 'discarded thought' } },
-        ...textResponse('discarded'),
-      ],
-      textResponse('accepted'),
-    ],
-  });
+  const f = await boot({ script: [discardedResponse(), textResponse('accepted')] });
   retryFirstStop(f.ctx);
   const response = await f.rpc('SendMessage', {
     message: {
@@ -1612,7 +1611,7 @@ function retryGate() {
   return { promise, resolve };
 }
 
-async function pauseRetry(f: Awaited<ReturnType<typeof boot>>) {
+async function pauseRetry(f: Awaited<ReturnType<typeof boot>>, expected = ['first', 'discarded']) {
   const retry = retryGate();
   const writing = retryGate();
   const release = retryGate();
@@ -1622,9 +1621,100 @@ async function pauseRetry(f: Awaited<ReturnType<typeof boot>>) {
   });
   retryFirstStop(f.ctx, retry.promise);
   const { id } = await f.send('first');
-  await expect.poll(() => f.history(id)).toEqual(['first', 'discarded']);
+  await expect.poll(() => f.history(id)).toEqual(expected);
   return { id, retry, writing, release };
 }
+
+async function pauseRetraction(f: Awaited<ReturnType<typeof boot>>) {
+  const { id, retry, writing, release } = await pauseRetry(f);
+  await f.send('second', {}, id);
+  const save = f.store.save.bind(f.store);
+  const correction = vi.spyOn(f.store, 'save').mockImplementationOnce(async (task, context) => {
+    writing.resolve();
+    await release.promise;
+    await save(task, context);
+  });
+  retry.resolve();
+  await writing.promise;
+  expect(correction.mock.calls[0][0].status?.message?.parts[0].content).toMatchObject({
+    value: { kind: 'attempt-discarded' },
+  });
+  return { id, release };
+}
+
+it('never writes a discarded draft when a retry starts during the follow-up history read', async () => {
+  const f = await boot({ script: [textResponse('discarded'), 'hang'] });
+  const { id, retry } = await pauseRetry(f);
+  const load = f.store.load.bind(f.store);
+  vi.spyOn(f.store, 'load').mockImplementationOnce((...args) => {
+    const snapshot = load(...args);
+    retry.resolve();
+    return snapshot;
+  });
+  const writes = vi.spyOn(f.backend, 'save');
+  await f.inbox.enqueue(
+    id,
+    Message.fromJSON({ messageId: 'second', role: 'ROLE_USER', parts: [{ text: 'second' }] }),
+  );
+  expect(
+    writes.mock.calls.map(([task]) => task.history.map((m) => m.parts[0].content?.value)),
+  ).toEqual([['first', 'second']]);
+  await f.inbox.cancel(id);
+});
+
+it.each(['retrying', 'next turn'])(
+  'waits for a queued retraction before checkpointing another HTTP follow-up (%s)',
+  async (phase) => {
+    const f = await boot({
+      script: [
+        textResponse('discarded'),
+        phase === 'retrying' ? 'hang' : textResponse('accepted'),
+        'hang',
+      ],
+    });
+    const { id, release } = await pauseRetraction(f);
+    await expect.poll(() => f.adapter.requests.length).toBe(phase === 'retrying' ? 2 : 3);
+    const history = async () => {
+      const task = await f.backend.load(id, new ServerCallContext());
+      return task?.history.map((message) => message.parts[0].content?.value);
+    };
+    const drain = vi.spyOn(f.server, 'drainCorrections');
+    const followUp = f.send('third', {}, id);
+    await expect.poll(() => drain.mock.calls.length).toBe(1);
+    expect(await history()).toEqual(['first', 'second']);
+    release.resolve();
+    await followUp;
+    const expected =
+      phase === 'retrying'
+        ? ['first', 'second', 'third']
+        : ['first', 'accepted', 'second', 'third'];
+    expect(await f.history(id)).toEqual(expected);
+    expect(await history()).toEqual(expected);
+    await f.inbox.cancel(id);
+    expect((await history())?.slice(0, expected.length)).toEqual(expected);
+  },
+);
+
+it('cancels an admission waiting on a queued retraction', async () => {
+  const f = await boot({ script: [textResponse('discarded'), 'hang'] });
+  const { id, release } = await pauseRetraction(f);
+  const drain = vi.spyOn(f.server, 'drainCorrections');
+  const followUp = f.inbox.enqueue(
+    id,
+    Message.fromJSON({ messageId: 'third', role: 'ROLE_USER', parts: [{ text: 'third' }] }),
+  );
+  await expect.poll(() => drain.mock.calls.length).toBe(1);
+  await Promise.all([
+    expect(followUp).rejects.toThrow('admission interrupted'),
+    f.inbox.cancel(id),
+  ]);
+  release.resolve();
+  const task = await f.backend.load(id, new ServerCallContext());
+  expect(task?.history.map((message) => message.parts[0].content?.value)).toEqual([
+    'first',
+    'second',
+  ]);
+});
 
 it.each(['saved', 'failed'])(
   'only publishes durable retry corrections to task subscribers (write %s)',
@@ -1636,9 +1726,10 @@ it.each(['saved', 'failed'])(
     cleanups.push(() => store.close());
     const f = await boot({
       store,
-      script: [textResponse('discarded'), textResponse('accepted'), textResponse('done')],
+      script: [discardedResponse(), textResponse('accepted'), textResponse('done')],
     });
-    const { id, retry, writing, release } = await pauseRetry(f);
+    const draft = ['first', 'discarded thought', 'discarded'];
+    const { id, retry, writing, release } = await pauseRetry(f, draft);
     await f.inbox.enqueue(
       id,
       Message.fromJSON({ messageId: 'second', role: 'ROLE_USER', parts: [{ text: 'second' }] }),
@@ -1647,6 +1738,10 @@ it.each(['saved', 'failed'])(
       const task = await new FilesystemTaskStore({ root }).load(id, new ServerCallContext());
       return task?.history.map((message) => message.parts[0].content?.value);
     };
+    expect(await coldHistory()).toEqual(['first', 'second']);
+    // Seed an older checkpoint that included the draft so a real repair write is required.
+    const context = new ServerCallContext();
+    await store.checkpoint((await store.load(id, context))!, context);
     const response = await fetch(`http://127.0.0.1:${f.server.port}/a2a/`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'A2A-Version': '1.0' },
@@ -1668,7 +1763,7 @@ it.each(['saved', 'failed'])(
     retry.resolve();
     await writing.promise;
     // Inspect the restart snapshot while the replacement write is still blocked.
-    expect(await coldHistory()).toEqual(['first', 'discarded', 'second']);
+    expect(await coldHistory()).toEqual([...draft, 'second']);
     const pending = output;
     release.resolve();
     await reading;
@@ -1681,9 +1776,11 @@ it.each(['saved', 'failed'])(
         .toBe('TASK_STATE_FAILED');
     } else {
       expect(output).toMatch(/attempt-discarded.*accepted/s);
-      expect(await coldHistory()).not.toContain('discarded');
       await f.completed(id);
     }
+    const history = await coldHistory();
+    expect(history).not.toContain('discarded');
+    expect(history).not.toContain('discarded thought');
   },
 );
 
@@ -2712,9 +2809,6 @@ describe('native ownership', () => {
   it.skipIf(!process.env.A2A_CRASH_ROOT)(
     'crash fixture persists local pending input then dies without cleanup',
     async () => {
-      const { FilesystemTaskStore } = await import(
-        '../../../packages/dsh-a2a/src/stores/filesystem.js'
-      );
       const root = process.env.A2A_CRASH_ROOT!;
       const stage = process.env.A2A_PROMOTION_STAGE;
       const f = await boot({
@@ -2763,27 +2857,56 @@ describe('native ownership', () => {
     },
   );
 
-  it('recovers local task ownership after SIGKILL and wakes without new input', async () => {
-    const { FilesystemTaskStore } = await import(
-      '../../../packages/dsh-a2a/src/stores/filesystem.js'
-    );
-    const root = await mkdtemp(join(tmpdir(), 'a2a-local-crash-'));
-    cleanups.push(() => rm(root, { recursive: true, force: true }));
+  function crashWorker(root: string, fixture: string, stage?: string) {
     const crashed = spawnSync(
       process.execPath,
-      [
-        fileURLToPath(new URL('../check-inbox.mjs', import.meta.url)),
-        '-t',
-        'crash fixture persists',
-      ],
+      [fileURLToPath(new URL('../check-inbox.mjs', import.meta.url)), '-t', fixture],
       {
-        env: { ...process.env, A2A_CRASH_ROOT: root },
+        env: { ...process.env, A2A_CRASH_ROOT: root, A2A_PROMOTION_STAGE: stage },
         encoding: 'utf8',
         timeout: 10000,
       },
     );
     expect(crashed.error).toBeUndefined();
     expect(crashed.status).not.toBe(0);
+  }
+
+  it.skipIf(!process.env.A2A_CRASH_ROOT)('crash fixture interrupts retry persistence', async () => {
+    const root = process.env.A2A_CRASH_ROOT!;
+    const f = await boot({
+      root: join(root, 'sessions'),
+      store: new SanitizedTaskStore(new FilesystemTaskStore({ root: join(root, 'tasks') })),
+      script: [textResponse('discarded'), 'hang'],
+    });
+    const { id } = await pauseRetraction(f);
+    const agent = await f.inbox.resolve('native-test');
+    await f.ctx.parallel('session/flush', agent.session);
+    await writeFile(join(root, 'task-id'), id);
+    process.kill(process.pid, 'SIGKILL');
+  });
+
+  it('keeps discarded output out of a recovered follow-up after SIGKILL', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'a2a-retry-crash-'));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    crashWorker(root, 'crash fixture interrupts retry persistence');
+    const id = await readFile(join(root, 'task-id'), 'utf8');
+    const f = await boot({
+      root: join(root, 'sessions'),
+      store: new SanitizedTaskStore(new FilesystemTaskStore({ root: join(root, 'tasks') })),
+    });
+    expect(await f.history(id)).toEqual(['first', 'second']);
+    const agent = await f.inbox.resolve('native-test');
+    expect(agent.session.snapshotEvents().some((e) => e.type === 'assistant/attempt')).toBe(true);
+    await f.inbox.wakeRecovered('native-test', new Set(agent.inbox.nextTurn.map((m) => m.id)));
+    await f.completed(id);
+    expect(await f.history(id)).toEqual(['first', 'second', 'ok']);
+    expect(f.adapter.requests).toHaveLength(1);
+  });
+
+  it('recovers local task ownership after SIGKILL and wakes without new input', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'a2a-local-crash-'));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    crashWorker(root, 'crash fixture persists');
     const admitted = JSON.parse(await readFile(join(root, 'admitted.json'), 'utf8'));
     const restored = await boot({
       root: join(root, 'sessions'),
@@ -2839,26 +2962,9 @@ describe('native ownership', () => {
   it.each(['replacement', 'removal', 'placement'])(
     'recovers promotion after SIGKILL following %s',
     async (stage) => {
-      const { FilesystemTaskStore } = await import(
-        '../../../packages/dsh-a2a/src/stores/filesystem.js'
-      );
       const root = await mkdtemp(join(tmpdir(), 'a2a-transfer-crash-'));
       cleanups.push(() => rm(root, { recursive: true, force: true }));
-      const crashed = spawnSync(
-        process.execPath,
-        [
-          fileURLToPath(new URL('../check-inbox.mjs', import.meta.url)),
-          '-t',
-          'crash fixture persists',
-        ],
-        {
-          env: { ...process.env, A2A_CRASH_ROOT: root, A2A_PROMOTION_STAGE: stage },
-          encoding: 'utf8',
-          timeout: 10000,
-        },
-      );
-      expect(crashed.error).toBeUndefined();
-      expect(crashed.status).not.toBe(0);
+      crashWorker(root, 'crash fixture persists', stage);
       const admitted = JSON.parse(await readFile(join(root, 'admitted.json'), 'utf8'));
       const restored = await boot({
         root: join(root, 'sessions'),
@@ -3112,25 +3218,8 @@ describe('native ownership', () => {
 
     const root = await mkdtemp(join(tmpdir(), 'a2a-langfuse-crash-'));
     cleanups.push(() => rm(root, { recursive: true, force: true }));
-    const crashed = spawnSync(
-      process.execPath,
-      [
-        fileURLToPath(new URL('../check-inbox.mjs', import.meta.url)),
-        '-t',
-        'crash fixture persists',
-      ],
-      {
-        env: { ...process.env, A2A_CRASH_ROOT: root },
-        encoding: 'utf8',
-        timeout: 10000,
-      },
-    );
-    expect(crashed.error).toBeUndefined();
-    expect(crashed.status).not.toBe(0);
+    crashWorker(root, 'crash fixture persists');
     const admitted = JSON.parse(await readFile(join(root, 'admitted.json'), 'utf8'));
-    const { FilesystemTaskStore } = await import(
-      '../../../packages/dsh-a2a/src/stores/filesystem.js'
-    );
     const restored = await boot({
       root: join(root, 'sessions'),
       store: new SanitizedTaskStore(new FilesystemTaskStore({ root: join(root, 'tasks') })),

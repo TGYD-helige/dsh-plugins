@@ -80,9 +80,20 @@ function attemptTruncateTo(update: Message): number | undefined {
     return part.value.truncateTo;
 }
 
-export function correctionId(status: Task['status']) {
+export function retryCorrection(status: Task['status']): Message | undefined {
   if (status?.state !== TaskState.TASK_STATE_WORKING || !status.message) return;
-  if (attemptTruncateTo(status.message) !== undefined) return status.message.messageId;
+  if (attemptTruncateTo(status.message) !== undefined) return status.message;
+}
+
+/** The live history and the restart snapshot may share the original message. */
+function replyPrefix(message: Message, length: number): Message | undefined {
+  const part = message.parts[0];
+  const content = part?.content;
+  // The SDK may have appended the correction itself when no delta was stored.
+  if (length <= 0 || content?.$case !== 'text') return;
+  if (content.value.length <= length) return message;
+  const prefix = { ...part, content: { ...content, value: content.value.slice(0, length) } };
+  return { ...message, parts: [prefix, ...message.parts.slice(1)] };
 }
 
 /** Apply the same retry correction to a live history or an earlier admission snapshot. */
@@ -93,26 +104,35 @@ export function discardAttempt(history: Message[], update: Message): boolean {
     (item) => item.role === Role.ROLE_AGENT && item.messageId === update.messageId,
   );
   if (index < 0) return false;
-  const content = history[index].parts[0]?.content;
-  if (content?.$case === 'text' && truncateTo > 0) {
-    if (content.value.length <= truncateTo) return false;
-    content.value = content.value.slice(0, truncateTo);
-  } else {
-    // The SDK may have appended the correction itself when no delta was stored.
-    history.splice(index, 1);
-  }
+  const prefix = replyPrefix(history[index], truncateTo);
+  if (prefix === history[index]) return false;
+  if (prefix) history[index] = prefix;
+  else history.splice(index, 1);
   return true;
 }
 
-/** Omit an unfinished current message from a WORKING snapshot. */
-export function sanitizeTask(task: Task): Task {
+type ReplyPrefixes = ReadonlyMap<string, number>;
+
+/** Keep live deltas visible to the SDK without including them in restart snapshots. */
+export function sanitizeTask(task: Task, prefixes?: ReplyPrefixes): Task {
   const current =
     task.status?.state === TaskState.TASK_STATE_WORKING &&
     task.status.message?.role === Role.ROLE_AGENT &&
     task.status.message.messageId;
-  return current
-    ? { ...task, history: task.history.filter((message) => message.messageId !== current) }
-    : task;
+  if (!current && !prefixes?.size) return task;
+  const history: Message[] = [];
+  for (const message of task.history) {
+    const length = message.role === Role.ROLE_AGENT ? prefixes?.get(message.messageId) : undefined;
+    if (length === undefined) {
+      if (message.messageId !== current) history.push(message);
+      continue;
+    }
+    const prefix = replyPrefix(message, length);
+    if (prefix) history.push(prefix);
+  }
+  const status =
+    current && prefixes?.has(current) ? { ...task.status!, message: undefined } : task.status;
+  return { ...task, history, status };
 }
 
 /** TaskStore with the optional lifecycle our backends add. */
@@ -125,6 +145,11 @@ export interface ManagedTaskStore extends TaskStore {
   init?(): Promise<void>;
   delete(taskId: string, context: ServerCallContext): Promise<void>;
   close?(): Promise<void>;
+}
+
+/** Only the in-process store needs to distinguish live replies from committed prefixes. */
+export interface InboxTaskStore extends ManagedTaskStore {
+  checkpoint?(task: Task, context: ServerCallContext, prefixes?: ReplyPrefixes): Promise<void>;
 }
 
 export function isTerminalTask(task: Task): boolean {
@@ -216,7 +241,7 @@ export class MemoryTaskStore implements ManagedTaskStore {
 const TERMINAL_REOPEN_GUARD_MS = 24 * 60 * 60 * 1000;
 
 /** Saves task snapshots on state transitions while keeping active deltas in process. */
-export class SanitizedTaskStore implements ManagedTaskStore {
+export class SanitizedTaskStore implements InboxTaskStore {
   private readonly lastState = new Map<string, TaskState>();
   private readonly writes = new Map<string, { committed: Promise<void>; settled: Promise<void> }>();
   private readonly terminalStates = new Map<string, { state: TaskState; expiresAt: number }>();
@@ -271,11 +296,15 @@ export class SanitizedTaskStore implements ManagedTaskStore {
     } while (this.writes.get(taskId)?.settled !== pending);
   }
 
-  checkpoint(task: Task, context: ServerCallContext): Promise<void> {
-    return this.save(task, context, true);
+  checkpoint(task: Task, context: ServerCallContext, prefixes?: ReplyPrefixes): Promise<void> {
+    return this.save(task, context, { prefixes });
   }
 
-  async save(task: Task, context: ServerCallContext, checkpoint = false): Promise<void> {
+  async save(
+    task: Task,
+    context: ServerCallContext,
+    checkpoint?: { prefixes?: ReplyPrefixes },
+  ): Promise<void> {
     if (this.deleted.has(task.id)) return;
     const state = task.status?.state;
     const now = Date.now();
@@ -284,7 +313,7 @@ export class SanitizedTaskStore implements ManagedTaskStore {
     else if (terminal && state !== terminal.state) {
       // Cancellation already includes the correction. Its write can still
       // fail, so a subscriber must wait for the commit, not just queue order.
-      if (correctionId(task.status)) await this.writes.get(task.id)?.committed;
+      if (retryCorrection(task.status)) await this.writes.get(task.id)?.committed;
       return;
     }
     if (state !== undefined && isTerminalTask(task)) {
@@ -341,15 +370,17 @@ export class SanitizedTaskStore implements ManagedTaskStore {
     this.liveHistory.set(task.id, live);
     const unchanged = !checkpoint && state !== undefined && this.lastState.get(task.id) === state;
     if (unchanged && !discarded) return;
-    let snapshot = sanitizeTask({ ...task, history });
+    let snapshot = { ...task, history };
+    if (!unchanged) snapshot = sanitizeTask(snapshot, checkpoint?.prefixes);
     const write = (this.writes.get(task.id)?.settled ?? Promise.resolve()).then(async () => {
       if (unchanged && discarded) {
         // A follow-up may have saved the now-discarded deltas. Correct only that
         // checkpoint, after its write finishes, without persisting later live output.
         const latest = this.liveHistory.get(task.id);
         if (latest?.scope !== scope || !latest.committed) return;
-        snapshot = structuredClone(latest.committed);
-        if (!discardAttempt(snapshot.history, current)) return;
+        const corrected = latest.committed.history.slice();
+        if (!discardAttempt(corrected, current)) return;
+        snapshot = structuredClone({ ...latest.committed, history: corrected });
       }
       await ((checkpoint || discarded) && this.inner.checkpoint
         ? this.inner.checkpoint(snapshot, context)

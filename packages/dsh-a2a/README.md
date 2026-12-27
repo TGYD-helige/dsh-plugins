@@ -409,7 +409,11 @@ Forwarding follows the owning task's active request bus. Background child events
 
 ## Task stores
 
-A2A task snapshots retain protocol history and artifacts. [dsh-storage](../dsh-storage) separately records the full conversation. Backends save on task-state transitions, including the complete reply at `input-required` or inbox `completed`. An inbox follow-up also checkpoints the visible history. When dsh discards an attempt, the plugin saves any affected checkpoint before subscribers receive the retraction and subsequent output. If that write fails, the subscription closes without publishing the correction. Reconnect and read the task with `GetTask`. Individual stream deltas stay in memory for `GetTask` and resubscription. The SDK's per-event reads skip the backend. A restart before the next checkpoint can lose those transient deltas.
+A2A task snapshots retain protocol history and artifacts. [dsh-storage](../dsh-storage) separately records the full conversation. Backends save on task-state transitions, including the complete reply at `input-required` or inbox `completed`.
+
+An inbox follow-up checkpoints the new input and keeps the portions of assistant text and reasoning already confirmed by `assistant/message`. Live `GetTask` and resubscription still include provisional deltas. A restart drops those deltas, even if the worker stopped between dsh discarding an attempt and the plugin processing the retraction. The SDK's per-event reads skip the backend.
+
+When dsh discards an attempt, the plugin saves any affected checkpoint before subscribers receive the retraction and subsequent output. A follow-up on the same task waits for the SDK to apply any queued retraction before reading history. If the write fails, the subscription closes without publishing the correction. Reconnect and read the task with `GetTask`.
 
 - `memory` (default) — in-process, lost on restart
 - `filesystem` — private, atomically replaced JSON snapshots under `filesystem.root`; no additional peer dependency
