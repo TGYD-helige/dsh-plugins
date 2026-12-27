@@ -33,6 +33,7 @@
     "@deepseek-ai/dsh-tools": "0.4.0-rc.1",
     "@deepseek-ai/dsh-session-persistence-jsonl": "0.4.0-rc.1",
     "vitest": "^4.1.11",
+    "yaml": "^2.8.1",
     "@deepseek-ai/dsh-scope": "0.4.0-rc.1",
     "@deepseek-ai/dsh-workspace": "0.4.0-rc.1",
     "@deepseek-ai/dsh-util-values": "0.4.0-rc.1",

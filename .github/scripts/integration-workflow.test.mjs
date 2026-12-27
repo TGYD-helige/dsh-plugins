@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { Context } from '@deepseek-ai/cordis';
+import { parseDocument } from 'yaml';
 import { stopA2a } from './integration/lib/a2a-shared.mjs';
 import * as integration from './integration/lib/ci-shared.mjs';
 
@@ -533,12 +534,25 @@ test('integration scenarios use the dsh version pinned by the workspace', () => 
 
 test('automated review uses the read-only native tool registry', () => {
   const patch = readFileSync(new URL('../dsh-review/model.patch.yml', import.meta.url), 'utf8');
-  assert.doesNotMatch(patch, /^\s+mode: native$/m);
-  assert.match(
-    patch,
-    /^- id: tool-registry-native\s+disabled: false\s+config:\s+allow: \[read, read_image, glob, grep\]$/m,
+  // Unknown !!js tags stay inert strings in the YAML core schema.
+  const doc = parseDocument(patch);
+  assert.deepEqual(doc.errors, []);
+  const rows = doc.toJS();
+  assert.equal(rows.find((row) => row.id === 'tools')?.config?.mode, undefined);
+  assert.deepEqual(
+    rows.filter((row) => row.id === 'tool-registry-native'),
+    [
+      {
+        id: 'tool-registry-native',
+        disabled: false,
+        config: { allow: ['read', 'read_image', 'glob', 'grep'] },
+      },
+    ],
   );
-  assert.match(patch, /^- id: tool-registry-ptc\s+disabled: true$/m);
+  assert.deepEqual(
+    rows.filter((row) => row.id === 'tool-registry-ptc'),
+    [{ id: 'tool-registry-ptc', disabled: true }],
+  );
 });
 
 test('HTTP suite runs in the base scenario while redis stays the sole backend provider', () => {
