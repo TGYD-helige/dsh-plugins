@@ -114,7 +114,7 @@ A policy plugin is advisory gating, not containment: deny rules keep a well-beha
 
 | @amaster.ai/dsh-policy | dsh | cordis |
 | --- | --- | --- |
-| 0.1.x | `0.1.5-rc.1+` (min, `*` peer; tested `0.3.0-rc.5`) | `^4.0.1` (tested `4.2.1`) |
+| 0.1.x | `0.1.5-rc.1+` (min, `*` peer; tested `0.4.0-rc.1`) | `^4.0.1` (tested `4.3.0`) |
 
 Peer dependency: `@deepseek-ai/dsh-tools` (the `tools/pre-execute` gate). The approval seam (`@deepseek-ai/dsh-user-approval`) is optional and only involved in `ask` decisions.
 

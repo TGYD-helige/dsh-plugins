@@ -45,9 +45,12 @@
 # DSH_CLI_VERSION in integration.yml). OS containment stays authoritative even
 # if tool-fs read has no sandbox gate: the agent runs as `nobody`
 # with a scrubbed env, which also backstops the write ops inside tool-fs.
-- id: tools
+- id: tool-registry-native
+  disabled: false
   config:
-    mode: native
+    allow: [read, read_image, glob, grep]
+- id: tool-registry-ptc
+  disabled: true
 
 - id: tool-bash
   disabled: true
@@ -61,19 +64,15 @@
   disabled: true
 - id: tool-subagent-control
   disabled: true
-- id: tool-subagent-list-agents
+- id: tool-agent-team
   disabled: true
 - id: tool-subagent
   disabled: true
 - id: tool-subagent-fork
   disabled: true
-- id: tool-workflow
-  disabled: true
 - id: tool-todo
   disabled: true
 - id: tool-goal
-  disabled: true
-- id: tool-ralph
   disabled: true
 - id: tool-web
   disabled: true

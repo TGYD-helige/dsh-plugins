@@ -134,15 +134,17 @@ const stubExecutor: AgentExecutor = {
 describe('A2A HTTP server (v1 + legacy compat)', () => {
   let server: A2aServer;
   let base: string;
+  let backend: MemoryTaskStore;
 
   beforeEach(async () => {
+    backend = new MemoryTaskStore();
     server = await startA2aServer({
       host: '127.0.0.1',
       port: 0,
       basePath: '/a2a',
       card: { name: 'test-agent', description: 'test', version: '0.0.1' },
       executor: stubExecutor,
-      taskStore: new SanitizedTaskStore(new MemoryTaskStore()),
+      taskStore: new SanitizedTaskStore(backend),
     });
     base = `http://127.0.0.1:${server.port}`;
   });
@@ -2426,6 +2428,55 @@ describe('A2A HTTP server (v1 + legacy compat)', () => {
     expect(body.result.tasks[0].history).toHaveLength(2);
     expect(body.result.tasks[0].history[1].parts[0].text).toBe('done');
     expect(body.result.totalSize).toBe(1);
+  });
+
+  it('closes subscriptions when restored task persistence stops before a retry', async () => {
+    const context = new ServerCallContext();
+    const task = Task.fromJSON({
+      id: 'restored',
+      contextId: 'context',
+      status: { state: 'TASK_STATE_WORKING' },
+    });
+    await backend.save(task, context);
+    const bus = server.restoreTask(task, context);
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    onTestFinished(() => {
+      bus.finished();
+      errors.mockRestore();
+    });
+    const subscribe = (tenant = '') => rpc('SubscribeToTask', { id: task.id, tenant });
+    const stream = (await subscribe()).text();
+    vi.spyOn(backend, 'save').mockRejectedValueOnce(new Error('restore failed'));
+    bus.publish(AgentEvent.task(task));
+    await vi.waitFor(() =>
+      expect(errors).toHaveBeenCalledWith(
+        '[dsh-a2a] restored task persistence failed:',
+        expect.any(Error),
+      ),
+    );
+    const denied = await json(await subscribe('other'));
+    expect(denied.error).toMatchObject({ data: [{ reason: 'TASK_NOT_FOUND' }] });
+    const reconnect = await json(await subscribe());
+    expect(reconnect.error).toMatchObject({
+      message: expect.stringContaining('Task persistence failed'),
+      data: [{ reason: 'UNSUPPORTED_OPERATION' }],
+    });
+    bus.publish(
+      AgentEvent.statusUpdate({
+        taskId: task.id,
+        contextId: task.contextId,
+        status: {
+          ...task.status!,
+          message: Message.fromJSON({
+            role: 'ROLE_AGENT',
+            messageId: 'reply',
+            parts: [{ data: { kind: 'attempt-discarded', truncateTo: 0 } }],
+          }),
+        },
+        metadata: undefined,
+      }),
+    );
+    expect(await stream).not.toContain('attempt-discarded');
   });
 
   it('restores a cold working task before checking cancellation ownership', async () => {

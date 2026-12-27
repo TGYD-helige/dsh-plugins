@@ -5,17 +5,18 @@
  * deliberately free of cordis/HTTP concerns so the mapping is unit-testable
  * without a harness. The mapping ports the source project's
  * `packages/a2a-server/src/agent/task.ts` event switch onto dsh's
- * `SessionEventMap` (verified against @deepseek-ai/dsh-session@0.2.0-rc.1),
+ * `SessionEventMap` (verified against @deepseek-ai/dsh-session@0.4.0-rc.1),
  * emitting the A2A 1.0 data model (@a2a-js/sdk 1.1.0). As of the V3 session
  * format the durable log carries no incremental chunks — live text/reasoning
  * deltas arrive as `agent/assistant-stream` chunk frames
- * (@deepseek-ai/dsh-agent@0.2.0-rc.1) through {@link handleStreamFrame}:
+ * (@deepseek-ai/dsh-agent@0.4.0-rc.1) through {@link handleStreamFrame}:
  *
  *   turn/start                         → statusUpdate(WORKING), ids rotate
  *   stream chunk (text-delta)          → statusUpdate(WORKING, text part),
  *                                        reusing the reply segment's messageId so
  *                                        clients aggregate deltas into one message
  *   stream chunk (reasoning-delta)     → statusUpdate(WORKING, thought metadata)
+ *   assistant/attempt                  → retract uncommitted text/reasoning deltas
  *   assistant/message                  → no event; text + usage captured for the
  *                                        turn-final message (blocking `SendMessage`
  *                                        clients read the answer from the final
@@ -42,6 +43,7 @@ import { type Message, type Part, Role, TaskState } from '@a2a-js/sdk';
 import { AgentEvent, type AgentExecutionEvent } from '@a2a-js/sdk/server';
 import type { AssistantStreamFrame } from '@deepseek-ai/dsh-agent';
 import type { ContentBlock, TokenUsage } from '@deepseek-ai/dsh-llm';
+import { lastAssistantStreamChunk } from '@deepseek-ai/dsh-llm/assistant-stream';
 import type { SessionEvent, TurnEndReason } from '@deepseek-ai/dsh-session';
 
 /**
@@ -137,6 +139,8 @@ export class SessionTranslator {
   private turnText = '';
   /** Fallback reply segment, accumulated from `text-delta` chunks. */
   private deltaText = '';
+  private thoughtLength = 0;
+  private committed = { text: 0, thought: 0 };
   private sawAssistantMessage = false;
   private usage: TokenUsage | undefined;
   /** callId → tool name, for naming `tool/result` payloads. */
@@ -149,35 +153,55 @@ export class SessionTranslator {
     private readonly source?: SubagentToolSource,
   ) {}
 
+  private resetReply() {
+    this.textMessageId = randomUUID();
+    this.thoughtMessageId = randomUUID();
+    this.turnText = '';
+    this.deltaText = '';
+    this.thoughtLength = 0;
+    this.committed = { text: 0, thought: 0 };
+    this.sawAssistantMessage = false;
+  }
+
+  /** A checkpoint and a retry keep the same prefix of each provisional message. */
+  committedPrefixes(): ReadonlyMap<string, number> | undefined {
+    const text = this.deltaText.length > this.committed.text;
+    const thought = this.thoughtLength > this.committed.thought;
+    if (!text && !thought) return;
+    const prefixes = new Map<string, number>();
+    if (text) prefixes.set(this.textMessageId, this.committed.text);
+    if (thought) prefixes.set(this.thoughtMessageId, this.committed.thought);
+    return prefixes;
+  }
+
   /** Translate one session event into zero or more A2A events. Never throws on unknown types. */
   handle(event: SessionEvent): AgentExecutionEvent[] {
     switch (event.type) {
       case 'turn/start': {
-        this.textMessageId = randomUUID();
-        this.thoughtMessageId = randomUUID();
-        this.turnText = '';
-        this.deltaText = '';
-        this.sawAssistantMessage = false;
+        this.resetReply();
         this.usage = undefined;
         return [this.status(TaskState.TASK_STATE_WORKING, { kind: 'state-change' })];
       }
       case 'user/message': {
-        if (event.data.source.kind === 'a2a') {
-          this.textMessageId = randomUUID();
-          this.thoughtMessageId = randomUUID();
-          this.turnText = '';
-          this.deltaText = '';
-          this.sawAssistantMessage = false;
-        }
+        if (event.data.source.kind === 'a2a') this.resetReply();
         return [];
       }
+      case 'assistant/attempt': {
+        // A retried request can have streamed a complete reply, even after a successful stop.
+        this.recordUsage(lastAssistantStreamChunk(event.data.stream, 'usage')?.usage);
+        const prefixes = this.committedPrefixes();
+        if (!prefixes) return [];
+        this.deltaText = this.deltaText.slice(0, this.committed.text);
+        this.thoughtLength = this.committed.thought;
+        return Array.from(prefixes, ([id, length]) => this.truncate(id, length));
+      }
       case 'assistant/message': {
+        this.committed = { text: this.deltaText.length, thought: this.thoughtLength };
         this.sawAssistantMessage = true;
         for (const block of event.data.message.content) {
           if (block.type === 'text') this.turnText += block.text;
         }
-        const usage = event.data.usage;
-        if (usage) this.usage = this.usage ? addUsage(this.usage, usage) : { ...usage };
+        this.recordUsage(event.data.usage);
         return [];
       }
       case 'tool/call': {
@@ -231,6 +255,7 @@ export class SessionTranslator {
     if (chunk.type !== 'text-delta' && chunk.type !== 'reasoning-delta') return [];
     const text = chunk.type === 'text-delta';
     if (text) this.deltaText += chunk.text;
+    else this.thoughtLength += chunk.text.length;
     return [
       this.status(
         TaskState.TASK_STATE_WORKING,
@@ -253,7 +278,8 @@ export class SessionTranslator {
     switch (reason.kind) {
       case 'completed':
       case 'max-tokens':
-        // The task stays continuable; the reason records which ceiling hit.
+        // A settled reply can contain more than the streamed deltas.
+        this.committed.text = text.length;
         return this.status(
           TaskState.TASK_STATE_INPUT_REQUIRED,
           { kind: 'state-change', reason: reason.kind },
@@ -315,9 +341,21 @@ export class SessionTranslator {
     });
   }
 
-  private dataMessage(data: Record<string, unknown>): Message {
+  private recordUsage(usage?: TokenUsage) {
+    if (usage) this.usage = this.usage ? addUsage(this.usage, usage) : { ...usage };
+  }
+
+  private truncate(messageId: string, truncateTo: number) {
+    return this.status(
+      TaskState.TASK_STATE_WORKING,
+      { kind: 'state-change', reason: 'attempt-discarded' },
+      this.dataMessage({ kind: 'attempt-discarded', truncateTo }, messageId),
+    );
+  }
+
+  private dataMessage(data: Record<string, unknown>, messageId: string = randomUUID()): Message {
     return {
-      messageId: randomUUID(),
+      messageId,
       contextId: this.contextId,
       taskId: this.taskId,
       role: Role.ROLE_AGENT,
@@ -335,6 +373,10 @@ function addUsage(a: TokenUsage, b: TokenUsage): TokenUsage {
   return {
     inputTokens: a.inputTokens + b.inputTokens,
     outputTokens: a.outputTokens + b.outputTokens,
+    totalTokens:
+      a.totalTokens === undefined || b.totalTokens === undefined
+        ? undefined
+        : a.totalTokens + b.totalTokens,
     cacheReadTokens: sum(a.cacheReadTokens, b.cacheReadTokens),
     cacheWriteTokens: sum(a.cacheWriteTokens, b.cacheWriteTokens),
     reasoningTokens: sum(a.reasoningTokens, b.reasoningTokens),

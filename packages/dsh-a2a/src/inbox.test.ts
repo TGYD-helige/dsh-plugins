@@ -46,7 +46,7 @@ it('discovers scoped recovery candidates without resolving or waking agents', as
   expect(resolve).not.toHaveBeenCalled();
   expect(create).not.toHaveBeenCalled();
   expect(f.agent.send).not.toHaveBeenCalled();
-  expect(f.agent.drive).not.toHaveBeenCalled();
+  expect(f.agent.wake).not.toHaveBeenCalled();
 });
 
 it('resolves discovered retained input in its original tenant and owner scope', async () => {
@@ -70,7 +70,7 @@ it('resolves discovered retained input in its original tenant and owner scope', 
   const agent = await resolving;
   expect(agent.inbox.nextTurn).toHaveLength(1);
   expect(restored.consumed).toEqual([]);
-  expect(restored.agent.drive).not.toHaveBeenCalled();
+  expect(restored.agent.wake).not.toHaveBeenCalled();
   await expect(restored.native.resolve('context', anonymous)).rejects.toThrow('scope');
   expect(await restored.native.resolve('context', call)).toBe(agent);
 });
@@ -195,9 +195,9 @@ function harness(
     },
     send: vi.fn((message: UserMessage, target: string, wake: boolean) => {
       append(target, message);
-      if (wake) drive();
+      if (wake) agent.wake();
     }),
-    drive: vi.fn(() => {
+    wake: vi.fn(() => {
       if (activity || (!nextTurn.length && !nextStep.length)) return;
       aborted = false;
       agent.status = 'running';
@@ -267,8 +267,7 @@ function harness(
     whenIdle: async () => {
       await activity;
     },
-  } as unknown as Agent & { drive(): void; status: string };
-  const drive = () => agent.drive();
+  } as unknown as Agent & { status: string };
   for (const event of seed) {
     if (event.type !== 'agent/inbox/spliced') continue;
     const items = event.data.target === 'next-turn' ? nextTurn : nextStep;
@@ -584,7 +583,7 @@ describe('native A2A inbox', () => {
     await restored.start();
     await restored.native.resolve('context');
     expect(restored.agent.inbox.nextTurn.map((message) => message.id)).toHaveLength(1);
-    restored.agent.drive();
+    restored.agent.wake();
     await restored.agent.whenIdle();
     expect(restored.consumed).toHaveLength(1);
   });
@@ -711,10 +710,10 @@ describe('native A2A inbox', () => {
           preparing = true;
           await gate;
         });
-        third.agent.drive();
+        third.agent.wake();
         await vi.waitFor(() => expect(preparing).toBe(true));
       } else if (consumed) {
-        third.agent.drive();
+        third.agent.wake();
         await third.agent.whenIdle();
       }
       expect(third.consumed).toHaveLength(consumed ? 1 : 0);
@@ -824,7 +823,7 @@ describe('native A2A inbox', () => {
           { surfaceOp: 'append' } as never,
         );
     });
-    f.agent.drive();
+    f.agent.wake();
     await original.execution;
     expect(userEvents()).toHaveLength(1);
     expect(userEvents()[0].data.status).toMatchObject({
@@ -875,7 +874,7 @@ describe('native A2A inbox', () => {
     }
   });
 
-  it('preserves buffered text in the HTTP follow-up snapshot and managed history', async () => {
+  it('checkpoints only committed text and reasoning while a live follow-up sees the draft', async () => {
     let resume!: () => void;
     const hold = new Promise<void>((resolve) => {
       resume = resolve;
@@ -909,18 +908,44 @@ describe('native A2A inbox', () => {
     try {
       const { id } = await send('one');
       await vi.waitFor(() => expect(f.consumed).toHaveLength(1));
-      f.ctx.emit('agent/assistant-stream', {
-        agent: f.agent,
-        frame: { type: 'chunk', chunk: { type: 'text-delta', index: 0, text: 'earlier' } },
-      } as never);
+      const save = vi.spyOn(backend, 'save');
+      const load = vi.spyOn(backend, 'load');
+      const stream = (type: 'text-delta' | 'reasoning-delta', text: string) =>
+        f.ctx.emit('agent/assistant-stream', {
+          agent: f.agent,
+          frame: { type: 'chunk', chunk: { type, index: 0, text } },
+        } as never);
+      stream('reasoning-delta', 'thought');
+      stream('text-delta', 'ok🐳');
+      f.agent.session.append(
+        'assistant/message',
+        {
+          turn: 1,
+          step: 1,
+          message: { role: 'assistant', content: [{ type: 'text', text: 'ok🐳' }] },
+        } as never,
+        { surfaceOp: 'append' },
+      );
+      stream('reasoning-delta', ' draft');
+      stream('text-delta', ' earlier');
       const snapshot = await send('two', id);
       const context = new ServerCallContext();
-      for (const task of [snapshot, await store.load(id, context), await backend.load(id, context)])
+      for (const task of [snapshot, await store.load(id, context)])
         expect(task?.history.map((m) => m.parts[0].content?.value)).toEqual([
           'one',
-          'earlier',
+          'thought draft',
+          'ok🐳 earlier',
           'two',
         ]);
+      expect(load).not.toHaveBeenCalled();
+      expect(save).toHaveBeenCalledOnce();
+      const cold = await backend.load(id, context);
+      expect(cold?.history.map((m) => m.parts[0].content?.value)).toEqual([
+        'one',
+        'thought',
+        'ok🐳',
+        'two',
+      ]);
     } finally {
       resume();
       await f.agent.whenIdle();
@@ -1719,12 +1744,10 @@ describe('native A2A inbox', () => {
     const second = f.send('parked', { parked: true });
     await vi.waitFor(() => expect(f.agent.inbox.nextTurn).toHaveLength(2));
 
-    const sendSpy = vi.spyOn(f.agent, 'send');
-    sendSpy.mockClear();
     await f.native.remove('context', recoveredId);
     const snapshot = await f.native.wakeRecovered('context', new Set([recoveredId]));
 
-    expect(sendSpy).not.toHaveBeenCalled();
+    expect(f.agent.wake).not.toHaveBeenCalled();
     expect(f.consumed).toEqual([]);
     expect(snapshot.nextTurn.map((item) => item.id)).toEqual([f.agent.inbox.nextTurn[0].id]);
 
@@ -1742,14 +1765,11 @@ describe('native A2A inbox', () => {
     await vi.waitFor(() => expect(f.agent.inbox.nextTurn).toHaveLength(2));
     const laterId = f.agent.inbox.nextTurn[1].id;
 
-    const sendSpy = vi.spyOn(f.agent, 'send');
-    sendSpy.mockClear();
     await f.native.wakeRecovered('context', new Set([recoveredId]));
     await Promise.all([first.execution, second.execution]);
 
-    expect(sendSpy).toHaveBeenCalledTimes(1);
-    expect(sendSpy.mock.calls[0]?.[0].id).toBe(laterId);
-    expect(sendSpy.mock.calls[0]?.[2]).toBe(true);
+    expect(f.agent.wake).toHaveBeenCalledOnce();
+    expect(f.agent.send).toHaveBeenCalledTimes(2);
     expect(f.consumed).toEqual([recoveredId, laterId]);
   });
 
@@ -1823,7 +1843,7 @@ describe('native A2A inbox', () => {
     await vi.waitFor(() => expect(flushCalls).toBe(2));
     await flushMicrotasks();
     expect(acked).toBe(false);
-    expect(f.agent.drive).not.toHaveBeenCalled();
+    expect(f.agent.wake).not.toHaveBeenCalled();
 
     releaseFlush();
     const body = await req;
@@ -2181,7 +2201,7 @@ describe('native A2A inbox', () => {
     // Cold tasks/cancel on t3 MUST NOT wake the agent.
     const cancelT3 = await postRpc(port2, 6, 'CancelTask', { tenant: '', id: t3.id });
     expect(cancelT3.result.status.state).toBe('TASK_STATE_CANCELED');
-    expect(pod2.agent.drive).not.toHaveBeenCalled();
+    expect(pod2.agent.wake).not.toHaveBeenCalled();
 
     // Cold inbox/get sees ONLY t1 and t4 (t2 and t3 are not resurrected).
     const snap = await pod2.native.get('context');
@@ -2268,7 +2288,7 @@ describe('native A2A inbox', () => {
     // Cold CancelTask on t3 cancels without waking the agent.
     const cancelT3 = await postRpc(port2, 5, 'CancelTask', { tenant: '', id: t3.id });
     expect(cancelT3.result.status.state).toBe('TASK_STATE_CANCELED');
-    expect(pod2.agent.drive).not.toHaveBeenCalled();
+    expect(pod2.agent.wake).not.toHaveBeenCalled();
 
     // Cold inbox/get sees ONLY t1 (t2 and t3 are NOT resurrected).
     const snap2 = await pod2.native.get('context');

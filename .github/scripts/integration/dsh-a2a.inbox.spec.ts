@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Context } from '@deepseek-ai/cordis';
-import AgentRegistry from '@deepseek-ai/dsh-agent';
+import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent';
 import AgentLoop from '@deepseek-ai/dsh-agent-loop';
 import LlmRuntime from '@deepseek-ai/dsh-llm';
 import { createUserMessage } from '@deepseek-ai/dsh-llm/message';
@@ -38,7 +38,7 @@ import {
 } from './lib/langfuse-shared.mjs';
 
 const require = createRequire(new URL('../../../packages/dsh-a2a/package.json', import.meta.url));
-const { TaskState } = await import(pathToFileURL(require.resolve('@a2a-js/sdk')).href);
+const { Message, TaskState } = await import(pathToFileURL(require.resolve('@a2a-js/sdk')).href);
 const { ServerCallContext } = await import(
   pathToFileURL(require.resolve('@a2a-js/sdk/server')).href
 );
@@ -96,6 +96,7 @@ async function boot(
     contextId?: string;
     protocols?: boolean;
     retainPending?: boolean;
+    streamUpdateIntervalMs?: number;
   } = {},
 ) {
   const ctx = new Context();
@@ -147,7 +148,7 @@ async function boot(
     pushNotifications: options.protocols,
     card: { name: 'test', description: '', version: '1' },
     taskStore: store,
-    executor: new DshAgentExecutor(bridge),
+    executor: new DshAgentExecutor(bridge, undefined, options.streamUpdateIntervalMs),
     beforeMessage: (message, context) => inbox.beforeMessage(message, context),
     beforeTask: (taskId, context) => inbox.beforeTask(taskId, context),
     approvalGuard: (message) => bridge.reserveApprovalMessage(message),
@@ -198,7 +199,9 @@ async function boot(
       })
       .toBe('TASK_STATE_COMPLETED');
   };
-  return { ctx, adapter, bridge, inbox, store, backend, server, rpc, send, completed };
+  const history = async (id: string) =>
+    (await rpc('GetTask', { id })).result.history.map((message) => message.parts[0].text);
+  return { ctx, adapter, bridge, inbox, store, backend, server, rpc, send, completed, history };
 }
 
 describe('official protocol bindings', () => {
@@ -602,7 +605,7 @@ describe('official protocol bindings', () => {
     ).toBe(true);
   });
 
-  it('preserves explicit native execution across a maintenance wake', async () => {
+  it('wakes native work behind maintenance without rewriting the inbox', async () => {
     const f = await boot();
     const agent = await f.inbox.resolve('native-test');
     let release!: () => void;
@@ -618,9 +621,12 @@ describe('official protocol bindings', () => {
       source: { kind: 'user' },
     });
     agent.inbox.append('next-turn', native);
+    const beforeWake = agent.session.seq;
     expect(
       (await f.rpc('inbox/execute', { contextId: 'native-test', id: native.id })).error,
     ).toBeUndefined();
+    expect(agent.session.seq).toBe(beforeWake);
+    expect(f.adapter.requests).toHaveLength(0);
     release();
     await maintenance;
     await agent.whenIdle();
@@ -1551,6 +1557,343 @@ it('drains parked official inbox input on a real waking send in FIFO order', asy
   const messages = agent.session.snapshotEvents().filter((event) => event.type === 'user/message');
   expect(messages.map((event) => event.data.content[0].text)).toEqual(['one', 'two', 'three']);
   expect(messages.slice(0, 2).map((event) => event.data.id)).toEqual(ids);
+  const insertions = agent.session
+    .snapshotEvents()
+    .filter((event) => event.type === 'agent/inbox/spliced')
+    .flatMap((event) => event.data.inserted.map((message) => message.id));
+  expect(insertions).toEqual(messages.map((event) => event.data.id));
+});
+
+function retryFirstStop(ctx: Context, wait?: Promise<void>) {
+  ctx.once('agent/request-finish', async ({ reason }, next) => {
+    if (reason.kind !== 'stop') return next();
+    if (wait) await wait;
+    return { kind: 'retry' as const };
+  });
+}
+
+function discardedResponse(): StreamChunk[] {
+  return [
+    { type: 'block-start', index: 1, blockType: 'reasoning' },
+    { type: 'reasoning-delta', index: 1, text: 'discarded thought' },
+    { type: 'block-end', index: 1, block: { type: 'reasoning', text: 'discarded thought' } },
+    ...textResponse('discarded'),
+  ];
+}
+
+it('keeps only the accepted answer when request-finish retries a successful attempt', async () => {
+  const f = await boot({ script: [discardedResponse(), textResponse('accepted')] });
+  retryFirstStop(f.ctx);
+  const response = await f.rpc('SendMessage', {
+    message: {
+      messageId: 'retry-success',
+      contextId: 'native-test',
+      role: 'ROLE_USER',
+      parts: [{ text: 'question' }],
+    },
+  });
+  const task = response.result.task;
+  expect(f.adapter.requests).toHaveLength(2);
+  for (const result of [task, (await f.rpc('GetTask', { id: task.id })).result]) {
+    expect(result.status.message.parts[0].text).toBe('accepted');
+    expect(result.history.map((message) => [message.role, message.parts[0].text])).toEqual([
+      ['ROLE_USER', 'question'],
+      ['ROLE_AGENT', 'accepted'],
+    ]);
+  }
+});
+
+function retryGate() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((release) => {
+    resolve = release;
+  });
+  return { promise, resolve };
+}
+
+async function pauseRetry(f: Awaited<ReturnType<typeof boot>>, expected = ['first', 'discarded']) {
+  const retry = retryGate();
+  const writing = retryGate();
+  const release = retryGate();
+  cleanups.push(async () => {
+    retry.resolve();
+    release.resolve();
+  });
+  retryFirstStop(f.ctx, retry.promise);
+  const { id } = await f.send('first');
+  await expect.poll(() => f.history(id)).toEqual(expected);
+  return { id, retry, writing, release };
+}
+
+async function pauseRetraction(f: Awaited<ReturnType<typeof boot>>) {
+  const { id, retry, writing, release } = await pauseRetry(f);
+  await f.send('second', {}, id);
+  const save = f.store.save.bind(f.store);
+  const correction = vi.spyOn(f.store, 'save').mockImplementationOnce(async (task, context) => {
+    writing.resolve();
+    await release.promise;
+    await save(task, context);
+  });
+  retry.resolve();
+  await writing.promise;
+  expect(correction.mock.calls[0][0].status?.message?.parts[0].content).toMatchObject({
+    value: { kind: 'attempt-discarded' },
+  });
+  return { id, release };
+}
+
+it('never writes a discarded draft when a retry starts during the follow-up history read', async () => {
+  const f = await boot({ script: [textResponse('discarded'), 'hang'] });
+  const { id, retry } = await pauseRetry(f);
+  const load = f.store.load.bind(f.store);
+  vi.spyOn(f.store, 'load').mockImplementationOnce((...args) => {
+    const snapshot = load(...args);
+    retry.resolve();
+    return snapshot;
+  });
+  const writes = vi.spyOn(f.backend, 'save');
+  await f.inbox.enqueue(
+    id,
+    Message.fromJSON({ messageId: 'second', role: 'ROLE_USER', parts: [{ text: 'second' }] }),
+  );
+  expect(
+    writes.mock.calls.map(([task]) => task.history.map((m) => m.parts[0].content?.value)),
+  ).toEqual([['first', 'second']]);
+  await f.inbox.cancel(id);
+});
+
+it.each(['retrying', 'next turn'])(
+  'waits for a queued retraction before checkpointing another HTTP follow-up (%s)',
+  async (phase) => {
+    const f = await boot({
+      script: [
+        textResponse('discarded'),
+        phase === 'retrying' ? 'hang' : textResponse('accepted'),
+        'hang',
+      ],
+    });
+    const { id, release } = await pauseRetraction(f);
+    await expect.poll(() => f.adapter.requests.length).toBe(phase === 'retrying' ? 2 : 3);
+    const history = async () => {
+      const task = await f.backend.load(id, new ServerCallContext());
+      return task?.history.map((message) => message.parts[0].content?.value);
+    };
+    const drain = vi.spyOn(f.server, 'drainCorrections');
+    const followUp = f.send('third', {}, id);
+    await expect.poll(() => drain.mock.calls.length).toBe(1);
+    expect(await history()).toEqual(['first', 'second']);
+    release.resolve();
+    await followUp;
+    const expected =
+      phase === 'retrying'
+        ? ['first', 'second', 'third']
+        : ['first', 'accepted', 'second', 'third'];
+    expect(await f.history(id)).toEqual(expected);
+    expect(await history()).toEqual(expected);
+    await f.inbox.cancel(id);
+    expect((await history())?.slice(0, expected.length)).toEqual(expected);
+  },
+);
+
+it('cancels an admission waiting on a queued retraction', async () => {
+  const f = await boot({ script: [textResponse('discarded'), 'hang'] });
+  const { id, release } = await pauseRetraction(f);
+  const drain = vi.spyOn(f.server, 'drainCorrections');
+  const followUp = f.inbox.enqueue(
+    id,
+    Message.fromJSON({ messageId: 'third', role: 'ROLE_USER', parts: [{ text: 'third' }] }),
+  );
+  await expect.poll(() => drain.mock.calls.length).toBe(1);
+  await Promise.all([
+    expect(followUp).rejects.toThrow('admission interrupted'),
+    f.inbox.cancel(id),
+  ]);
+  release.resolve();
+  const task = await f.backend.load(id, new ServerCallContext());
+  expect(task?.history.map((message) => message.parts[0].content?.value)).toEqual([
+    'first',
+    'second',
+  ]);
+});
+
+it('persists the SDK failure fallback when saving a completed task fails', async () => {
+  const f = await boot();
+  const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+  cleanups.push(async () => errors.mockRestore());
+  const save = f.backend.save.bind(f.backend);
+  vi.spyOn(f.backend, 'save').mockImplementation(async (task, context) => {
+    if (task.status?.state === TaskState.TASK_STATE_COMPLETED)
+      throw new Error('completion write failed');
+    await save(task, context);
+  });
+
+  const { id } = await f.send('first');
+  await expect
+    .poll(async () => (await f.rpc('GetTask', { id })).result.status.state)
+    .toBe('TASK_STATE_FAILED');
+  expect(errors.mock.calls.flat().join(' ')).toContain('completion write failed');
+  const recovered = await f.backend.load(id, new ServerCallContext());
+  expect(recovered?.status?.state).toBe(TaskState.TASK_STATE_FAILED);
+});
+
+it.each(['saved', 'failed'])(
+  'only publishes durable retry corrections to task subscribers (write %s)',
+  async (outcome) => {
+    const root = await mkdtemp(join(tmpdir(), 'a2a-retry-checkpoint-'));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const backend = new FilesystemTaskStore({ root });
+    const store = new SanitizedTaskStore(backend);
+    cleanups.push(() => store.close());
+    const f = await boot({
+      store,
+      script: [discardedResponse(), textResponse('accepted'), textResponse('done')],
+    });
+    const draft = ['first', 'discarded thought', 'discarded'];
+    const { id, retry, writing, release } = await pauseRetry(f, draft);
+    await f.inbox.enqueue(
+      id,
+      Message.fromJSON({ messageId: 'second', role: 'ROLE_USER', parts: [{ text: 'second' }] }),
+    );
+    const coldHistory = async () => {
+      const task = await new FilesystemTaskStore({ root }).load(id, new ServerCallContext());
+      return task?.history.map((message) => message.parts[0].content?.value);
+    };
+    expect(await coldHistory()).toEqual(['first', 'second']);
+    // Seed an older checkpoint that included the draft so a real repair write is required.
+    const context = new ServerCallContext();
+    await store.checkpoint((await store.load(id, context))!, context);
+    const response = await fetch(`http://127.0.0.1:${f.server.port}/a2a/`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'A2A-Version': '1.0' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'SubscribeToTask', params: { id } }),
+    });
+    let output = '';
+    const reading = (async () => {
+      for await (const chunk of response.body!) output += Buffer.from(chunk).toString();
+    })();
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    cleanups.push(async () => errors.mockRestore());
+    const save = backend.save.bind(backend);
+    vi.spyOn(backend, 'save').mockImplementationOnce(async (task, context) => {
+      writing.resolve();
+      await release.promise;
+      if (outcome === 'failed') throw new Error('correction write failed');
+      await save(task, context);
+    });
+    retry.resolve();
+    await writing.promise;
+    // Inspect the restart snapshot while the replacement write is still blocked.
+    expect(await coldHistory()).toEqual([...draft, 'second']);
+    const pending = output;
+    release.resolve();
+    await reading;
+    expect(pending).not.toMatch(/attempt-discarded|accepted/);
+    if (outcome === 'failed') {
+      expect(output).not.toMatch(/attempt-discarded|accepted/);
+      expect(errors.mock.calls.flat().join(' ')).toContain('correction write failed');
+      await expect
+        .poll(async () => (await f.rpc('GetTask', { id })).result.status.state)
+        .toBe('TASK_STATE_FAILED');
+    } else {
+      expect(output).toMatch(/attempt-discarded.*accepted/s);
+      await f.completed(id);
+    }
+    const history = await coldHistory();
+    expect(history).not.toContain('discarded');
+    expect(history).not.toContain('discarded thought');
+  },
+);
+
+async function retryAcrossFollowUp(
+  timing: 'task' | 'session' | 'after',
+  outcome: 'cancel' | 'cancel-next' | 'complete',
+) {
+  const f = await boot({
+    script: [
+      textResponse('discarded'),
+      outcome === 'cancel' ? 'hang' : textResponse('answer one'),
+      outcome === 'complete' ? textResponse('answer two') : 'hang',
+    ],
+  });
+  const { id, retry, writing, release } = await pauseRetry(f);
+
+  const blockWrite = () => {
+    writing.resolve();
+    return release.promise;
+  };
+  if (timing === 'session') f.ctx.once('session/flush', blockWrite);
+  if (timing === 'task') {
+    const save = f.backend.save.bind(f.backend);
+    vi.spyOn(f.backend, 'save').mockImplementationOnce(async (task, context) => {
+      await blockWrite();
+      await save(task, context);
+    });
+  }
+  const followUp = f.send('second', {}, id);
+  if (timing === 'after') await followUp;
+  else await writing.promise;
+  retry.resolve();
+  await expect.poll(() => f.adapter.requests.length).toBeGreaterThanOrEqual(2);
+  if (outcome === 'complete' && timing === 'task')
+    await (await f.inbox.resolve('native-test')).whenIdle();
+  release.resolve();
+  await followUp;
+  return { f, id };
+}
+
+it.each(['task', 'after'] as const)(
+  'keeps discarded text out of recovery and cancellation (retry timing: %s)',
+  async (timing) => {
+    const { f, id } = await retryAcrossFollowUp(timing, 'cancel');
+    await expect.poll(() => f.history(id)).toEqual(['first', 'second']);
+    const cold = new SanitizedTaskStore(f.backend);
+    await expect
+      .poll(async () => {
+        const snapshot = await cold.load(id, new ServerCallContext());
+        return snapshot?.history.map((message) => message.parts[0].content?.value);
+      })
+      .toEqual(['first', 'second']);
+    expect((await f.rpc('CancelTask', { id })).result.status.state).toBe('TASK_STATE_CANCELED');
+    expect(await f.history(id)).not.toContain('discarded');
+  },
+);
+
+it('keeps the accepted retry when the next turn is canceled', async () => {
+  const { f, id } = await retryAcrossFollowUp('after', 'cancel-next');
+  await expect.poll(() => f.history(id)).toEqual(['first', 'answer one', 'second']);
+  expect((await f.rpc('CancelTask', { id })).result.status.state).toBe('TASK_STATE_CANCELED');
+  expect((await f.history(id)).slice(0, 3)).toEqual(['first', 'answer one', 'second']);
+});
+
+it.each(['task', 'session'] as const)(
+  'preserves the accepted retry that finishes during a follow-up %s write',
+  async (timing) => {
+    const { f, id } = await retryAcrossFollowUp(timing, 'complete');
+    await f.completed(id);
+    expect(await f.history(id)).toEqual(['first', 'answer one', 'second', 'answer two']);
+  },
+);
+
+it('does not replay a discard over accepted deltas when a follow-up checkpoints the task', async () => {
+  const f = await boot({
+    script: [textResponse('discarded'), textResponse('answer one'), textResponse('answer two')],
+  });
+  retryFirstStop(f.ctx);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  cleanups.push(async () => release());
+  f.ctx.on('agent/request-finish', async (_, next) => {
+    if (f.adapter.requests.length === 2) await gate;
+    return next();
+  });
+  const { id } = await f.send('first');
+  await expect.poll(() => f.history(id)).toEqual(['first', 'answer one']);
+  await f.send('second', {}, id);
+  release();
+  await f.completed(id);
+  expect(await f.history(id)).toEqual(['first', 'answer one', 'second', 'answer two']);
 });
 
 it('accepts controls without negotiation and rejects steering without an active task', async () => {
@@ -1611,6 +1954,32 @@ describe('message retries', () => {
       .split('\n\n')
       .filter((frame) => frame.startsWith('data: '))
       .map((frame) => JSON.parse(frame.slice(6)));
+
+  it('separates coalesced deltas from the next attempt on the live stream', async () => {
+    const f = await boot({
+      script: [textResponse('discarded'), textResponse('accepted')],
+      streamUpdateIntervalMs: 3000,
+    });
+    retryFirstStop(f.ctx);
+    const frames = await streamed(f.server.port, retry('stream-retry'));
+    const updates = frames
+      .map((frame) => frame.result.statusUpdate)
+      .filter(
+        (event) =>
+          event?.status.state === 'TASK_STATE_WORKING' &&
+          event.status.message?.role === 'ROLE_AGENT',
+      );
+    expect(updates.map((event) => event.status.message.parts[0])).toMatchObject([
+      { text: 'discarded' },
+      { data: { kind: 'attempt-discarded', truncateTo: 0 } },
+      { text: 'accepted' },
+    ]);
+    expect(updates[1].metadata.dshAgent.reason).toBe('attempt-discarded');
+    expect(new Set(updates.map((event) => event.status.message.messageId)).size).toBe(1);
+    const final = frames.at(-1).result.statusUpdate;
+    expect(final.status.message.parts[0].text).toBe('accepted');
+    expect(final.metadata.usage).toMatchObject({ inputTokens: 20, outputTokens: 17 });
+  });
 
   it('returns the original task instead of a new failed task', async () => {
     const f = await boot();
@@ -2460,9 +2829,6 @@ describe('native ownership', () => {
   it.skipIf(!process.env.A2A_CRASH_ROOT)(
     'crash fixture persists local pending input then dies without cleanup',
     async () => {
-      const { FilesystemTaskStore } = await import(
-        '../../../packages/dsh-a2a/src/stores/filesystem.js'
-      );
       const root = process.env.A2A_CRASH_ROOT!;
       const stage = process.env.A2A_PROMOTION_STAGE;
       const f = await boot({
@@ -2511,27 +2877,56 @@ describe('native ownership', () => {
     },
   );
 
-  it('recovers local task ownership after SIGKILL with no shared process state', async () => {
-    const { FilesystemTaskStore } = await import(
-      '../../../packages/dsh-a2a/src/stores/filesystem.js'
-    );
-    const root = await mkdtemp(join(tmpdir(), 'a2a-local-crash-'));
-    cleanups.push(() => rm(root, { recursive: true, force: true }));
+  function crashWorker(root: string, fixture: string, stage?: string) {
     const crashed = spawnSync(
       process.execPath,
-      [
-        fileURLToPath(new URL('../check-inbox.mjs', import.meta.url)),
-        '-t',
-        'crash fixture persists',
-      ],
+      [fileURLToPath(new URL('../check-inbox.mjs', import.meta.url)), '-t', fixture],
       {
-        env: { ...process.env, A2A_CRASH_ROOT: root },
+        env: { ...process.env, A2A_CRASH_ROOT: root, A2A_PROMOTION_STAGE: stage },
         encoding: 'utf8',
         timeout: 10000,
       },
     );
     expect(crashed.error).toBeUndefined();
     expect(crashed.status).not.toBe(0);
+  }
+
+  it.skipIf(!process.env.A2A_CRASH_ROOT)('crash fixture interrupts retry persistence', async () => {
+    const root = process.env.A2A_CRASH_ROOT!;
+    const f = await boot({
+      root: join(root, 'sessions'),
+      store: new SanitizedTaskStore(new FilesystemTaskStore({ root: join(root, 'tasks') })),
+      script: [textResponse('discarded'), 'hang'],
+    });
+    const { id } = await pauseRetraction(f);
+    const agent = await f.inbox.resolve('native-test');
+    await f.ctx.parallel('session/flush', agent.session);
+    await writeFile(join(root, 'task-id'), id);
+    process.kill(process.pid, 'SIGKILL');
+  });
+
+  it('keeps discarded output out of a recovered follow-up after SIGKILL', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'a2a-retry-crash-'));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    crashWorker(root, 'crash fixture interrupts retry persistence');
+    const id = await readFile(join(root, 'task-id'), 'utf8');
+    const f = await boot({
+      root: join(root, 'sessions'),
+      store: new SanitizedTaskStore(new FilesystemTaskStore({ root: join(root, 'tasks') })),
+    });
+    expect(await f.history(id)).toEqual(['first', 'second']);
+    const agent = await f.inbox.resolve('native-test');
+    expect(agent.session.snapshotEvents().some((e) => e.type === 'assistant/attempt')).toBe(true);
+    await f.inbox.wakeRecovered('native-test', new Set(agent.inbox.nextTurn.map((m) => m.id)));
+    await f.completed(id);
+    expect(await f.history(id)).toEqual(['first', 'second', 'ok']);
+    expect(f.adapter.requests).toHaveLength(1);
+  });
+
+  it('recovers local task ownership after SIGKILL and wakes without new input', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'a2a-local-crash-'));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    crashWorker(root, 'crash fixture persists');
     const admitted = JSON.parse(await readFile(join(root, 'admitted.json'), 'utf8'));
     const restored = await boot({
       root: join(root, 'sessions'),
@@ -2541,12 +2936,11 @@ describe('native ownership', () => {
     expect(restored.adapter.requests).toHaveLength(0);
     const agent = await restored.inbox.resolve('native-test');
     expect(agent.inbox.nextTurn.map((m) => m.id)).toEqual(admitted.ids);
-    // The official runtime wakes on a real input, supplied by the host after discovery.
-    const waking = await restored.send('wake');
-    for (const task of [...admitted.tasks, waking]) await restored.completed(task.id);
+    await restored.inbox.wakeRecovered('native-test', new Set(admitted.ids));
+    for (const task of admitted.tasks) await restored.completed(task.id);
     const committed = agent.session.snapshotEvents().filter((e) => e.type === 'user/message');
-    expect(committed.map((e) => e.data.id).slice(0, 2)).toEqual(admitted.ids);
-    expect(restored.adapter.requests).toHaveLength(3);
+    expect(committed.map((e) => e.data.id)).toEqual(admitted.ids);
+    expect(restored.adapter.requests).toHaveLength(2);
   });
 
   it.each(['flush', 'recipient'])(
@@ -2588,26 +2982,9 @@ describe('native ownership', () => {
   it.each(['replacement', 'removal', 'placement'])(
     'recovers promotion after SIGKILL following %s',
     async (stage) => {
-      const { FilesystemTaskStore } = await import(
-        '../../../packages/dsh-a2a/src/stores/filesystem.js'
-      );
       const root = await mkdtemp(join(tmpdir(), 'a2a-transfer-crash-'));
       cleanups.push(() => rm(root, { recursive: true, force: true }));
-      const crashed = spawnSync(
-        process.execPath,
-        [
-          fileURLToPath(new URL('../check-inbox.mjs', import.meta.url)),
-          '-t',
-          'crash fixture persists',
-        ],
-        {
-          env: { ...process.env, A2A_CRASH_ROOT: root, A2A_PROMOTION_STAGE: stage },
-          encoding: 'utf8',
-          timeout: 10000,
-        },
-      );
-      expect(crashed.error).toBeUndefined();
-      expect(crashed.status).not.toBe(0);
+      crashWorker(root, 'crash fixture persists', stage);
       const admitted = JSON.parse(await readFile(join(root, 'admitted.json'), 'utf8'));
       const restored = await boot({
         root: join(root, 'sessions'),
@@ -2861,25 +3238,8 @@ describe('native ownership', () => {
 
     const root = await mkdtemp(join(tmpdir(), 'a2a-langfuse-crash-'));
     cleanups.push(() => rm(root, { recursive: true, force: true }));
-    const crashed = spawnSync(
-      process.execPath,
-      [
-        fileURLToPath(new URL('../check-inbox.mjs', import.meta.url)),
-        '-t',
-        'crash fixture persists',
-      ],
-      {
-        env: { ...process.env, A2A_CRASH_ROOT: root },
-        encoding: 'utf8',
-        timeout: 10000,
-      },
-    );
-    expect(crashed.error).toBeUndefined();
-    expect(crashed.status).not.toBe(0);
+    crashWorker(root, 'crash fixture persists');
     const admitted = JSON.parse(await readFile(join(root, 'admitted.json'), 'utf8'));
-    const { FilesystemTaskStore } = await import(
-      '../../../packages/dsh-a2a/src/stores/filesystem.js'
-    );
     const restored = await boot({
       root: join(root, 'sessions'),
       store: new SanitizedTaskStore(new FilesystemTaskStore({ root: join(root, 'tasks') })),
@@ -4216,7 +4576,7 @@ describe('graceful retention', () => {
     expect(userMessages).toEqual(['a2a-A', 'native-B']);
   });
 
-  it('restores the wake token without losing or duplicating native B when agent.send fails once during mixed-source wake', async () => {
+  it('preserves the mixed queue on a failed send with a pre-0.4 agent', async () => {
     const root = await mkdtemp(join(tmpdir(), 'a2a-mixed-source-send-fail-'));
     cleanups.push(() => rm(root, { recursive: true, force: true }));
     const f = await host(root, [textResponse('done-A'), textResponse('done-B')], 'cancel');
@@ -4232,15 +4592,10 @@ describe('graceful retention', () => {
     agent.inbox.append('next-turn', nativeB);
     expect(agent.inbox.nextTurn.map((m) => m.id)).toEqual([msgA.id, nativeB.id]);
 
-    let failOnce = true;
-    const realSend = agent.send.bind(agent);
-    agent.send = ((...args) => {
-      if (failOnce) {
-        failOnce = false;
-        throw new Error('transient send failure before reinsertion');
-      }
-      return realSend(...args);
-    }) as typeof agent.send;
+    Object.defineProperty(agent, 'wake', { value: undefined });
+    vi.spyOn(agent, 'send').mockImplementationOnce(() => {
+      throw new Error('transient send failure before reinsertion');
+    });
 
     await expect(f.inbox.wake('graceful', new Set([msgA.id]))).rejects.toThrow(
       'transient send failure before reinsertion',
@@ -4262,23 +4617,16 @@ describe('graceful retention', () => {
   });
 
   const injectWakeFailures = (agent: Agent, count: number) => {
-    let remaining = count;
-    let calls = 0;
-    const realSend = agent.send.bind(agent);
-    agent.send = ((message, target, wakeup) => {
-      if (wakeup) {
-        calls++;
-        if (remaining > 0) {
-          remaining--;
-          throw new Error('transient wake send failure');
-        }
-      }
-      return realSend(message, target, wakeup);
-    }) as typeof agent.send;
-    return () => calls;
+    const wake = vi.spyOn(agent, 'wake');
+    for (let i = 0; i < count; i++) {
+      wake.mockImplementationOnce(() => {
+        throw new Error('transient wake failure');
+      });
+    }
+    return () => wake.mock.calls.length;
   };
 
-  it('retries waking a follow-up after an initial wakeAgent send failure and consumes each input once', async () => {
+  it('retries a failed native wake on a follow-up and consumes each input once', async () => {
     const root = await mkdtemp(join(tmpdir(), 'a2a-wakeup-followup-retry-'));
     cleanups.push(() => rm(root, { recursive: true, force: true }));
     const f = await host(root, [textResponse('done-1'), textResponse('done-2')], 'cancel');
@@ -4288,7 +4636,7 @@ describe('graceful retention', () => {
 
     const wakeCalls = injectWakeFailures(agent, 1);
 
-    // First waking follow-up fails during wakeAgent; retry with same messageId must wake and consume both once.
+    // Retry with the same messageId must wake and consume both once.
     const followupMessage = {
       messageId: 'wake-retry-followup',
       contextId: 'graceful',

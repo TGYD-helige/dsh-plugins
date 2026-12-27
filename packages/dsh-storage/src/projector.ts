@@ -222,7 +222,7 @@ export interface UsageSample {
  * V3 session log (dsh-session@0.1.6-alpha.2):
  * - `assistant/message.data.usage` — the settled call's accounting;
  * - `assistant/attempt` — a failed/retried/cancelled call commits no surface
- *   message; the adapter's usage chunk survives as a raw `chunk` record in the
+ *   message. The adapter's last usage sample survives as a raw `chunk` record in the
  *   embedded compact `stream` (deltas are packed, but usage is a raw type).
  *
  * Calls on one `(turn, step)` are additive: a retry is another billed model
@@ -244,7 +244,7 @@ export function usageSampleOf(event: any): { key: string; sample: UsageSample } 
     usage = data?.usage;
   } else if (event?.type === 'assistant/attempt') {
     data = event.data;
-    usage = (Array.isArray(data?.stream) ? data.stream : []).find(
+    usage = (Array.isArray(data?.stream) ? data.stream : []).findLast(
       (r: any) => r?.type === 'chunk' && r.chunk?.type === 'usage',
     )?.chunk?.usage;
   } else {

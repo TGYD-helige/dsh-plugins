@@ -9,6 +9,7 @@ import {
 import { ServerCallContext } from '@a2a-js/sdk/server';
 import { afterEach, beforeEach, describe, expect, it, type Mock, onTestFinished, vi } from 'vitest';
 import { listShells, MemoryTaskStore, SanitizedTaskStore, sanitizeTask } from './task-store.js';
+import { agentTextMessage } from './translator.js';
 
 const mocks = vi.hoisted(() => {
   class MockRedis {
@@ -194,6 +195,28 @@ describe('sanitizeTask', () => {
     expect(clean.artifacts).toHaveLength(1);
     expect(clean.status?.state).toBe(TaskState.TASK_STATE_WORKING);
     expect(clean.metadata).toEqual({ dshAgent: { kind: 'state-change' } });
+  });
+
+  it('keeps confirmed prefixes without exposing the draft in status or changing live history', () => {
+    const live = task(TaskState.TASK_STATE_WORKING);
+    const text = agentTextMessage('t1', 'c1', 'ok🐳 draft', 'answer');
+    const thought = agentTextMessage('t1', 'c1', 'draft', 'thought');
+    live.history.push(text, thought);
+    live.status!.message = text;
+    const snapshot = sanitizeTask(
+      live,
+      new Map([
+        ['answer', 4],
+        ['thought', 0],
+      ]),
+    );
+    expect(snapshot.history).toEqual([
+      live.history[0],
+      agentTextMessage('t1', 'c1', 'ok🐳', 'answer'),
+    ]);
+    expect(snapshot.status?.message).toBeUndefined();
+    expect(live.status?.message?.parts[0].content?.value).toBe('ok🐳 draft');
+    expect(live.history.slice(1)).toEqual([text, thought]);
   });
 });
 
@@ -438,28 +461,73 @@ describe('SanitizedTaskStore', () => {
     expect((await store.load('t1', ctx))?.status?.state).toBe(TaskState.TASK_STATE_INPUT_REQUIRED);
   });
 
-  it('recovers a settled reply through a fresh store wrapper', async () => {
-    const inner = new MemoryTaskStore();
-    const first = new SanitizedTaskStore(inner);
-    const settled = task(TaskState.TASK_STATE_INPUT_REQUIRED);
-    settled.status!.message = {
-      ...settled.history[0],
-      messageId: 'answer',
-      role: Role.ROLE_AGENT,
-      parts: [
-        {
-          ...settled.history[0].parts[0],
-          content: { $case: 'text', value: 'complete answer' },
-        },
-      ],
+  it('keeps unrelated data parts and earlier text when an attempt is discarded', async () => {
+    const backend = new MemoryTaskStore();
+    const store = new SanitizedTaskStore(backend);
+    const running = task(TaskState.TASK_STATE_WORKING);
+    const reply = agentTextMessage('t1', 'c1', 'ok🐳retry', 'answer');
+    const tool = agentTextMessage('t1', 'c1', '', 'tool');
+    tool.parts[0].content = { $case: 'data', value: { truncateTo: 0 } };
+    running.history.push(reply, tool);
+    running.status!.message = tool;
+    await store.save(running, ctx);
+    const correction = (await store.load('t1', ctx))!;
+    correction.status!.message = structuredClone(reply);
+    correction.status!.message.parts[0].content = {
+      $case: 'data',
+      value: { kind: 'attempt-discarded', truncateTo: 4 },
     };
-    await first.save(settled, ctx);
-    const second = new SanitizedTaskStore(inner);
-    expect((await second.load('t1', ctx))?.history?.map((message) => message.messageId)).toEqual([
-      'm1',
-      'answer',
-    ]);
+    await store.save(correction, ctx);
+    const prefix = [running.history[0], agentTextMessage('t1', 'c1', 'ok🐳', 'answer')];
+    expect((await store.load('t1', ctx))!.history).toEqual([...prefix, tool]);
+    const recovered = await new SanitizedTaskStore(backend).load('t1', ctx);
+    expect(recovered!.history).toEqual(prefix);
+    expect(recovered!.status?.message).toEqual(tool);
+    const save = vi.spyOn(backend, 'save');
+    await store.save(correction, ctx);
+    expect(save).not.toHaveBeenCalled();
   });
+
+  it('does not acknowledge a late retraction if the cancellation checkpoint fails', async () => {
+    const backend = new MemoryTaskStore();
+    const store = new SanitizedTaskStore(backend);
+    const running = task(TaskState.TASK_STATE_WORKING);
+    const draft = agentTextMessage('t1', 'c1', 'draft', 'answer');
+    running.history.push(draft);
+    await store.checkpoint(running, ctx);
+    const failure = new Error('cancellation not persisted');
+    vi.spyOn(backend, 'save').mockRejectedValueOnce(failure);
+    const cancel = store.checkpoint(task(TaskState.TASK_STATE_CANCELED), ctx);
+    const correction = structuredClone(draft);
+    correction.parts[0].content = {
+      $case: 'data',
+      value: { kind: 'attempt-discarded', truncateTo: 0 },
+    };
+    running.status!.message = correction;
+    await Promise.all([
+      expect(cancel).rejects.toBe(failure),
+      expect(store.save(running, ctx)).rejects.toBe(failure),
+    ]);
+    expect((await backend.load(running.id, ctx))?.history).toContainEqual(draft);
+  });
+
+  it.each([TaskState.TASK_STATE_INPUT_REQUIRED, TaskState.TASK_STATE_COMPLETED])(
+    'recovers a settled reply through a fresh store wrapper at state %s',
+    async (state) => {
+      const inner = new MemoryTaskStore();
+      const first = new SanitizedTaskStore(inner);
+      const settled = task(state);
+      if (state === TaskState.TASK_STATE_COMPLETED)
+        settled.history.push(agentTextMessage('t1', 'c1', 'partial answer', 'answer'));
+      settled.status!.message = agentTextMessage('t1', 'c1', 'complete answer', 'answer');
+      await first.save(settled, ctx);
+      const second = new SanitizedTaskStore(inner);
+      expect((await second.load('t1', ctx))?.history).toEqual([
+        settled.history[0],
+        settled.status!.message,
+      ]);
+    },
+  );
 
   it('accepts an omitted context from direct backend callers', async () => {
     const store = new SanitizedTaskStore(inner);
@@ -469,6 +537,48 @@ describe('SanitizedTaskStore', () => {
     expect((await store.load('t1', missing))?.history?.map((message) => message.messageId)).toEqual(
       ['m1'],
     );
+  });
+
+  it('rejects saves racing a failed cancellation and lets the paused task resume', async () => {
+    const failure = new Error('cancellation not persisted');
+    const store = new SanitizedTaskStore({
+      ...inner,
+      checkpoint: vi.fn().mockRejectedValueOnce(failure),
+    });
+    const working = task(TaskState.TASK_STATE_WORKING);
+    const paused = task(TaskState.TASK_STATE_INPUT_REQUIRED);
+    const failed = task(TaskState.TASK_STATE_FAILED);
+    await store.save(working, ctx);
+    const pause = store.save(paused, ctx);
+    const cancel = store.checkpoint(task(TaskState.TASK_STATE_CANCELED), ctx);
+    await Promise.all([
+      pause,
+      expect(cancel).rejects.toBe(failure),
+      expect(store.save(working, ctx)).rejects.toBe(failure),
+      expect(store.save(failed, ctx)).rejects.toBe(failure),
+    ]);
+
+    await store.save(working, ctx);
+    await store.save(failed, ctx);
+    expect(inner.saved).toEqual([working, paused, working, failed]);
+  });
+
+  it('keeps a committed cancellation visible when a queued repeat fails', async () => {
+    const backend = new MemoryTaskStore();
+    const store = new SanitizedTaskStore(backend);
+    await store.save(task(TaskState.TASK_STATE_WORKING), ctx);
+    const canceled = task(TaskState.TASK_STATE_CANCELED);
+    const failure = new Error('repeat not persisted');
+    const save = backend.save.bind(backend);
+    vi.spyOn(backend, 'save').mockImplementationOnce(save).mockRejectedValueOnce(failure);
+    await Promise.all([
+      store.checkpoint(canceled, ctx),
+      expect(store.save(canceled, ctx)).rejects.toBe(failure),
+    ]);
+
+    await store.save(task(TaskState.TASK_STATE_FAILED), ctx);
+    expect(await store.load(canceled.id, ctx)).toEqual(canceled);
+    expect(await backend.load(canceled.id, ctx)).toEqual(canceled);
   });
 
   it('does not let late SDK saves reopen a terminal task', async () => {

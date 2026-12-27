@@ -122,9 +122,9 @@ function harness(seed: SessionEvent[] = [], store = new MemoryTaskStore(), retai
     },
     send: vi.fn((message: UserMessage, target: string, wake: boolean) => {
       append(target, message);
-      if (wake) drive();
+      if (wake) agent.wake();
     }),
-    drive: vi.fn(() => {
+    wake: vi.fn(() => {
       if (activity || (!nextTurn.length && !nextStep.length)) return;
       aborted = false;
       agent.status = 'running';
@@ -191,8 +191,7 @@ function harness(seed: SessionEvent[] = [], store = new MemoryTaskStore(), retai
     whenIdle: async () => {
       await activity;
     },
-  } as unknown as Agent & { drive(): void; status: string };
-  const drive = () => agent.drive();
+  } as unknown as Agent & { status: string };
   for (const event of seed) {
     if (event.type !== 'agent/inbox/spliced') continue;
     const items = event.data.target === 'next-turn' ? nextTurn : nextStep;
@@ -283,7 +282,7 @@ describe('native A2A inbox', () => {
     await restored.start();
     await restored.native.resolve('context');
     expect(restored.agent.inbox.nextTurn.map((message) => message.id)).toEqual(ids);
-    restored.agent.drive();
+    restored.agent.wake();
     await restored.agent.whenIdle();
     expect(restored.consumed).toEqual(ids);
   });
@@ -356,7 +355,7 @@ describe('native A2A inbox', () => {
     const restored = harness(structuredClone(f.log), store, true);
     await restored.start();
     await restored.native.resolve('context');
-    restored.agent.drive();
+    restored.agent.wake();
     await restored.agent.whenIdle();
     expect(restored.consumed).toHaveLength(1);
   });
@@ -436,7 +435,7 @@ describe('native A2A inbox', () => {
     await restored.start();
     await restored.native.resolve('context');
     expect(restored.agent.inbox.nextTurn.map((message) => message.id)).toHaveLength(1);
-    restored.agent.drive();
+    restored.agent.wake();
     await restored.agent.whenIdle();
     expect(restored.consumed).toHaveLength(1);
   });
@@ -464,7 +463,7 @@ describe('native A2A inbox', () => {
           { surfaceOp: 'append' } as never,
         );
     });
-    f.agent.drive();
+    f.agent.wake();
     await original.execution;
     expect(userEvents()).toHaveLength(1);
     expect(userEvents()[0].data.status).toMatchObject({

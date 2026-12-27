@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { Context } from '@deepseek-ai/cordis';
+import { parseDocument } from 'yaml';
 import { stopA2a } from './integration/lib/a2a-shared.mjs';
 import * as integration from './integration/lib/ci-shared.mjs';
 
@@ -523,9 +524,34 @@ test('integration scenarios use the dsh version pinned by the workspace', () => 
     'utf8',
   );
   assert.ok(workflow.includes(`DSH_CLI_VERSION: ${version}`), 'CI must install the tested dsh CLI');
+  const review = readFileSync(new URL('../workflows/dsh-review.yml', import.meta.url), 'utf8');
+  assert.ok(review.includes(`@deepseek-ai/dsh@${version}`), 'review must use the tested dsh CLI');
   assert.ok(
     langfuseShared.includes(`envOr(process.env.DSH_CLI_VERSION, '${version}')`),
     'local hook scenarios must default to the tested dsh version',
+  );
+});
+
+test('automated review uses the read-only native tool registry', () => {
+  const patch = readFileSync(new URL('../dsh-review/model.patch.yml', import.meta.url), 'utf8');
+  // Unknown !!js tags stay inert strings in the YAML core schema.
+  const doc = parseDocument(patch);
+  assert.deepEqual(doc.errors, []);
+  const rows = doc.toJS();
+  assert.equal(rows.find((row) => row.id === 'tools')?.config?.mode, undefined);
+  assert.deepEqual(
+    rows.filter((row) => row.id === 'tool-registry-native'),
+    [
+      {
+        id: 'tool-registry-native',
+        disabled: false,
+        config: { allow: ['read', 'read_image', 'glob', 'grep'] },
+      },
+    ],
+  );
+  assert.deepEqual(
+    rows.filter((row) => row.id === 'tool-registry-ptc'),
+    [{ id: 'tool-registry-ptc', disabled: true }],
   );
 });
 
