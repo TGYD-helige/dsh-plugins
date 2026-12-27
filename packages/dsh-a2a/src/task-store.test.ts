@@ -539,6 +539,48 @@ describe('SanitizedTaskStore', () => {
     );
   });
 
+  it('rejects saves racing a failed cancellation and lets the paused task resume', async () => {
+    const failure = new Error('cancellation not persisted');
+    const store = new SanitizedTaskStore({
+      ...inner,
+      checkpoint: vi.fn().mockRejectedValueOnce(failure),
+    });
+    const working = task(TaskState.TASK_STATE_WORKING);
+    const paused = task(TaskState.TASK_STATE_INPUT_REQUIRED);
+    const failed = task(TaskState.TASK_STATE_FAILED);
+    await store.save(working, ctx);
+    const pause = store.save(paused, ctx);
+    const cancel = store.checkpoint(task(TaskState.TASK_STATE_CANCELED), ctx);
+    await Promise.all([
+      pause,
+      expect(cancel).rejects.toBe(failure),
+      expect(store.save(working, ctx)).rejects.toBe(failure),
+      expect(store.save(failed, ctx)).rejects.toBe(failure),
+    ]);
+
+    await store.save(working, ctx);
+    await store.save(failed, ctx);
+    expect(inner.saved).toEqual([working, paused, working, failed]);
+  });
+
+  it('keeps a committed cancellation visible when a queued repeat fails', async () => {
+    const backend = new MemoryTaskStore();
+    const store = new SanitizedTaskStore(backend);
+    await store.save(task(TaskState.TASK_STATE_WORKING), ctx);
+    const canceled = task(TaskState.TASK_STATE_CANCELED);
+    const failure = new Error('repeat not persisted');
+    const save = backend.save.bind(backend);
+    vi.spyOn(backend, 'save').mockImplementationOnce(save).mockRejectedValueOnce(failure);
+    await Promise.all([
+      store.checkpoint(canceled, ctx),
+      expect(store.save(canceled, ctx)).rejects.toBe(failure),
+    ]);
+
+    await store.save(task(TaskState.TASK_STATE_FAILED), ctx);
+    expect(await store.load(canceled.id, ctx)).toEqual(canceled);
+    expect(await backend.load(canceled.id, ctx)).toEqual(canceled);
+  });
+
   it('does not let late SDK saves reopen a terminal task', async () => {
     const store = new SanitizedTaskStore(inner);
     await store.checkpoint(task(TaskState.TASK_STATE_CANCELED), ctx);

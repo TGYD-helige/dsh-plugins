@@ -1716,6 +1716,26 @@ it('cancels an admission waiting on a queued retraction', async () => {
   ]);
 });
 
+it('persists the SDK failure fallback when saving a completed task fails', async () => {
+  const f = await boot();
+  const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+  cleanups.push(async () => errors.mockRestore());
+  const save = f.backend.save.bind(f.backend);
+  vi.spyOn(f.backend, 'save').mockImplementation(async (task, context) => {
+    if (task.status?.state === TaskState.TASK_STATE_COMPLETED)
+      throw new Error('completion write failed');
+    await save(task, context);
+  });
+
+  const { id } = await f.send('first');
+  await expect
+    .poll(async () => (await f.rpc('GetTask', { id })).result.status.state)
+    .toBe('TASK_STATE_FAILED');
+  expect(errors.mock.calls.flat().join(' ')).toContain('completion write failed');
+  const recovered = await f.backend.load(id, new ServerCallContext());
+  expect(recovered?.status?.state).toBe(TaskState.TASK_STATE_FAILED);
+});
+
 it.each(['saved', 'failed'])(
   'only publishes durable retry corrections to task subscribers (write %s)',
   async (outcome) => {

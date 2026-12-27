@@ -243,7 +243,10 @@ const TERMINAL_REOPEN_GUARD_MS = 24 * 60 * 60 * 1000;
 /** Saves task snapshots on state transitions while keeping active deltas in process. */
 export class SanitizedTaskStore implements InboxTaskStore {
   private readonly lastState = new Map<string, TaskState>();
-  private readonly writes = new Map<string, { committed: Promise<void>; settled: Promise<void> }>();
+  private readonly writes = new Map<
+    string,
+    { terminal?: TaskState; committed: Promise<void>; settled: Promise<void> }
+  >();
   private readonly terminalStates = new Map<string, { state: TaskState; expiresAt: number }>();
   // `committed` is the last snapshot this process wrote, so SDK per-event loads skip the backend.
   private readonly liveHistory = new Map<
@@ -300,6 +303,17 @@ export class SanitizedTaskStore implements InboxTaskStore {
     return this.save(task, context, { prefixes });
   }
 
+  private rememberTerminal(taskId: string, state: TaskState): void {
+    const now = Date.now();
+    // Reinsert refreshed guards so expiry only needs to scan the oldest entries.
+    for (const [id, guard] of this.terminalStates) {
+      if (guard.expiresAt > now) break;
+      this.terminalStates.delete(id);
+    }
+    this.terminalStates.delete(taskId);
+    this.terminalStates.set(taskId, { state, expiresAt: now + TERMINAL_REOPEN_GUARD_MS });
+  }
+
   async save(
     task: Task,
     context: ServerCallContext,
@@ -307,28 +321,12 @@ export class SanitizedTaskStore implements InboxTaskStore {
   ): Promise<void> {
     if (this.deleted.has(task.id)) return;
     const state = task.status?.state;
-    const now = Date.now();
-    const terminal = this.terminalStates.get(task.id);
-    if (terminal && terminal.expiresAt <= now) this.terminalStates.delete(task.id);
-    else if (terminal && state !== terminal.state) {
-      // Cancellation already includes the correction. Its write can still
-      // fail, so a subscriber must wait for the commit, not just queue order.
-      if (retryCorrection(task.status)) await this.writes.get(task.id)?.committed;
-      return;
-    }
-    if (state !== undefined && isTerminalTask(task)) {
-      // Map order matches expiry order: only the expired prefix needs scanning.
-      for (const [id, guard] of this.terminalStates) {
-        if (guard.expiresAt > now) break;
-        this.terminalStates.delete(id);
-      }
-      // Re-registering an id refreshes both its deadline and insertion order.
-      this.terminalStates.delete(task.id);
-      this.terminalStates.set(task.id, {
-        state,
-        expiresAt: now + TERMINAL_REOPEN_GUARD_MS,
-      });
-    }
+    const pending = this.writes.get(task.id);
+    // A conflicting save can be ignored only if the terminal write succeeds.
+    if (pending?.terminal !== undefined && state !== pending.terminal) return pending.committed;
+    const guard = this.terminalStates.get(task.id);
+    if (guard && guard.expiresAt <= Date.now()) this.terminalStates.delete(task.id);
+    else if (guard && state !== guard.state) return;
     // shortcut: WORKING deltas clone and concatenate per event; use chunk accumulators if long streams make this hot path measurable.
     const history = structuredClone(task.history ?? []);
     const current = task.status?.message;
@@ -367,12 +365,14 @@ export class SanitizedTaskStore implements InboxTaskStore {
       history,
       committed: previousHistory?.scope === scope ? previousHistory.committed : undefined,
     };
-    this.liveHistory.set(task.id, live);
+    const terminalState = isTerminalTask(task) ? state : undefined;
+    // A failed terminal retry must never restore another uncommitted snapshot.
+    if (terminalState === undefined) this.liveHistory.set(task.id, live);
     const unchanged = !checkpoint && state !== undefined && this.lastState.get(task.id) === state;
     if (unchanged && !discarded) return;
     let snapshot = { ...task, history };
     if (!unchanged) snapshot = sanitizeTask(snapshot, checkpoint?.prefixes);
-    const write = (this.writes.get(task.id)?.settled ?? Promise.resolve()).then(async () => {
+    const write = (pending?.settled ?? Promise.resolve()).then(async () => {
       if (unchanged && discarded) {
         // A follow-up may have saved the now-discarded deltas. Correct only that
         // checkpoint, after its write finishes, without persisting later live output.
@@ -385,15 +385,21 @@ export class SanitizedTaskStore implements InboxTaskStore {
       await ((checkpoint || discarded) && this.inner.checkpoint
         ? this.inner.checkpoint(snapshot, context)
         : this.inner.save(snapshot, context));
+      if (terminalState !== undefined) return;
       // A concurrent load must see committed state, not this save's pending one.
       const active = this.liveHistory.get(task.id);
       if (active?.scope === scope) active.committed = structuredClone(snapshot);
     });
-    const tail = { committed: write, settled: write.catch(() => {}) };
+    const tail = {
+      terminal: terminalState,
+      committed: write,
+      settled: write.catch(() => {}),
+    };
     this.writes.set(task.id, tail);
     try {
       await write;
     } catch (error) {
+      if (this.writes.get(task.id) === tail) this.writes.delete(task.id);
       if (this.liveHistory.get(task.id) === live) {
         if (previousHistory) this.liveHistory.set(task.id, previousHistory);
         else this.liveHistory.delete(task.id);
@@ -402,13 +408,13 @@ export class SanitizedTaskStore implements InboxTaskStore {
     }
     if (state === TaskState.TASK_STATE_WORKING || state === TaskState.TASK_STATE_SUBMITTED) {
       this.lastState.set(task.id, state);
-    } else {
-      if (this.writes.get(task.id) === tail) {
-        this.lastState.delete(task.id);
-        this.writes.delete(task.id);
-        this.liveHistory.delete(task.id);
-      }
+      return;
     }
+    this.lastState.delete(task.id);
+    const latest = this.writes.get(task.id) === tail;
+    if (latest) this.writes.delete(task.id);
+    if (terminalState !== undefined) this.rememberTerminal(task.id, terminalState);
+    if (latest || terminalState !== undefined) this.liveHistory.delete(task.id);
   }
 
   async load(taskId: string, context: ServerCallContext): Promise<Task | undefined> {

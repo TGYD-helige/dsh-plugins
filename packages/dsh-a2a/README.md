@@ -411,9 +411,11 @@ Forwarding follows the owning task's active request bus. Background child events
 
 A2A task snapshots retain protocol history and artifacts. [dsh-storage](../dsh-storage) separately records the full conversation. Backends save on task-state transitions, including the complete reply at `input-required` or inbox `completed`.
 
+While a terminal state is being saved, conflicting updates wait for that write. If it fails, waiting updates receive the error and the SDK can retry or save a `failed` snapshot. For 24 hours after the last successful terminal write, the same process ignores updates that would reopen the task or change its terminal state.
+
 An inbox follow-up checkpoints the new input and keeps the portions of assistant text and reasoning already confirmed by `assistant/message`. Live `GetTask` and resubscription still include provisional deltas. A restart drops those deltas, even if the worker stopped between dsh discarding an attempt and the plugin processing the retraction. The SDK's per-event reads skip the backend.
 
-When dsh discards an attempt, the plugin saves any affected checkpoint before subscribers receive the retraction and subsequent output. A follow-up on the same task waits for the SDK to apply any queued retraction before reading history. If the write fails, the subscription closes without publishing the correction. Reconnect and read the task with `GetTask`.
+When dsh discards an attempt, the plugin saves any affected checkpoint before subscribers receive the retraction and subsequent output. A follow-up on the same task waits for the SDK to apply any queued retraction before reading history. If the write fails, the subscription closes without publishing the correction. Reconnect and read the task with `GetTask`. A subscription outside the task's tenant and user scope returns `TASK_NOT_FOUND` even when persistence has failed.
 
 - `memory` (default) — in-process, lost on restart
 - `filesystem` — private, atomically replaced JSON snapshots under `filesystem.root`; no additional peer dependency

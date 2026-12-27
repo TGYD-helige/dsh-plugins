@@ -571,8 +571,6 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
     ): AsyncGenerator<StreamResponse, void, undefined> {
       await options.beforeTask?.(args[0].id, args[1]);
       const task = taskBuses.get(args[0].id);
-      if (task?.persistenceFailure)
-        throw new UnsupportedOperationError('Task persistence failed. Read the task with GetTask.');
       if (!task) {
         yield* observeTask(super.resubscribe(...args));
         return;
@@ -597,6 +595,11 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
           task.broadcast.off('event', record);
         }
         if (first.done) return;
+        // Only disclose local failures after the SDK's scoped task lookup succeeds.
+        if (task.persistenceFailure)
+          throw new UnsupportedOperationError(
+            'Task persistence failed. Read the task with GetTask.',
+          );
         const payload = first.value.payload;
         const queuedAnchor = during.find((event) => event.kind === 'task');
         const anchor = queuedAnchor ?? replay.find((event) => event.kind === 'task');

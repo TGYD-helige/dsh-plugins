@@ -2444,7 +2444,7 @@ describe('A2A HTTP server (v1 + legacy compat)', () => {
       bus.finished();
       errors.mockRestore();
     });
-    const subscribe = () => rpc('SubscribeToTask', { id: task.id });
+    const subscribe = (tenant = '') => rpc('SubscribeToTask', { id: task.id, tenant });
     const stream = (await subscribe()).text();
     vi.spyOn(backend, 'save').mockRejectedValueOnce(new Error('restore failed'));
     bus.publish(AgentEvent.task(task));
@@ -2454,7 +2454,13 @@ describe('A2A HTTP server (v1 + legacy compat)', () => {
         expect.any(Error),
       ),
     );
-    const reconnect = (await subscribe()).text();
+    const denied = await json(await subscribe('other'));
+    expect(denied.error).toMatchObject({ data: [{ reason: 'TASK_NOT_FOUND' }] });
+    const reconnect = await json(await subscribe());
+    expect(reconnect.error).toMatchObject({
+      message: expect.stringContaining('Task persistence failed'),
+      data: [{ reason: 'UNSUPPORTED_OPERATION' }],
+    });
     bus.publish(
       AgentEvent.statusUpdate({
         taskId: task.id,
@@ -2471,7 +2477,6 @@ describe('A2A HTTP server (v1 + legacy compat)', () => {
       }),
     );
     expect(await stream).not.toContain('attempt-discarded');
-    expect(await reconnect).toContain('UNSUPPORTED_OPERATION');
   });
 
   it('restores a cold working task before checking cancellation ownership', async () => {
