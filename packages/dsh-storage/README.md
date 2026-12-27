@@ -10,7 +10,7 @@ Use it when a dsh profile needs durable, queryable session data in an existing r
 
 The default mirror records child discovery entries in the parent’s `ai_chat_histories.metadata` under `dsh-storage:catalog`. Child rows retain `dsh-storage:parentSessionId` and the display fields of `dsh-storage:descriptor`. The descriptor omits agent options and cannot authorize continuation.
 
-Hosts using DSH `0.2.2-rc.5+` (tested `0.3.0-rc.5`) can mount `@amaster.ai/dsh-storage/persistence` in place of `@deepseek-ai/dsh-session-persistence-jsonl` with the same root and compression settings. Install the matching DSH session persistence and JSONL peers. Keep the mirror enabled for SQL writes.
+Hosts using DSH `0.2.2-rc.5+` (tested `0.4.0-rc.1`) can mount `@amaster.ai/dsh-storage/persistence` in place of `@deepseek-ai/dsh-session-persistence-jsonl` with the same root and compression settings. Install the matching DSH session persistence and JSONL peers. Keep the mirror enabled for SQL writes.
 
 After authorizing a session, supply a reader that returns its validated header and contiguous events from sequence zero, or `undefined` for a missing record.
 
@@ -23,6 +23,8 @@ const snapshot = await withSessionSource(id, loadFromDatabase, () =>
 ```
 
 A scoped `stat` or `open` checks local persistence first. A successful import is flushed to JSONL and survives restart. Listing stays local. The host selects the tenant database and verifies parent ownership before recovering a child. A message projection cannot reconstruct every original event or execution time.
+
+With DSH `0.4.0-rc.1`, session search uses the underlying JSONL store's stable `persistenceId` and `drainFlushed()` notifications. The adapter delegates [deletion reservations](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-rc.1/docs/upgrade-guide/v0.3.0-rc.4/session-persistence-deletion-members/guide.md) and write locks to that same store. Deletion only removes local JSONL history. SQL rows and remote archives remain available. If a deletion must prevent recovery, the host must also stop supplying the deleted session through `withSessionSource` and its archive restore path.
 
 ## Install
 
@@ -71,7 +73,7 @@ Adjacent queued tool results for the same assistant row are merged before writin
 ## Data model
 
 - **`ai_messages`** — user and model rows, with `thoughts`, `tokens`, `tool_calls`, `agent_id`, `metadata` JSON columns and soft-delete. A `tool/result` updates the matching model row's `tool_calls` entry by call ID; it does not create a `type=tool` row. `agent_id` is `main` for top-level sessions and the child session id for subagent sessions.
-- **`ai_chat_histories`** — per-session rollup (message count, total tokens, first/last message timestamps). A subagent child session records its creator under the `dsh-storage:parentSessionId` metadata key.
+- **`ai_chat_histories`** — per-session rollup (message count, total tokens, first/last message timestamps). Each request contributes its final reported usage once, including discarded attempts during a retry. Only committed replies create model rows. A subagent child session records its creator under the `dsh-storage:parentSessionId` metadata key.
 
 The logical message id rides in `metadata.id`; message rows use a deterministic hash of `(session_id, message id)` as their primary key, so re-projected events upsert in place rather than duplicate — on every connector. Session rows are matched by `session_id` and keep their cuid primary keys. One deviation from the source project: no `user_id` column — tenancy rides on `session_id`.
 

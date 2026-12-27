@@ -272,7 +272,7 @@ describe('projectEvent', () => {
 });
 
 describe('usageSampleOf', () => {
-  it("samples an assistant/attempt's embedded usage record with its event identity", () => {
+  it("samples an assistant/attempt's last reported usage with its event identity", () => {
     expect(
       usageSampleOf({
         type: 'assistant/attempt',
@@ -281,6 +281,11 @@ describe('usageSampleOf', () => {
           turn: 1,
           step: 2,
           stream: [
+            {
+              type: 'chunk',
+              time: 0,
+              chunk: { type: 'usage', usage: { inputTokens: 1, outputTokens: 2 } },
+            },
             {
               type: 'chunk',
               time: 1,

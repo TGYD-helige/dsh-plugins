@@ -523,10 +523,22 @@ test('integration scenarios use the dsh version pinned by the workspace', () => 
     'utf8',
   );
   assert.ok(workflow.includes(`DSH_CLI_VERSION: ${version}`), 'CI must install the tested dsh CLI');
+  const review = readFileSync(new URL('../workflows/dsh-review.yml', import.meta.url), 'utf8');
+  assert.ok(review.includes(`@deepseek-ai/dsh@${version}`), 'review must use the tested dsh CLI');
   assert.ok(
     langfuseShared.includes(`envOr(process.env.DSH_CLI_VERSION, '${version}')`),
     'local hook scenarios must default to the tested dsh version',
   );
+});
+
+test('automated review uses the read-only native tool registry', () => {
+  const patch = readFileSync(new URL('../dsh-review/model.patch.yml', import.meta.url), 'utf8');
+  assert.doesNotMatch(patch, /^\s+mode: native$/m);
+  assert.match(
+    patch,
+    /^- id: tool-registry-native\s+disabled: false\s+config:\s+allow: \[read, read_image, glob, grep\]$/m,
+  );
+  assert.match(patch, /^- id: tool-registry-ptc\s+disabled: true$/m);
 });
 
 test('HTTP suite runs in the base scenario while redis stays the sole backend provider', () => {

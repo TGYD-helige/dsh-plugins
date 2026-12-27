@@ -9,6 +9,7 @@ import {
   SessionPersistence,
   type SessionPersistenceCreateOptions,
   type SessionPersistenceOpenOptions,
+  type SessionPersistenceReserveDeletionOptions,
   type SessionPersistenceSnapshot,
 } from '@deepseek-ai/dsh-session-persistence';
 import * as jsonl from '@deepseek-ai/dsh-session-persistence-jsonl';
@@ -46,6 +47,7 @@ export async function importMissing(
 }
 
 class DatabasePersistence extends SessionPersistence {
+  override readonly persistenceId;
   private readonly pending = new Map<
     SessionId,
     { readers: number; work: ReturnType<typeof importMissing> }
@@ -55,6 +57,7 @@ class DatabasePersistence extends SessionPersistence {
     private readonly local: SessionPersistence,
   ) {
     super(ctx);
+    this.persistenceId = local.persistenceId;
   }
   private async recover(id: SessionId, signal?: AbortSignal) {
     signal?.throwIfAborted();
@@ -102,8 +105,17 @@ class DatabasePersistence extends SessionPersistence {
   flush() {
     return this.local.flush();
   }
+  override drainFlushed() {
+    this.local.drainFlushed();
+  }
   list(options?: SessionPersistenceOpenOptions) {
     return this.local.list(options);
+  }
+  capabilities() {
+    return this.local.capabilities();
+  }
+  reserveDeletion(id: SessionId, options?: SessionPersistenceReserveDeletionOptions) {
+    return this.local.reserveDeletion(id, options);
   }
 }
 

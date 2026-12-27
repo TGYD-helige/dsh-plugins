@@ -263,7 +263,21 @@ export class SanitizedTaskStore implements ManagedTaskStore {
       const index = history.findIndex((message) => message.messageId === current.messageId);
       const before = previous?.parts[0]?.content;
       const delta = current.parts[0]?.content;
-      if (index >= 0 && before?.$case === 'text' && delta?.$case === 'text') {
+      // The SDK keeps the first message with this ID. Apply a discarded attempt's
+      // correction before accumulating any deltas from the next request.
+      if (
+        history[index]?.role === Role.ROLE_AGENT &&
+        delta?.$case === 'data' &&
+        delta.value?.kind === 'attempt-discarded' &&
+        typeof delta.value.truncateTo === 'number'
+      ) {
+        const content = history[index].parts[0]?.content;
+        if (content?.$case === 'text' && delta.value.truncateTo > 0) {
+          content.value = content.value.slice(0, delta.value.truncateTo);
+        } else {
+          history.splice(index, 1);
+        }
+      } else if (index >= 0 && before?.$case === 'text' && delta?.$case === 'text') {
         history[index] = {
           ...history[index],
           parts: [
@@ -275,8 +289,11 @@ export class SanitizedTaskStore implements ManagedTaskStore {
         };
       }
     }
-    if (task.status?.state === TaskState.TASK_STATE_INPUT_REQUIRED && task.status.message) {
-      const final = structuredClone(task.status.message);
+    if (
+      (state === TaskState.TASK_STATE_INPUT_REQUIRED || state === TaskState.TASK_STATE_COMPLETED) &&
+      current
+    ) {
+      const final = structuredClone(current);
       const index = history.findIndex((message) => message.messageId === final.messageId);
       if (index >= 0) history[index] = final;
       else history.push(final);

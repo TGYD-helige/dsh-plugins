@@ -1324,6 +1324,11 @@ export class NativeInbox implements A2aInbox {
   }
 
   private wakeAgent(agent: Agent, preferred?: InboxTarget): void {
+    if (typeof agent.wake === 'function') {
+      agent.wake();
+      return;
+    }
+
     const candidates: InboxTarget[] =
       preferred === 'next-step' ? ['next-step', 'next-turn'] : ['next-turn', 'next-step'];
     const queueOf = (target: InboxTarget) =>
@@ -2340,7 +2345,13 @@ export class NativeInbox implements A2aInbox {
 
   private publish(task: TaskRun, event: SessionEvent) {
     for (const output of task.translator.handle(event)) {
-      if (output.kind === 'statusUpdate' && output.data.status)
+      // A follow-up can checkpoint this status after the retry has already streamed new text.
+      // Deliver attempt corrections once on the bus, like the deltas they retract.
+      if (
+        event.type !== 'assistant/attempt' &&
+        output.kind === 'statusUpdate' &&
+        output.data.status
+      )
         task.task.status = output.data.status;
       task.bus.publish(output);
     }

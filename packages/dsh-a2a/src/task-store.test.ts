@@ -9,6 +9,7 @@ import {
 import { ServerCallContext } from '@a2a-js/sdk/server';
 import { afterEach, beforeEach, describe, expect, it, type Mock, onTestFinished, vi } from 'vitest';
 import { listShells, MemoryTaskStore, SanitizedTaskStore, sanitizeTask } from './task-store.js';
+import { agentTextMessage } from './translator.js';
 
 const mocks = vi.hoisted(() => {
   class MockRedis {
@@ -438,28 +439,46 @@ describe('SanitizedTaskStore', () => {
     expect((await store.load('t1', ctx))?.status?.state).toBe(TaskState.TASK_STATE_INPUT_REQUIRED);
   });
 
-  it('recovers a settled reply through a fresh store wrapper', async () => {
-    const inner = new MemoryTaskStore();
-    const first = new SanitizedTaskStore(inner);
-    const settled = task(TaskState.TASK_STATE_INPUT_REQUIRED);
-    settled.status!.message = {
-      ...settled.history[0],
-      messageId: 'answer',
-      role: Role.ROLE_AGENT,
-      parts: [
-        {
-          ...settled.history[0].parts[0],
-          content: { $case: 'text', value: 'complete answer' },
-        },
-      ],
+  it('keeps unrelated data parts and earlier text when an attempt is discarded', async () => {
+    const store = new SanitizedTaskStore(new MemoryTaskStore());
+    const running = task(TaskState.TASK_STATE_WORKING);
+    const reply = agentTextMessage('t1', 'c1', 'ok🐳retry', 'answer');
+    const tool = agentTextMessage('t1', 'c1', '', 'tool');
+    tool.parts[0].content = { $case: 'data', value: { truncateTo: 0 } };
+    running.history.push(reply, tool);
+    running.status!.message = tool;
+    await store.save(running, ctx);
+    const correction = (await store.load('t1', ctx))!;
+    correction.status!.message = structuredClone(reply);
+    correction.status!.message.parts[0].content = {
+      $case: 'data',
+      value: { kind: 'attempt-discarded', truncateTo: 4 },
     };
-    await first.save(settled, ctx);
-    const second = new SanitizedTaskStore(inner);
-    expect((await second.load('t1', ctx))?.history?.map((message) => message.messageId)).toEqual([
-      'm1',
-      'answer',
+    await store.save(correction, ctx);
+    expect((await store.load('t1', ctx))!.history).toEqual([
+      running.history[0],
+      agentTextMessage('t1', 'c1', 'ok🐳', 'answer'),
+      tool,
     ]);
   });
+
+  it.each([TaskState.TASK_STATE_INPUT_REQUIRED, TaskState.TASK_STATE_COMPLETED])(
+    'recovers a settled reply through a fresh store wrapper at state %s',
+    async (state) => {
+      const inner = new MemoryTaskStore();
+      const first = new SanitizedTaskStore(inner);
+      const settled = task(state);
+      if (state === TaskState.TASK_STATE_COMPLETED)
+        settled.history.push(agentTextMessage('t1', 'c1', 'partial answer', 'answer'));
+      settled.status!.message = agentTextMessage('t1', 'c1', 'complete answer', 'answer');
+      await first.save(settled, ctx);
+      const second = new SanitizedTaskStore(inner);
+      expect((await second.load('t1', ctx))?.history).toEqual([
+        settled.history[0],
+        settled.status!.message,
+      ]);
+    },
+  );
 
   it('accepts an omitted context from direct backend callers', async () => {
     const store = new SanitizedTaskStore(inner);

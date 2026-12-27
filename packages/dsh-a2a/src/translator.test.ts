@@ -141,6 +141,42 @@ describe('SessionTranslator (A2A 1.0 model)', () => {
     expect(thought[0].status?.message?.messageId).not.toBe(text[0].status?.message?.messageId);
   });
 
+  it('withdraws only the discarded attempt after a committed step', () => {
+    const t = new SessionTranslator('task1', 'ctx1');
+    t.handle(turnStart());
+    const text = updates(t.handleStreamFrame(textDelta('ok🐳')))[0].status!.message!;
+    const thought = updates(t.handleStreamFrame(reasoningDelta('first')))[0].status!.message!;
+    t.handle(assistantMessage('ok🐳'));
+    const attempt = event('assistant/attempt', { turn: 1, step: 2, stream: [] });
+    expect(t.handle(attempt)).toEqual([]);
+    t.handleStreamFrame(reasoningDelta('retry'));
+    t.handleStreamFrame(textDelta('discard'));
+    const corrections = updates(t.handle(attempt));
+    expect(
+      corrections.map(({ metadata, status }) => [
+        metadata?.dshAgent,
+        status?.message?.messageId,
+        status?.message?.parts[0].content,
+      ]),
+    ).toEqual([
+      [
+        { kind: 'state-change', reason: 'attempt-discarded' },
+        text.messageId,
+        { $case: 'data', value: { kind: 'attempt-discarded', truncateTo: 4 } },
+      ],
+      [
+        { kind: 'state-change', reason: 'attempt-discarded' },
+        thought.messageId,
+        { $case: 'data', value: { kind: 'attempt-discarded', truncateTo: 5 } },
+      ],
+    ]);
+    expect(t.handle(attempt)).toEqual([]);
+    t.handleStreamFrame(textDelta('accepted'));
+    t.handle(assistantMessage('accepted'));
+    const final = updates(t.handle(turnEnd({ kind: 'completed' })))[0];
+    expect(textPartOf(final.status?.message)).toBe('ok🐳accepted');
+  });
+
   it('ignores non-visible chunk types, frame brackets, and log-only events', () => {
     const t = new SessionTranslator('task1', 'ctx1');
     t.handle(turnStart());
@@ -247,6 +283,23 @@ describe('SessionTranslator (A2A 1.0 model)', () => {
     // the final message carries the authoritative assembled text so blocking
     // SendMessage clients read the answer from the final task status
     expect(textPartOf(final[0].status?.message)).toBe('partial answer and more');
+  });
+
+  it('includes each discarded request once using its final usage sample', () => {
+    const t = new SessionTranslator('task1', 'ctx1');
+    t.handle(turnStart());
+    const sample = (outputTokens: number) => ({
+      type: 'chunk' as const,
+      time: 1,
+      chunk: {
+        type: 'usage' as const,
+        usage: { inputTokens: 10, outputTokens, totalTokens: 10 + outputTokens },
+      },
+    });
+    t.handle(event('assistant/attempt', { turn: 1, step: 1, stream: [sample(1), sample(5)] }));
+    t.handle(assistantMessage('accepted', sample(3).chunk.usage));
+    const final = updates(t.handle(turnEnd({ kind: 'completed' })))[0];
+    expect(final.metadata?.usage).toEqual({ inputTokens: 20, outputTokens: 8, totalTokens: 28 });
   });
 
   it('falls back to accumulated deltas when no assistant/message was recorded', () => {

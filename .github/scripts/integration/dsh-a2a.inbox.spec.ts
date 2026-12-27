@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Context } from '@deepseek-ai/cordis';
-import AgentRegistry from '@deepseek-ai/dsh-agent';
+import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent';
 import AgentLoop from '@deepseek-ai/dsh-agent-loop';
 import LlmRuntime from '@deepseek-ai/dsh-llm';
 import { createUserMessage } from '@deepseek-ai/dsh-llm/message';
@@ -96,6 +96,7 @@ async function boot(
     contextId?: string;
     protocols?: boolean;
     retainPending?: boolean;
+    streamUpdateIntervalMs?: number;
   } = {},
 ) {
   const ctx = new Context();
@@ -147,7 +148,7 @@ async function boot(
     pushNotifications: options.protocols,
     card: { name: 'test', description: '', version: '1' },
     taskStore: store,
-    executor: new DshAgentExecutor(bridge),
+    executor: new DshAgentExecutor(bridge, undefined, options.streamUpdateIntervalMs),
     beforeMessage: (message, context) => inbox.beforeMessage(message, context),
     beforeTask: (taskId, context) => inbox.beforeTask(taskId, context),
     approvalGuard: (message) => bridge.reserveApprovalMessage(message),
@@ -602,7 +603,7 @@ describe('official protocol bindings', () => {
     ).toBe(true);
   });
 
-  it('preserves explicit native execution across a maintenance wake', async () => {
+  it('wakes native work behind maintenance without rewriting the inbox', async () => {
     const f = await boot();
     const agent = await f.inbox.resolve('native-test');
     let release!: () => void;
@@ -618,9 +619,12 @@ describe('official protocol bindings', () => {
       source: { kind: 'user' },
     });
     agent.inbox.append('next-turn', native);
+    const beforeWake = agent.session.seq;
     expect(
       (await f.rpc('inbox/execute', { contextId: 'native-test', id: native.id })).error,
     ).toBeUndefined();
+    expect(agent.session.seq).toBe(beforeWake);
+    expect(f.adapter.requests).toHaveLength(0);
     release();
     await maintenance;
     await agent.whenIdle();
@@ -1551,6 +1555,74 @@ it('drains parked official inbox input on a real waking send in FIFO order', asy
   const messages = agent.session.snapshotEvents().filter((event) => event.type === 'user/message');
   expect(messages.map((event) => event.data.content[0].text)).toEqual(['one', 'two', 'three']);
   expect(messages.slice(0, 2).map((event) => event.data.id)).toEqual(ids);
+  const insertions = agent.session
+    .snapshotEvents()
+    .filter((event) => event.type === 'agent/inbox/spliced')
+    .flatMap((event) => event.data.inserted.map((message) => message.id));
+  expect(insertions).toEqual(messages.map((event) => event.data.id));
+});
+
+function retryFirstStop(ctx: Context) {
+  ctx.once('agent/request-finish', async ({ reason }, next) => {
+    if (reason.kind !== 'stop') return next();
+    return { kind: 'retry' as const };
+  });
+}
+
+it('keeps only the accepted answer when request-finish retries a successful attempt', async () => {
+  const f = await boot({
+    script: [
+      [
+        { type: 'block-start', index: 1, blockType: 'reasoning' },
+        { type: 'reasoning-delta', index: 1, text: 'discarded thought' },
+        { type: 'block-end', index: 1, block: { type: 'reasoning', text: 'discarded thought' } },
+        ...textResponse('discarded'),
+      ],
+      textResponse('accepted'),
+    ],
+  });
+  retryFirstStop(f.ctx);
+  const response = await f.rpc('SendMessage', {
+    message: {
+      messageId: 'retry-success',
+      contextId: 'native-test',
+      role: 'ROLE_USER',
+      parts: [{ text: 'question' }],
+    },
+  });
+  const task = response.result.task;
+  expect(f.adapter.requests).toHaveLength(2);
+  for (const result of [task, (await f.rpc('GetTask', { id: task.id })).result]) {
+    expect(result.status.message.parts[0].text).toBe('accepted');
+    expect(result.history.map((message) => [message.role, message.parts[0].text])).toEqual([
+      ['ROLE_USER', 'question'],
+      ['ROLE_AGENT', 'accepted'],
+    ]);
+  }
+});
+
+it('does not replay a discard over accepted deltas when a follow-up checkpoints the task', async () => {
+  const f = await boot({
+    script: [textResponse('discarded'), textResponse('answer one'), textResponse('answer two')],
+  });
+  retryFirstStop(f.ctx);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  cleanups.push(async () => release());
+  f.ctx.on('agent/request-finish', async (_, next) => {
+    if (f.adapter.requests.length === 2) await gate;
+    return next();
+  });
+  const { id } = await f.send('first');
+  const history = async () =>
+    (await f.rpc('GetTask', { id })).result.history.map((message) => message.parts[0].text);
+  await expect.poll(history).toEqual(['first', 'answer one']);
+  await f.send('second', {}, id);
+  release();
+  await f.completed(id);
+  expect(await history()).toEqual(['first', 'answer one', 'second', 'answer two']);
 });
 
 it('accepts controls without negotiation and rejects steering without an active task', async () => {
@@ -1611,6 +1683,32 @@ describe('message retries', () => {
       .split('\n\n')
       .filter((frame) => frame.startsWith('data: '))
       .map((frame) => JSON.parse(frame.slice(6)));
+
+  it('separates coalesced deltas from the next attempt on the live stream', async () => {
+    const f = await boot({
+      script: [textResponse('discarded'), textResponse('accepted')],
+      streamUpdateIntervalMs: 3000,
+    });
+    retryFirstStop(f.ctx);
+    const frames = await streamed(f.server.port, retry('stream-retry'));
+    const updates = frames
+      .map((frame) => frame.result.statusUpdate)
+      .filter(
+        (event) =>
+          event?.status.state === 'TASK_STATE_WORKING' &&
+          event.status.message?.role === 'ROLE_AGENT',
+      );
+    expect(updates.map((event) => event.status.message.parts[0])).toMatchObject([
+      { text: 'discarded' },
+      { data: { kind: 'attempt-discarded', truncateTo: 0 } },
+      { text: 'accepted' },
+    ]);
+    expect(updates[1].metadata.dshAgent.reason).toBe('attempt-discarded');
+    expect(new Set(updates.map((event) => event.status.message.messageId)).size).toBe(1);
+    const final = frames.at(-1).result.statusUpdate;
+    expect(final.status.message.parts[0].text).toBe('accepted');
+    expect(final.metadata.usage).toMatchObject({ inputTokens: 20, outputTokens: 17 });
+  });
 
   it('returns the original task instead of a new failed task', async () => {
     const f = await boot();
@@ -2511,7 +2609,7 @@ describe('native ownership', () => {
     },
   );
 
-  it('recovers local task ownership after SIGKILL with no shared process state', async () => {
+  it('recovers local task ownership after SIGKILL and wakes without new input', async () => {
     const { FilesystemTaskStore } = await import(
       '../../../packages/dsh-a2a/src/stores/filesystem.js'
     );
@@ -2541,12 +2639,11 @@ describe('native ownership', () => {
     expect(restored.adapter.requests).toHaveLength(0);
     const agent = await restored.inbox.resolve('native-test');
     expect(agent.inbox.nextTurn.map((m) => m.id)).toEqual(admitted.ids);
-    // The official runtime wakes on a real input, supplied by the host after discovery.
-    const waking = await restored.send('wake');
-    for (const task of [...admitted.tasks, waking]) await restored.completed(task.id);
+    await restored.inbox.wakeRecovered('native-test', new Set(admitted.ids));
+    for (const task of admitted.tasks) await restored.completed(task.id);
     const committed = agent.session.snapshotEvents().filter((e) => e.type === 'user/message');
-    expect(committed.map((e) => e.data.id).slice(0, 2)).toEqual(admitted.ids);
-    expect(restored.adapter.requests).toHaveLength(3);
+    expect(committed.map((e) => e.data.id)).toEqual(admitted.ids);
+    expect(restored.adapter.requests).toHaveLength(2);
   });
 
   it.each(['flush', 'recipient'])(
@@ -4216,7 +4313,7 @@ describe('graceful retention', () => {
     expect(userMessages).toEqual(['a2a-A', 'native-B']);
   });
 
-  it('restores the wake token without losing or duplicating native B when agent.send fails once during mixed-source wake', async () => {
+  it('preserves the mixed queue on a failed send with a pre-0.4 agent', async () => {
     const root = await mkdtemp(join(tmpdir(), 'a2a-mixed-source-send-fail-'));
     cleanups.push(() => rm(root, { recursive: true, force: true }));
     const f = await host(root, [textResponse('done-A'), textResponse('done-B')], 'cancel');
@@ -4232,15 +4329,10 @@ describe('graceful retention', () => {
     agent.inbox.append('next-turn', nativeB);
     expect(agent.inbox.nextTurn.map((m) => m.id)).toEqual([msgA.id, nativeB.id]);
 
-    let failOnce = true;
-    const realSend = agent.send.bind(agent);
-    agent.send = ((...args) => {
-      if (failOnce) {
-        failOnce = false;
-        throw new Error('transient send failure before reinsertion');
-      }
-      return realSend(...args);
-    }) as typeof agent.send;
+    Object.defineProperty(agent, 'wake', { value: undefined });
+    vi.spyOn(agent, 'send').mockImplementationOnce(() => {
+      throw new Error('transient send failure before reinsertion');
+    });
 
     await expect(f.inbox.wake('graceful', new Set([msgA.id]))).rejects.toThrow(
       'transient send failure before reinsertion',
@@ -4262,23 +4354,16 @@ describe('graceful retention', () => {
   });
 
   const injectWakeFailures = (agent: Agent, count: number) => {
-    let remaining = count;
-    let calls = 0;
-    const realSend = agent.send.bind(agent);
-    agent.send = ((message, target, wakeup) => {
-      if (wakeup) {
-        calls++;
-        if (remaining > 0) {
-          remaining--;
-          throw new Error('transient wake send failure');
-        }
-      }
-      return realSend(message, target, wakeup);
-    }) as typeof agent.send;
-    return () => calls;
+    const wake = vi.spyOn(agent, 'wake');
+    for (let i = 0; i < count; i++) {
+      wake.mockImplementationOnce(() => {
+        throw new Error('transient wake failure');
+      });
+    }
+    return () => wake.mock.calls.length;
   };
 
-  it('retries waking a follow-up after an initial wakeAgent send failure and consumes each input once', async () => {
+  it('retries a failed native wake on a follow-up and consumes each input once', async () => {
     const root = await mkdtemp(join(tmpdir(), 'a2a-wakeup-followup-retry-'));
     cleanups.push(() => rm(root, { recursive: true, force: true }));
     const f = await host(root, [textResponse('done-1'), textResponse('done-2')], 'cancel');
@@ -4288,7 +4373,7 @@ describe('graceful retention', () => {
 
     const wakeCalls = injectWakeFailures(agent, 1);
 
-    // First waking follow-up fails during wakeAgent; retry with same messageId must wake and consume both once.
+    // Retry with the same messageId must wake and consume both once.
     const followupMessage = {
       messageId: 'wake-retry-followup',
       contextId: 'graceful',
