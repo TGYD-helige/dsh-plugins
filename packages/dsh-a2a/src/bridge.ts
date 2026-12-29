@@ -130,7 +130,7 @@ export class A2aBridge {
     if (this.shutdown) throw new Error('A2A plugin is unloading.');
   }
 
-  private readonly clearing = new Set<string>();
+  private readonly clearing = new Map<string, Promise<void>>();
   private readonly creating = new Map<string, Set<Promise<unknown>>>();
   private readonly admissions = new AdmissionGate();
   private readonly executing = new Map<string, Set<Promise<void>>>();
@@ -734,7 +734,13 @@ export class A2aBridge {
   ): Promise<string[]> {
     this.assertOpen();
     if (this.clearing.has(contextId)) throw new Error('Context is already being cleared.');
-    this.clearing.add(contextId);
+    let finished!: () => void;
+    this.clearing.set(
+      contextId,
+      new Promise<void>((resolve) => {
+        finished = resolve;
+      }),
+    );
     for (const [abort, pending] of this.preparing)
       if (pending.contextId === contextId) abort.abort();
     try {
@@ -769,6 +775,7 @@ export class A2aBridge {
       return await clearStored(entry ? [entry.taskId] : []);
     } finally {
       this.clearing.delete(contextId);
+      finished();
     }
   }
 
@@ -805,6 +812,7 @@ export class A2aBridge {
 
   private async drain(): Promise<void> {
     for (const abort of this.preparing.keys()) abort.abort();
+    await Promise.all(this.clearing.values());
     try {
       await this.inbox?.shutdown();
     } catch (error) {
@@ -815,7 +823,6 @@ export class A2aBridge {
     this.tasks.clear();
     this.bySession.clear();
     for (const entry of entries) {
-      this.withdrawApprovals(entry);
       this.settleEntry(entry, 'Plugin unloaded.');
     }
     await Promise.allSettled([...this.executing.values()].flatMap((pending) => [...pending]));

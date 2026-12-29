@@ -1738,6 +1738,29 @@ describe('A2aBridge + DshAgentExecutor', () => {
     expect(agents.created).toHaveLength(2);
   });
 
+  it('shares disposal with a concurrent context clear', async () => {
+    const { entry } = await bridge.ensureTask('t1', 'ctx1');
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let entered!: () => void;
+    const waiting = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    vi.mocked(entry.handle.agent.whenIdle).mockImplementationOnce(async () => {
+      entered();
+      await gate;
+    });
+    const clearing = bridge.clearContext('ctx1');
+    await waiting;
+    const shutdown = bridge.dispose();
+    await new Promise((resolve) => setImmediate(resolve));
+    release();
+    await Promise.all([clearing, shutdown]);
+    expect(entry.handle.dispose).toHaveBeenCalledOnce();
+  });
+
   it('releases an agent created during unload and refuses rebinding', async () => {
     let creationStarted!: () => void;
     let releaseCreation!: () => void;

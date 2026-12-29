@@ -1,4 +1,4 @@
-import { Message, type TaskState } from '@a2a-js/sdk';
+import { Message, type Task, type TaskState } from '@a2a-js/sdk';
 import type { UserMessage } from '@deepseek-ai/dsh-llm/types';
 import type { SessionEvent } from '@deepseek-ai/dsh-session';
 
@@ -20,14 +20,24 @@ export class InboxHistory {
     if (!id) {
       try {
         id = JSON.parse(source.message).messageId;
-      } catch (error) {
-        console.error('[dsh-a2a] invalid historical message source:', error);
+      } catch {
+        console.error('[dsh-a2a] invalid historical message source');
         return;
       }
     }
     // A committed user message takes precedence over later queue edits.
     if (typeof id === 'string' && !this.sources.get(id)?.committed)
       this.sources.set(id, { source, committed });
+  }
+
+  retire(task: Task, state: TaskState) {
+    this.retired.set(task.id, state);
+    // A historical splice may have been pruned during recovery before it was consumed.
+    // Only the final task history confirms ownership of otherwise uncommitted inputs.
+    for (const message of task.history) {
+      const entry = this.sources.get(message.messageId);
+      if (entry?.source.taskId === task.id) entry.committed = true;
+    }
   }
 
   owner(messageId: string) {

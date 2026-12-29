@@ -2526,6 +2526,22 @@ describe('native A2A inbox', () => {
     } as never);
     const interruptedClaimLog = structuredClone(podI1.log);
 
+    // If A finishes first, retiring A must not claim the orphaned B on a context-only retry.
+    const scoped = new ServerCallContext();
+    const recoveredStore = new SanitizedTaskStore(new MemoryTaskStore());
+    await recoveredStore.save((await claimStore.load(taskI.id, scoped))!, scoped);
+    const recovered = harness(structuredClone(interruptedClaimLog), recoveredStore, false);
+    const { port: recoveredPort } = await recovered.start();
+    await recovered.native.resolve('context');
+    await recovered.native.wake('context');
+    await vi.waitFor(async () =>
+      expect((await recoveredStore.load(taskI.id, scoped))?.status?.state).toBe(
+        TaskState.TASK_STATE_COMPLETED,
+      ),
+    );
+    const retry = await parkedSend(recoveredPort, 23, 'claim-B', 'interrupted-claim-B');
+    expect(retry.result.task.id).not.toBe(taskI.id);
+
     const podI2 = harness(interruptedClaimLog, claimStore, false);
     const { port: portI2 } = await podI2.start();
     await podI2.native.resolve('context');

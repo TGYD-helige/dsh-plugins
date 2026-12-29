@@ -1614,7 +1614,7 @@ export class NativeInbox implements A2aInbox {
     }
     // A local task can retire while the retry is awaiting an earlier store read.
     const historical = run.history.owner(messageId);
-    return historical && run.history.retired.has(historical.taskId)
+    return historical && !historical.fromSplice && run.history.retired.has(historical.taskId)
       ? { taskId: historical.taskId, message: historical.message }
       : undefined;
   }
@@ -1645,7 +1645,7 @@ export class NativeInbox implements A2aInbox {
       return;
     // Request handlers retain their own bus until completion. Only release our lookup
     // after terminal persistence, local publication and all preadmitted sends.
-    run.history.retired.set(task.task.id, task.delivered);
+    run.history.retire(task.task, task.delivered);
     run.tasks.delete(task.task.id);
     if (run.goalOwner?.task === task) run.goalOwner = undefined;
   }
