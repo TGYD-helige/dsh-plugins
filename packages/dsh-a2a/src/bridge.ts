@@ -799,7 +799,8 @@ export class A2aBridge {
 
   /** Dispose every owned agent (plugin unload / server shutdown). */
   dispose(): Promise<void> {
-    return (this.shutdown ??= Promise.resolve().then(() => this.drain()));
+    this.shutdown ??= Promise.resolve().then(() => this.drain());
+    return this.shutdown;
   }
 
   private async drain(): Promise<void> {

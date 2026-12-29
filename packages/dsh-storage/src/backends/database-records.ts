@@ -83,3 +83,22 @@ export class DatabaseRecords {
         : value;
   }
 }
+
+export const TOKEN_BASELINE_KEY = 'dsh-storage:token-baseline';
+export const MESSAGE_COUNT_BASELINE_KEY = 'dsh-storage:message-count-baseline';
+export const ARCHIVED_HISTORY_KEY = 'dsh-storage:archived-history';
+
+export function isArchivedHistory(metadata: unknown): boolean {
+  return metadataOf(metadata)[ARCHIVED_HISTORY_KEY] === true;
+}
+
+export function matchesSessionId(rowSessionId: unknown, expected: string): boolean {
+  return rowSessionId === undefined || rowSessionId === expected;
+}
+
+export function toDate(value: unknown): Date | null {
+  if (value == null) return null;
+  if (value instanceof Date) return value;
+  const parsed = new Date(String(value));
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}

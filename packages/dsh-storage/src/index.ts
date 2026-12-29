@@ -1,3 +1,8 @@
+import {
+  ARCHIVE_IN_PROGRESS,
+  MESSAGE_COUNT_BASELINE_KEY,
+  TOKEN_BASELINE_KEY,
+} from './backends/database-records.js';
 /**
  * dsh-storage — mirrors the dsh session event stream into the ai_messages /
  * ai_chat_histories tables (MySQL/PostgreSQL/SQLite/SQL Server).
@@ -293,9 +298,7 @@ interface SessionAccum {
 
 /** Metadata key for our usage bookkeeping — namespaced so other writers' fields never collide with it. */
 const LAST_USAGE_KEY = 'dsh-storage:lastUsage';
-const TOKEN_BASELINE_KEY = 'dsh-storage:token-baseline';
-const MESSAGE_COUNT_BASELINE_KEY = 'dsh-storage:message-count-baseline';
-const ARCHIVE_IN_PROGRESS = 'dsh-storage:archive-in-progress';
+
 const PARENT_SESSION_KEY = 'dsh-storage:parentSessionId';
 
 /** Shape-guarded restore of our usage sample from arbitrary metadata. */
