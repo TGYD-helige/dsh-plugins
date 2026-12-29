@@ -2123,6 +2123,31 @@ describe('A2aBridge + DshAgentExecutor', () => {
       },
     );
 
+    it('does not start queued file preparation after shutdown begins', async () => {
+      const materializeFile = vi.fn(async () => ({ readablePath: '/remote/doc.docx' }));
+      ctx.provide('a2aFileMaterializer', { materializeFile });
+      const message = {
+        ...userMessage(''),
+        parts: [part({ $case: 'raw', value: Buffer.from(docBytes) }, DOCX, 'doc.docx')],
+      };
+      const executor = new DshAgentExecutor(bridge);
+      const first = new DefaultExecutionEventBus();
+      let shutdown: Promise<void> | undefined;
+      first.on('event', (event) => {
+        if (event.kind === 'task') shutdown = bridge.dispose();
+      });
+      const next = new DefaultExecutionEventBus();
+      const { isFinished } = collect(next);
+      await Promise.all([
+        executor.execute(requestContext(userMessage('first'), 't1', 'ctx1'), first),
+        executor.execute(requestContext(message, 't2', 'ctx1'), next),
+      ]);
+      expect(shutdown).toBeDefined();
+      await shutdown;
+      expect(isFinished()).toBe(true);
+      expect(materializeFile).not.toHaveBeenCalled();
+    });
+
     it('materializes non-image files without saving another host attachment', async () => {
       const store = fakeAttachments();
       const materializeFile = vi.fn(async () => ({ readablePath: '/sandbox/ctx1/doc.docx' }));

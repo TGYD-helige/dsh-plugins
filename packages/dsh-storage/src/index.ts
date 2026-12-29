@@ -1,8 +1,3 @@
-import {
-  ARCHIVE_IN_PROGRESS,
-  MESSAGE_COUNT_BASELINE_KEY,
-  TOKEN_BASELINE_KEY,
-} from './backends/database-records.js';
 /**
  * dsh-storage — mirrors the dsh session event stream into the ai_messages /
  * ai_chat_histories tables (MySQL/PostgreSQL/SQLite/SQL Server).
@@ -72,6 +67,11 @@ import {
   type DatabaseBackendUrlOptions,
   type DatabaseProvider,
 } from './backends/database.js';
+import {
+  ARCHIVE_IN_PROGRESS,
+  MESSAGE_COUNT_BASELINE_KEY,
+  TOKEN_BASELINE_KEY,
+} from './backends/database-records.js';
 import { compressionSnapshot } from './compaction.js';
 import { replayAssistant } from './message-results.js';
 import { mergeToolResult, projectEvent, toolResultCallId, usageSampleOf } from './projector.js';

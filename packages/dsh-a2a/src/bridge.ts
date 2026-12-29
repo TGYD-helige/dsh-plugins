@@ -126,10 +126,6 @@ export class A2aBridge {
   private readonly tasks = new Map<string, TaskEntry>(); // taskId → entry
   private readonly bySession = new Map<string, TaskEntry>(); // sessionId (== contextId) → entry
   private shutdown?: Promise<void>;
-  private assertOpen(): void {
-    if (this.shutdown) throw new Error('A2A plugin is unloading.');
-  }
-
   private readonly clearing = new Map<string, Promise<void>>();
   private readonly creating = new Map<string, Set<Promise<unknown>>>();
   private readonly admissions = new AdmissionGate();
@@ -207,6 +203,10 @@ export class A2aBridge {
         }
       });
     }
+  }
+
+  private assertOpen(): void {
+    if (this.shutdown) throw new Error('A2A plugin is unloading.');
   }
 
   /**
@@ -364,6 +364,8 @@ export class A2aBridge {
     signal?: AbortSignal,
     taskId = message.taskId,
   ): Promise<ContentBlock[]> {
+    this.assertOpen();
+    if (this.clearing.has(contextId)) throw new Error('Context is being cleared.');
     const abort = new AbortController();
     this.preparing.set(abort, { contextId, taskId });
     const readSignal = signal ? AbortSignal.any([signal, abort.signal]) : abort.signal;
