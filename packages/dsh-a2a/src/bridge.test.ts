@@ -1,3 +1,4 @@
+import { lookup } from 'node:dns/promises';
 import { mkdtemp, readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -19,7 +20,9 @@ import type {
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment';
 import type { Session, SessionEvent, SessionId, TurnEndReason } from '@deepseek-ai/dsh-session';
 import type { ToolDispatchExecution } from '@deepseek-ai/dsh-tools';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+
+vi.mock('node:dns/promises', { spy: true });
 
 // The real dsh-agent root module imports workspace-internal packages
 // (dsh-scope) absent from this dev install — the bridge needs only
@@ -426,8 +429,6 @@ describe('A2aBridge + DshAgentExecutor', () => {
     bridge = new A2aBridge(ctx, { cwd: '/tmp', agentOptions: { model: 'm' } });
     mocks.installModelSelection.mockClear();
   });
-
-  afterEach(vi.unstubAllGlobals);
 
   async function executeMessage(taskId: string, contextId: string, message: Message) {
     const executor = new DshAgentExecutor(bridge);
@@ -2299,12 +2300,11 @@ describe('A2aBridge + DshAgentExecutor', () => {
     it('degrades a failed download to a note instead of failing the turn', async () => {
       const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
       const store = fakeAttachments();
-      vi.stubGlobal(
-        'fetch',
-        vi.fn(async () => {
-          throw new TypeError('fetch failed');
-        }),
-      );
+      vi.mocked(lookup).mockRejectedValueOnce(new Error('DNS unavailable'));
+      onTestFinished(() => {
+        vi.mocked(lookup).mockReset();
+        spy.mockRestore();
+      });
       const message: Message = {
         ...userMessage('hi'),
         parts: [
@@ -2317,7 +2317,10 @@ describe('A2aBridge + DshAgentExecutor', () => {
       expect(agents.created[0].prompts[0]).toContain('not delivered');
       expect(statusUpdates(seen).at(-1)!.status?.state).toBe(TaskState.TASK_STATE_INPUT_REQUIRED);
       expect(spy.mock.calls.some(([p]) => String(p).includes('[dsh-a2a]'))).toBe(true);
-      spy.mockRestore();
+      expect(lookup).toHaveBeenCalledWith(
+        'cdn.example.com',
+        expect.objectContaining({ all: true }),
+      );
     });
 
     it('maps a data part onto JSON text instead of failing', async () => {
