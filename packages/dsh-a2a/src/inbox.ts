@@ -2738,7 +2738,7 @@ export class NativeInbox implements A2aInbox {
           canceledIds.add(task.task.id);
       }
     }
-    if (!claimedTasks.length && !discardedIds.size) return;
+
     if (discardedIds.size) {
       for (const [messageId, entry] of run.unconfirmedAdmissions) {
         if (discardedIds.has(entry.taskId)) run.unconfirmedAdmissions.delete(messageId);
@@ -2746,10 +2746,16 @@ export class NativeInbox implements A2aInbox {
     }
     const queuedIds = new Set<string>();
     for (const message of this.pending(run)) {
-      if (message.source.kind === 'a2a' && discardedIds.has(message.source.taskId)) {
-        if (canceledIds.has(message.source.taskId)) this.recordCanceledMessage(run, message.source);
-        run.entry.handle.agent.inbox.remove(message.id);
-        continue;
+      if (message.source.kind === 'a2a') {
+        // The driver may return a mixed claim after cancellation has already been persisted.
+        const id = message.source.taskId;
+        const canceled =
+          canceledIds.has(id) || run.history.retired.get(id) === TaskState.TASK_STATE_CANCELED;
+        if (canceled || discardedIds.has(id)) {
+          if (canceled) this.recordCanceledMessage(run, message.source);
+          run.entry.handle.agent.inbox.remove(message.id);
+          continue;
+        }
       }
       queuedIds.add(message.id);
     }
