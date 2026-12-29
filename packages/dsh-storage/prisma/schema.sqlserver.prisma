@@ -95,7 +95,7 @@ model DshSessionArchive {
   createdAt        DateTime @default(now()) @map("created_at") @db.DateTime2
   updatedAt        DateTime @default(now()) @updatedAt @map("updated_at") @db.DateTime2
 
-  @@unique([scope, sessionId], map: "uq_dsh_session_archive_scope_session")
-  @@index([sessionId], map: "idx_dsh_session_archive_session")
-  @@map("dsh_session_archives")
+  @@unique([scope, sessionId], map: "uq_ai_session_archive_scope_session")
+  @@index([sessionId], map: "idx_ai_session_archive_session")
+  @@map("ai_session_archives")
 }

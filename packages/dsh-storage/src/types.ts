@@ -105,7 +105,7 @@ export interface ArchivedAttachmentEntry {
   readonly mediaType?: string;
 }
 
-/** One row in the optional `dsh_session_archives` table. */
+/** One row in the optional `ai_session_archives` table. */
 export interface SessionArchiveRecord {
   readonly id: string;
   readonly scope: string;
@@ -128,7 +128,7 @@ export interface SessionArchiveRecord {
   readonly updatedAt: Date;
 }
 
-/** Input for conditional scalar-revision publication into `dsh_session_archives`. */
+/** Input for conditional scalar-revision publication into `ai_session_archives`. */
 export interface CommitArchiveInput {
   readonly scope: string;
   readonly sessionId: string;
@@ -166,9 +166,9 @@ export interface VerifiedToolResult {
 export interface PruneArchivedMessagesInput {
   readonly scope: string;
   readonly sessionId: string;
-  /** Must match the current committed revision in `dsh_session_archives` (CAS winner only). */
+  /** Must match the current committed revision in `ai_session_archives` (CAS winner only). */
   readonly expectedRevision: number;
-  /** Must match `dsh_session_archives.coveredSeq` (the backend enforces the committed boundary). */
+  /** Must match `ai_session_archives.coveredSeq` (the backend enforces the committed boundary). */
   readonly coveredSeq: number;
   /**
    * When set, active (`historyId == null`) non-checkpoint rows strictly below this compaction's
