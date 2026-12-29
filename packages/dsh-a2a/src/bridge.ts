@@ -125,6 +125,11 @@ export class A2aBridge {
   inbox?: NativeInbox;
   private readonly tasks = new Map<string, TaskEntry>(); // taskId → entry
   private readonly bySession = new Map<string, TaskEntry>(); // sessionId (== contextId) → entry
+  private shutdown?: Promise<void>;
+  private assertOpen(): void {
+    if (this.shutdown) throw new Error('A2A plugin is unloading.');
+  }
+
   private readonly clearing = new Set<string>();
   private readonly creating = new Map<string, Set<Promise<unknown>>>();
   private readonly admissions = new AdmissionGate();
@@ -215,6 +220,7 @@ export class A2aBridge {
     taskId: string,
     contextId: string,
   ): Promise<{ entry: TaskEntry; freshTask: boolean }> {
+    this.assertOpen();
     const admission = this.admissions.acquire(contextId);
     const creation = admission.ready.then(() => this.ensureTaskInner(taskId, contextId));
     let pending = this.creating.get(contextId);
@@ -237,6 +243,7 @@ export class A2aBridge {
     contextId: string,
     clearing = false,
   ): Promise<{ entry: TaskEntry; freshTask: boolean }> {
+    this.assertOpen();
     if (this.clearing.has(contextId) && !clearing) throw new Error('Context is being cleared.');
     const existing = this.tasks.get(taskId);
     if (existing) return { entry: existing, freshTask: false };
@@ -273,6 +280,10 @@ export class A2aBridge {
     const handle = borrowed
       ? { agent: borrowed, dispose: async () => {} }
       : await this.createAgent(sessionId);
+    if (this.shutdown) {
+      await handle.dispose();
+      throw new Error('A2A plugin is unloading.');
+    }
     const entry: TaskEntry = {
       taskId,
       sessionId,
@@ -379,6 +390,7 @@ export class A2aBridge {
 
   /** Reuse a still-bound inbox entry for the same scope, or bind a new one. */
   async ensureInboxContext(contextId: string, scope: string): Promise<TaskEntry> {
+    this.assertOpen();
     if (this.clearing.has(contextId)) throw new Error('Context is being cleared.');
     const existing = this.bySession.get(contextId);
     const entry =
@@ -536,6 +548,7 @@ export class A2aBridge {
 
   /** Include content preparation in the work a context clear must drain. */
   async trackExecution(contextId: string, run: () => Promise<void>): Promise<void> {
+    this.assertOpen();
     const execution = run();
     let pending = this.executing.get(contextId);
     if (!pending) {
@@ -573,6 +586,7 @@ export class A2aBridge {
         return;
       }
       await Promise.allSettled(previous);
+      this.assertOpen();
       if (this.clearing.has(entry.sessionId as string))
         throw new Error('Context is being cleared.');
       if (entry.terminalState) {
@@ -718,6 +732,7 @@ export class A2aBridge {
     contextId: string,
     clearStored: (liveIds: string[]) => Promise<string[]> = async (ids) => ids,
   ): Promise<string[]> {
+    this.assertOpen();
     if (this.clearing.has(contextId)) throw new Error('Context is already being cleared.');
     this.clearing.add(contextId);
     for (const [abort, pending] of this.preparing)
@@ -783,19 +798,27 @@ export class A2aBridge {
   }
 
   /** Dispose every owned agent (plugin unload / server shutdown). */
-  async dispose(): Promise<void> {
+  dispose(): Promise<void> {
+    return (this.shutdown ??= Promise.resolve().then(() => this.drain()));
+  }
+
+  private async drain(): Promise<void> {
     for (const abort of this.preparing.keys()) abort.abort();
     try {
       await this.inbox?.shutdown();
     } catch (error) {
       console.error('[dsh-a2a] native inbox shutdown failed:', error);
     }
+    await Promise.allSettled([...this.creating.values()].flatMap((pending) => [...pending]));
     const entries = [...this.tasks.values()];
     this.tasks.clear();
     this.bySession.clear();
     for (const entry of entries) {
       this.withdrawApprovals(entry);
       this.settleEntry(entry, 'Plugin unloaded.');
+    }
+    await Promise.allSettled([...this.executing.values()].flatMap((pending) => [...pending]));
+    for (const entry of entries) {
       try {
         await entry.handle.dispose();
       } catch (error) {

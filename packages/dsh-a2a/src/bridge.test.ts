@@ -1738,6 +1738,34 @@ describe('A2aBridge + DshAgentExecutor', () => {
     expect(agents.created).toHaveLength(2);
   });
 
+  it('releases an agent created during unload and refuses rebinding', async () => {
+    let creationStarted!: () => void;
+    let releaseCreation!: () => void;
+    const started = new Promise<void>((resolve) => {
+      creationStarted = resolve;
+    });
+    const creationGate = new Promise<void>((resolve) => {
+      releaseCreation = resolve;
+    });
+    ctx.provide('agentPresets', {
+      resolve: async () => {
+        creationStarted();
+        await creationGate;
+        return { id: 'code' };
+      },
+      mount: async () => {},
+    });
+    const creating = bridge.ensureTask('t1', 'ctx1');
+    await started;
+
+    const shutdown = bridge.dispose();
+
+    releaseCreation();
+    await expect(creating).rejects.toThrow(/unload/);
+    await shutdown;
+    await expect(bridge.ensureTask('t2', 'ctx1')).rejects.toThrow(/unload/);
+    expect(agents.created[0].handle.dispose).toHaveBeenCalledOnce();
+  });
   it('waits for an in-flight creation and blocks rebinding through stored cleanup', async () => {
     let creationStarted!: () => void;
     let releaseCreation!: () => void;

@@ -128,6 +128,36 @@ describe('dsh-storage dynamic database resolution', () => {
     vi.restoreAllMocks();
   });
 
+  it('isolates failed rollover metadata across database targets', async () => {
+    const a = createMockBackend('A'),
+      b = createMockBackend('B');
+    let targetId = 'A';
+    ctx.provide('dshStorageResolver', {
+      leaseBackend: async () => ({
+        backend: targetId === 'A' ? a : b,
+        targetId,
+        release: async () => {},
+      }),
+    });
+    apply(ctx, dynamicOnlyConfig);
+    const service = ctx.get('dshStorage')!,
+      session = { id: 's1' };
+    service.bindSession(session, 'tenant');
+    async function add(id: string) {
+      ctx.emit('session/event', session as any, userEvent(id, id) as any);
+      await ctx.parallel('session/flush', session as any);
+    }
+    await add('m1');
+    targetId = 'B';
+    b.archiveSession.mockRejectedValueOnce(new Error('archive failed'));
+    await expect(
+      service.archiveSession('s1', { scope: 'tenant', expectedTargetId: 'B' }),
+    ).rejects.toThrow('archive failed');
+    targetId = 'A';
+    await add('m2');
+    expect(a.sessions.get('s1')?.messageCount).toBe(2);
+    expect(a.sessions.get('s1')?.metadata?.['dsh-storage:archive-in-progress']).toBeUndefined();
+  });
   it('starts in dynamic mode without a static database URL and never instantiates DatabaseBackend', async () => {
     const backend = createMockBackend('tenant-a');
     const release = vi.fn(async () => {});
