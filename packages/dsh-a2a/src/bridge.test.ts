@@ -33,6 +33,7 @@ vi.mock('@deepseek-ai/dsh-agent', () => ({ installModelSelection: mocks.installM
 import type { A2aApprovalCodec } from './approval.js';
 import { A2aBridge, type TaskEntry } from './bridge.js';
 import { DshAgentExecutor } from './executor.js';
+import { NativeInbox } from './inbox.js';
 import { startA2aServer } from './server.js';
 import { MemoryTaskStore, SanitizedTaskStore } from './task-store.js';
 
@@ -1738,6 +1739,51 @@ describe('A2aBridge + DshAgentExecutor', () => {
     await execute('t2', 'ctx1');
     expect(agents.created).toHaveLength(2);
   });
+
+  it.each(['stat', 'resume'])(
+    'finishes accepted cold cleanup when unload interrupts %s',
+    async (phase) => {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let entered!: () => void;
+      const waiting = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const pause = async () => {
+        entered();
+        await gate;
+      };
+      new NativeInbox(ctx, bridge, new MemoryTaskStore());
+      onTestFinished(() => ctx.fiber.dispose());
+      ctx.provide('sessionPersistence', {
+        stat: async () => {
+          if (phase === 'stat') await pause();
+          return { id: 'ctx1' };
+        },
+      });
+      const clear = vi.fn();
+      agents.registry.resume = vi.fn(
+        async ({ resumeSessionId }: { resumeSessionId: SessionId }) => {
+          if (phase === 'resume') await pause();
+          const handle = await agents.registry.create({ sessionId: resumeSessionId });
+          Object.defineProperty(handle.agent, 'inbox', { value: { clear } });
+          return handle;
+        },
+      );
+      const stored = vi.fn(async () => ['saved']);
+      const clearing = bridge.clearContext('ctx1', stored);
+      await waiting;
+      const shutdown = bridge.dispose();
+      release();
+      await expect(clearing).resolves.toEqual(['saved']);
+      await shutdown;
+      expect(clear).toHaveBeenCalledOnce();
+      expect(agents.created[0].handle.dispose).toHaveBeenCalledOnce();
+      expect(stored).toHaveBeenCalledOnce();
+    },
+  );
 
   it('shares disposal with a concurrent context clear', async () => {
     const { entry } = await bridge.ensureTask('t1', 'ctx1');

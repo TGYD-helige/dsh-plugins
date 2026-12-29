@@ -241,10 +241,9 @@ export class A2aBridge {
   private async ensureTaskInner(
     taskId: string,
     contextId: string,
-    clearing = false,
   ): Promise<{ entry: TaskEntry; freshTask: boolean }> {
     this.assertOpen();
-    if (this.clearing.has(contextId) && !clearing) throw new Error('Context is being cleared.');
+    if (this.clearing.has(contextId)) throw new Error('Context is being cleared.');
     const existing = this.tasks.get(taskId);
     if (existing) return { entry: existing, freshTask: false };
 
@@ -276,10 +275,7 @@ export class A2aBridge {
     }
 
     const sessionId = SessionId(contextId);
-    const borrowed = this.inbox ? this.ctx.agents.get?.(sessionId) : undefined;
-    const handle = borrowed
-      ? { agent: borrowed, dispose: async () => {} }
-      : await this.createAgent(sessionId);
+    const { handle, borrowed } = await this.acquireAgent(sessionId);
     if (this.shutdown) {
       await handle.dispose();
       throw new Error('A2A plugin is unloading.');
@@ -288,7 +284,7 @@ export class A2aBridge {
       taskId,
       sessionId,
       handle,
-      borrowed: !!borrowed,
+      borrowed,
       translator: new SessionTranslator(taskId, contextId, this.options.agentOptions?.model),
       bus: null,
       turnActive: false,
@@ -305,7 +301,15 @@ export class A2aBridge {
     return { entry, freshTask: true };
   }
 
-  private async createAgent(sessionId: SessionId): Promise<AgentHandle> {
+  private async acquireAgent(sessionId: SessionId, persisted = false) {
+    const borrowed = this.inbox ? this.ctx.agents.get?.(sessionId) : undefined;
+    const handle = borrowed
+      ? { agent: borrowed, dispose: async () => {} }
+      : await this.createAgent(sessionId, persisted);
+    return { handle, borrowed: !!borrowed };
+  }
+
+  private async createAgent(sessionId: SessionId, knownPersisted: boolean): Promise<AgentHandle> {
     const selection = this.resolveSelection();
 
     // The web profile disables the host-plane tool plugins — agents get tools
@@ -340,7 +344,7 @@ export class A2aBridge {
     const persistence = this.ctx.get('sessionPersistence') as
       | { stat(id: SessionId): Promise<unknown> }
       | undefined;
-    const persisted = await persistence?.stat(sessionId);
+    const persisted = knownPersisted || (await persistence?.stat(sessionId));
     return persisted
       ? await this.ctx.agents.resume({
           resumeSessionId: sessionId,
@@ -752,8 +756,17 @@ export class A2aBridge {
         const persistence = this.ctx.get('sessionPersistence') as
           | { stat(id: SessionId): Promise<unknown> }
           | undefined;
-        if (await persistence?.stat(SessionId(contextId)))
-          await this.ensureTaskInner(randomUUID(), contextId, true);
+        const id = SessionId(contextId);
+        if (await persistence?.stat(id)) {
+          // An accepted clear owns this temporary handle through unload. Never publish a task binding.
+          const { handle } = await this.acquireAgent(id, true);
+          try {
+            handle.agent.inbox?.clear();
+            await handle.agent.whenIdle();
+          } finally {
+            await handle.dispose();
+          }
+        }
       }
       const entry = this.bySession.get(contextId);
       if (entry) {
