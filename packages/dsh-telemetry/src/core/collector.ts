@@ -1,45 +1,22 @@
-import { createHash } from 'node:crypto';
-import type { Context, Events } from '@deepseek-ai/cordis';
+import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-compaction';
-import type {
-  ContentBlock,
-  FinishReason,
-  GenerateOptions,
-  StreamChunk,
-  TokenUsage,
-} from '@deepseek-ai/dsh-llm';
 // Augmentation-only imports: pull the dsh packages' Events declarations into
 // the compilation (the listeners are contextually typed).
 import type {} from '@deepseek-ai/dsh-session';
 import type {} from '@deepseek-ai/dsh-subagent';
 import type {} from '@deepseek-ai/dsh-tools';
 import { isHookInvoked, isHookResult } from './hooks.js';
-import { displayBlocks } from './media.js';
-import { boundPayload, newPayloadBudget, type PayloadBudget, takePayloadText } from './payload.js';
+import { boundPayload, newPayloadBudget } from './payload.js';
 import type { InstrumentationReporter, ObservationLevel, TraceContext } from './types.js';
 
 export { appendHookEvent, type HookInvoked, type HookResult } from './hooks.js';
 
-/** Optional protocol telemetry; no dependency on the A2A plugin. */
-interface A2aInboxEvent {
-  phase: string;
-  contextId: string;
-  at: number;
-  pending: number;
-  target?: 'next-turn' | 'next-step';
-  input?: string;
-  position?: number;
-  agentStatus?: string;
-  taskId?: string;
-  taskIds?: string[];
-  messageId?: string;
-  referenceTaskIds?: string[];
-  nativeMessageId?: string;
-  queuedAt?: number;
-  selectedAt?: number;
-  turn?: number;
-  step?: number;
-}
+import type { A2aInboxEvent } from './inbox-event.js';
+import { trackInbox } from './inbox-tracker.js';
+import { trackModelCalls } from './llm-tracker.js';
+import { createMediaTracker, messageText } from './media-tracker.js';
+import { contentMessage, type LifecycleEnd } from './observation.js';
+import { trackTools } from './tool-tracker.js';
 
 declare module '@deepseek-ai/cordis' {
   interface Events {
@@ -61,7 +38,7 @@ export interface CollectorConfig {
 }
 
 /** Any observation handle the plugin tracks (v5: trace roots and spans are the same type). */
-type ObservationHandle = ReturnType<InstrumentationReporter['startSpan']>;
+export type ObservationHandle = ReturnType<InstrumentationReporter['startSpan']>;
 
 interface HookObservation {
   span: ObservationHandle;
@@ -75,7 +52,7 @@ interface HookObservation {
 }
 
 /** Per-session open turn trace. */
-interface SessionTrace {
+export interface SessionTrace {
   taskKey?: string;
   trace: NonNullable<ObservationHandle>;
   /** Whether the trace input was set — the turn's first `user/message` wins. */
@@ -84,21 +61,6 @@ interface SessionTrace {
   lastAssistantText?: string;
   hadErrors?: boolean;
   turn?: number;
-}
-
-interface InboxTaskTrace {
-  key: string;
-  contextId: string;
-  taskId: string;
-  trace: ObservationHandle;
-  hasInput: boolean;
-  messageIds: Set<string>;
-  nativeMessageIds: Set<string>;
-  selectedAt?: number;
-  waitMs?: number;
-  lastOutput?: string;
-  openTurns: number;
-  end?: { phase: string; at: number; output: unknown; level: ObservationLevel };
 }
 
 /**
@@ -116,232 +78,6 @@ interface ChildSession {
   started: boolean;
   /** Whether the span input was set — the child's first `user/message` wins. */
   hasInput: boolean;
-}
-
-/** Cancelled or declined tool calls (dsh-tools codes plus dsh-policy denials): WARNING, not a run error. */
-const DECLINED_TOOL_CODES = new Set([
-  'ABORTED',
-  'ABORTED_BEFORE_DISPATCH',
-  'APPROVAL_REJECTED',
-  'APPROVAL_CANCELLED',
-  'POLICY_DENIED',
-]);
-
-const messageOf = (error: unknown): string =>
-  error instanceof Error ? error.message : String(error);
-
-/**
- * Provider/tool error text can embed prompt fragments, paths, or credentials —
- * it crosses to Langfuse only when `captureContent` allows content. Structural
- * facts (levels, kinds, error codes) always do.
- */
-const contentMessage = (config: CollectorConfig, text: string): string | undefined =>
-  config.captureContent ? text : undefined;
-
-// dsh-llm ≤0.1.0 exported this shared predicate from './message'; 0.1.2
-// removed it without a replacement (0.1.3 keeps per-package private copies),
-// so the TTFT rule lives here: the first real token is a non-empty
-// text/reasoning delta or a tool-call delta with content — block boundaries,
-// usage frames and empty heartbeat deltas are not completions.
-const isTokenDelta = (chunk: StreamChunk): boolean =>
-  ((chunk.type === 'text-delta' || chunk.type === 'reasoning-delta') && chunk.text !== '') ||
-  (chunk.type === 'tool-call-delta' && (chunk.argumentsDelta !== '' || chunk.name !== undefined));
-
-/** Trace input/output text: the message's text blocks, joined. */
-function messageText(message: { content: readonly ContentBlock[] }): string | undefined {
-  const text = message.content.flatMap((block) => (block.type === 'text' ? [block.text] : []));
-  return text.length > 0 ? text.join('\n') : undefined;
-}
-
-/**
- * Langfuse model parameters: only the request fields actually set, coerced to
- * the v5 value type (`string | number` — the stop list serializes). Stop
- * sequences are arbitrary request strings — content, not metadata — so under
- * `captureContent: false` they collapse to a count.
- */
-function modelParametersOf(
-  options: GenerateOptions,
-  captureContent: boolean,
-): Record<string, string | number> | undefined {
-  const params = Object.fromEntries(
-    Object.entries({
-      temperature: options.temperature,
-      maxTokens: options.maxTokens,
-      stop: captureContent && options.stop ? JSON.stringify(options.stop) : undefined,
-      stopCount: captureContent ? undefined : options.stop?.length,
-      reasoningEffort: options.reasoningEffort,
-      // Narrowing predicate: drops the undefined-valued keys for the type
-      // checker too (dsh-llm ≥0.1.2 resolves its branded ids for real —
-      // dsh-brand became a runtime dependency — so the unfiltered union no
-      // longer collapses to any).
-    }).filter((entry): entry is [string, string | number] => entry[1] !== undefined),
-  );
-  return Object.keys(params).length > 0 ? params : undefined;
-}
-
-/**
- * The loop-built request as Langfuse input: every current/future option except
- * the non-JSON-safe AbortSignal when content capture is on, counts otherwise.
- */
-function requestBodyOf(options: GenerateOptions, captureContent: boolean): Record<string, unknown> {
-  if (!captureContent) {
-    return {
-      messageCount: options.messages.length,
-      hasSystem: options.system !== undefined,
-      toolCount: options.tools?.length,
-    };
-  }
-  const { signal: _, ...body } = options;
-  return body;
-}
-
-/** Keep only whole chunks that fit; stream accounting still processes every original chunk. */
-function capturePayloadChunk(
-  chunk: StreamChunk,
-  chunks: StreamChunk[],
-  budget: PayloadBudget,
-): void {
-  if (budget.remaining <= 0) {
-    budget.truncated = true;
-    return;
-  }
-  let serialized: string;
-  try {
-    serialized = JSON.stringify(chunk) ?? '';
-  } catch {
-    chunks.length = 0;
-    budget.truncated = true;
-    budget.remaining = 0;
-    return;
-  }
-  // Account for the final raw array too: [] around the first chunk and one
-  // comma per additional retained chunk, after redaction has changed lengths.
-  const bytes = Buffer.byteLength(serialized) + (chunks.length === 0 ? 2 : 1);
-  if (bytes > budget.remaining) {
-    // Partial groups are unsafe: a retained prefix may be a secret fragment.
-    chunks.length = 0;
-    budget.truncated = true;
-    budget.remaining = 0;
-    return;
-  }
-  chunks.push(chunk);
-  budget.remaining -= bytes;
-}
-
-/** Append only while the full assembled text fits; otherwise drop the whole channel. */
-function appendAssembledText(current: string, delta: string, budget: PayloadBudget): string {
-  const bytes = Buffer.byteLength(delta);
-  if (bytes > budget.remaining) {
-    budget.truncated = true;
-    budget.remaining = 0;
-    return '';
-  }
-  budget.remaining -= bytes;
-  return current + delta;
-}
-
-interface CapturedToolCall {
-  id: string;
-  type: 'function';
-  function: { name: string; arguments: string };
-}
-
-/** Charge the whole tool-call envelope, not only its argument text. */
-function captureToolCall(
-  call: CapturedToolCall,
-  calls: CapturedToolCall[],
-  budget: PayloadBudget,
-): void {
-  if (budget.remaining <= 0) {
-    budget.truncated = true;
-    return;
-  }
-  const envelope = {
-    ...call,
-    function: { ...call.function, arguments: '' },
-  };
-  const bytes = Buffer.byteLength(JSON.stringify(envelope));
-  if (bytes > budget.remaining) {
-    budget.truncated = true;
-    budget.remaining = 0;
-    return;
-  }
-  budget.remaining -= bytes;
-  calls.push({
-    ...call,
-    function: {
-      ...call.function,
-      arguments: takePayloadText(call.function.arguments, budget),
-    },
-  });
-}
-
-/** Generation names carry the reply's first non-empty line (capped) for list readability. */
-function enhanceWithFirstLine(base: string, text: string): string | undefined {
-  const firstLine = text
-    .split('\n')
-    .map((line) => line.trim())
-    .find((line) => line.length > 0);
-  if (!firstLine) return undefined;
-  return `${base} [${firstLine.length > 80 ? `${firstLine.slice(0, 79)}…` : firstLine}]`;
-}
-
-/** Tool argument keys worth surfacing in a span name, in priority order. */
-const ARG_SUMMARY_KEYS = [
-  'path',
-  'file_path',
-  'filePath',
-  'command',
-  'description',
-  'query',
-  'name',
-  'url',
-  'instruction',
-];
-
-/** A short argument summary for span names: the first matching key's first line, trimmed and capped. */
-function toolCallSummary(args: unknown): string | undefined {
-  if (args === null || typeof args !== 'object' || Array.isArray(args)) return undefined;
-  for (const key of ARG_SUMMARY_KEYS) {
-    const value = (args as Record<string, unknown>)[key];
-    if (typeof value !== 'string') continue;
-    const first = value.split('\n', 1)[0].trim();
-    if (first.length > 0) return first.slice(0, 80);
-  }
-  return undefined;
-}
-
-/** Redact each complete block before exporting fragments that could reconstruct a secret. */
-function redactChunks(chunks: StreamChunk[], reporter: InstrumentationReporter): StreamChunk[] {
-  const groups = new Map<string, { text: string; positions: number[] }>();
-  for (const [position, chunk] of chunks.entries()) {
-    if (
-      chunk.type !== 'text-delta' &&
-      chunk.type !== 'reasoning-delta' &&
-      chunk.type !== 'tool-call-delta'
-    )
-      continue;
-    const key = `${chunk.type}:${chunk.index}`;
-    const group = groups.get(key) ?? { text: '', positions: [] };
-    group.text += chunk.type === 'tool-call-delta' ? chunk.argumentsDelta : chunk.text;
-    group.positions.push(position);
-    groups.set(key, group);
-  }
-  const output = [...chunks];
-  for (const group of groups.values()) {
-    const masked = reporter.mask(group.text);
-    if (masked === group.text) continue;
-    // Sensitive content changes, but the record count/type/index remain.
-    for (const [index, position] of group.positions.entries()) {
-      const chunk = chunks[position];
-      const text = index === 0 ? masked : '';
-      if (chunk.type === 'text-delta' || chunk.type === 'reasoning-delta')
-        output[position] = { ...chunk, text };
-      else if (chunk.type === 'tool-call-delta')
-        output[position] = { ...chunk, argumentsDelta: text };
-    }
-  }
-  return output;
 }
 
 /** Validate and copy together: JSON.stringify silently rewrites non-JSON values. */
@@ -395,10 +131,7 @@ export function collect(
 ): Promise<void> {
   const diagnostic = contextEvent === 'langfuse/context' ? 'dsh-langfuse' : 'dsh-telemetry';
   const sessions = new Map<string, SessionTrace>();
-  const nativeInboxes = new Set<string>();
   const pendingTurns = new Map<string, { turn: number; startTime: Date; context?: TraceContext }>();
-  const inboxInputs = new Map<string, A2aInboxEvent[]>();
-  const inboxTasks = new Map<string, InboxTaskTrace>();
   const children = new Map<string, ChildSession>();
   const completedTurns = new Map<
     string,
@@ -418,13 +151,6 @@ export function collect(
     // Bound retained SDK handles across all sessions; older hooks use the standalone fallback.
     if (completedTurns.size > 128) completedTurns.delete(completedTurns.keys().next().value!);
   }
-  /** Per-session stack of currently open tool pipeline spans (for subagent parenting). */
-  const openToolSpans = new Map<string, ObservationHandle[]>();
-  const toolCalls = new Map<string, Map<string, { span: ObservationHandle; turn?: number }>>();
-  const toolResults = new WeakMap<
-    object,
-    (result: Parameters<Events['tools/result']>[1]) => void
-  >();
   const openHooks = new Map<string, Map<string, HookObservation>>();
   const compactions = new Map<
     string,
@@ -435,90 +161,17 @@ export function collect(
       finish: (update?: Parameters<InstrumentationReporter['endSpan']>[1], at?: Date) => void;
     }
   >();
-  type LifecycleEnd = 'session_disposed' | 'plugin_unloaded';
-  const openOperations = new Set<(reason?: LifecycleEnd) => void>();
   const operationSessions = new Map<(reason?: LifecycleEnd) => void, string | undefined>();
   const traceContexts = new Map<string, TraceContext>();
-  type Handle =
-    | NonNullable<ObservationHandle>
-    | NonNullable<ReturnType<InstrumentationReporter['startGeneration']>>;
-  const pendingMedia = new Map<Promise<void>, readonly string[]>();
-  const mediaFor = new WeakMap<Handle, { pending: Promise<void>; sessions: readonly string[] }>();
-  const mediaOptions = {
-    enabled: config.captureContent && !!config.captureMedia && config.mediaEnabled !== false,
-    maxBytes: config.maxMediaBytes ?? 5 * 1024 * 1024,
-    timeoutMs: config.mediaTimeoutMs ?? 5000,
-  };
 
-  function mediaSessions(sessionId: string | undefined): string[] {
-    const owners: string[] = [];
-    while (sessionId && !owners.includes(sessionId)) {
-      owners.push(sessionId);
-      sessionId = children.get(sessionId)?.parentSessionId;
-    }
-    return owners;
-  }
-
-  function trackMedia(task: Promise<void>, owners: readonly string[]): Promise<void> {
-    const pending = task.catch((error) => {
-      console.error(`[${diagnostic}] media finalization failed:`, error);
-    });
-    pendingMedia.set(pending, owners);
-    void pending.then(() => pendingMedia.delete(pending));
-    return pending;
-  }
-
-  function enrichInput(
-    handle: Handle | null,
-    input: Promise<unknown>,
-    sessionId: string | undefined,
-  ): void {
-    if (!handle) return;
-    const owners = mediaSessions(sessionId);
-    mediaFor.set(handle, {
-      pending: trackMedia(
-        input.then((value) => reporter.updateSpan(handle, { input: value })),
-        owners,
-      ),
-      sessions: owners,
-    });
-  }
-
-  function afterMedia(
-    handle: Handle | null,
-    close: (endedAt: Date) => void,
-    endedAt = new Date(),
-  ): void {
-    const task = handle ? mediaFor.get(handle) : undefined;
-    if (task)
-      trackMedia(
-        task.pending.then(() => close(endedAt)),
-        task.sessions,
-      );
-    else close(endedAt);
-  }
-
-  function setMessageInput(
-    handle: ObservationHandle,
-    content: readonly ContentBlock[],
-    sessionId: string,
-  ): void {
-    if (content.some((block) => block.type !== 'text')) {
-      enrichInput(handle, displayBlocks(content, ctx.get('attachments'), mediaOptions), sessionId);
-    } else reporter.updateSpan(handle, { input: messageText({ content }) });
-  }
-
-  async function drainMedia(sessionId?: string): Promise<void> {
-    for (;;) {
-      // Session-less observations have no narrower durability checkpoint.
-      const pending = [...pendingMedia]
-        .filter(([, owners]) => !sessionId || !owners.length || owners.includes(sessionId))
-        .map(([task]) => task);
-      if (!pending.length) return;
-      await Promise.all(pending);
-    }
-  }
-
+  const media = createMediaTracker(
+    ctx,
+    config,
+    reporter,
+    diagnostic,
+    (id) => children.get(id)?.parentSessionId,
+  );
+  const { mediaOptions, afterMedia, setMessageInput, drainMedia } = media;
   ctx.on(contextEvent, (sessionId, context) => {
     traceContexts.delete(sessionId);
     try {
@@ -551,108 +204,6 @@ export function collect(
         : undefined;
     if (sessionId && !pending) traceContexts.delete(sessionId);
     return reporter.openTrace({ name: config.traceName, sessionId, metadata, context, startTime });
-  }
-
-  const inboxKey = (contextId: string, taskId: string) => JSON.stringify([contextId, taskId]);
-
-  function taskTrace(event: A2aInboxEvent): InboxTaskTrace | undefined {
-    if (!event.taskId) return;
-    const key = inboxKey(event.contextId, event.taskId);
-    let task = inboxTasks.get(key);
-    if (!task) {
-      const context = traceContexts.get(event.contextId);
-      traceContexts.delete(event.contextId);
-      task = {
-        key,
-        contextId: event.contextId,
-        taskId: event.taskId,
-        trace: reporter.openTrace({
-          name: config.traceName === 'dsh-turn' ? 'a2a-task' : config.traceName,
-          sessionId: event.contextId,
-          metadata: { taskId: event.taskId, taskState: 'queued' },
-          traceId: createHash('sha256').update(key).digest('hex').slice(0, 32),
-          startTime: new Date(event.queuedAt ?? event.at),
-        }),
-        hasInput: false,
-        messageIds: new Set(),
-        nativeMessageIds: new Set(),
-        openTurns: 0,
-      };
-      if (context) reporter.updateContext(task.trace, context);
-      inboxTasks.set(key, task);
-    }
-    if (event.messageId) task.messageIds.add(event.messageId);
-    if (event.nativeMessageId) task.nativeMessageIds.add(event.nativeMessageId);
-    if (!task.hasInput && config.captureContent && event.input) {
-      reporter.updateSpan(task.trace, { input: event.input });
-      task.hasInput = true;
-    }
-    reporter.updateSpan(task.trace, {
-      metadata: {
-        referenceTaskIds: event.referenceTaskIds?.length ? event.referenceTaskIds : undefined,
-        a2aMessageIds: [...task.messageIds],
-        nativeMessageIds: [...task.nativeMessageIds],
-      },
-    });
-    return task;
-  }
-
-  function closeTask(task: InboxTaskTrace, endedAt = new Date()): void {
-    if (!task.end || task.openTurns) return;
-    const end = task.end;
-    if (inboxInputs.get(task.contextId)?.[0]?.taskId === task.taskId)
-      inboxInputs.delete(task.contextId);
-    if (inboxTasks.get(task.key) === task) inboxTasks.delete(task.key);
-    afterMedia(
-      task.trace,
-      (at) =>
-        reporter.endSpan(
-          task.trace,
-          {
-            output:
-              end.phase === 'completed' && config.captureContent && task.lastOutput !== undefined
-                ? task.lastOutput
-                : end.output,
-            level: end.level,
-            metadata: { taskState: end.phase },
-          },
-          at,
-        ),
-      new Date(Math.max(end.at, endedAt.getTime())),
-    );
-  }
-
-  function endTurn(
-    state: SessionTrace,
-    update: Parameters<InstrumentationReporter['endSpan']>[1] = {},
-    endedAt?: Date,
-  ): void {
-    const task = state.taskKey ? inboxTasks.get(state.taskKey) : undefined;
-    if (task && state.lastAssistantText !== undefined) task.lastOutput = state.lastAssistantText;
-    afterMedia(
-      state.trace,
-      (at) => {
-        reporter.endSpan(state.trace, update, at);
-        if (task) {
-          task.openTurns--;
-          closeTask(task, at);
-        }
-      },
-      endedAt,
-    );
-  }
-
-  function suspendTasks(contextId?: string): void {
-    for (const task of [...inboxTasks.values()]) {
-      if (contextId !== undefined && task.contextId !== contextId) continue;
-      task.end ??= {
-        phase: 'suspended',
-        at: Date.now(),
-        output: { state: 'suspended' },
-        level: 'DEFAULT',
-      };
-      closeTask(task);
-    }
   }
 
   function rootSessionId(sessionId: string | undefined): string | undefined {
@@ -696,26 +247,10 @@ export function collect(
     if (existing) return existing.trace;
     const pending = id ? pendingTurns.get(id) : undefined;
     const turn = pending?.turn;
-    if (id && nativeInboxes.has(id)) {
-      const selected = inboxInputs.get(id)?.[0];
-      const task = selected ? taskTrace(selected) : undefined;
-      if (!task || task.end) return null;
-      const context = traceContexts.get(id);
-      if (context) {
-        reporter.updateContext(task.trace, context);
-        traceContexts.delete(id);
-      }
-      const trace = reporter.startSpan(task.trace, {
-        name: 'agent:turn',
-        asType: 'agent',
-        metadata: { turn, taskId: task.taskId },
-        startTime: pending?.startTime,
-      });
-      pendingTurns.delete(id);
-      if (trace) {
-        task.openTurns++;
-        sessions.set(id, { trace, hasInput: turn === undefined, turn, taskKey: task.key });
-      }
+
+    if (id && inbox.has(id)) {
+      const trace = inbox.startTurn(id, turn, pending?.startTime);
+      if (trace) pendingTurns.delete(id);
       return trace;
     }
     const trace = openTrace(id, turn === undefined ? undefined : { turn }, pending?.startTime);
@@ -734,137 +269,17 @@ export function collect(
     return child?.span ?? traceFor(sessionId);
   }
 
-  ctx.on('a2a/inbox', (event) => {
-    try {
-      const id = event.contextId;
-      nativeInboxes.add(id);
-      if (event.phase === 'resolved') return;
-      const metadata = {
-        taskId: event.taskId,
-        taskIds: event.taskIds,
-        messageId: event.messageId,
-        nativeMessageId: event.nativeMessageId,
-        pending: event.pending,
-        target: event.target,
-        position: event.position,
-        agentStatus: event.agentStatus,
-        turn: event.turn,
-        step: event.step,
-      };
-      const input = config.captureContent ? event.input : undefined;
-      const waitMs =
-        event.queuedAt === undefined
-          ? undefined
-          : Math.max(0, (event.selectedAt ?? event.at) - event.queuedAt);
-      const output = {
-        state: event.phase,
-        target: event.target,
-        position: event.position,
-        pending: event.pending,
-        agentStatus: event.agentStatus,
-      };
-      if (event.phase === 'selected') {
-        const task = taskTrace(event);
-        if (task && task.selectedAt === undefined) {
-          task.selectedAt = event.selectedAt ?? event.at;
-          task.waitMs = waitMs;
-        }
-        if (task)
-          reporter.updateSpan(task.trace, {
-            metadata: { taskState: 'running', waitMs: task.waitMs },
-          });
-        const inputs = inboxInputs.get(id) ?? [];
-        if (!inputs.some((input) => input.nativeMessageId === event.nativeMessageId))
-          inputs.push(event);
-        inboxInputs.set(id, inputs);
-        return;
-      }
-      if (['prepared', 'prepare-failed', 'prepare-aborted'].includes(event.phase)) {
-        const parent = parentFor(id);
-        const inputs = inboxInputs.get(id) ?? [event];
-        const first = inputs[0];
-        const turnWaitMs =
-          first.queuedAt === undefined
-            ? undefined
-            : Math.max(0, (first.selectedAt ?? first.at) - first.queuedAt);
-        reporter.updateSpan(parent, {
-          input: sessions.get(id)?.hasInput ? undefined : input,
-          metadata: {
-            taskId: event.taskId,
-            waitMs: turnWaitMs,
-            a2aMessageIds: inputs.map((input) => input.messageId),
-            nativeMessageIds: inputs.map((input) => input.nativeMessageId),
-          },
-        });
-        const prepare = reporter.startSpan(parent, {
-          name: event.target === 'next-step' ? 'inbox:steering' : 'inbox:prepare',
-          input,
-          startTime: new Date(event.selectedAt ?? event.at),
-          metadata: {
-            ...metadata,
-            waitMs,
-            prepareMs:
-              event.selectedAt === undefined ? undefined : Math.max(0, event.at - event.selectedAt),
-          },
-        });
-        reporter.endSpan(
-          prepare,
-          {
-            output,
-            level:
-              event.phase === 'prepare-failed'
-                ? 'ERROR'
-                : event.phase === 'prepare-aborted'
-                  ? 'WARNING'
-                  : 'DEFAULT',
-          },
-          new Date(event.at),
-        );
-        return;
-      }
-      const tasks = event.taskId
-        ? [
-            ['completed', 'failed', 'canceled'].includes(event.phase)
-              ? inboxTasks.get(inboxKey(id, event.taskId))
-              : taskTrace(event),
-          ].filter((task): task is InboxTaskTrace => !!task)
-        : [...inboxTasks.values()].filter(
-            (task) =>
-              task.contextId === id &&
-              !task.end &&
-              (event.taskIds === undefined || event.taskIds.includes(task.taskId)),
-          );
-      for (const task of tasks) {
-        if (task.end) continue;
-        const details = { ...metadata, taskId: task.taskId };
-        const operation = reporter.startSpan(task.trace, {
-          name: `inbox:${event.phase}`,
-          input,
-          startTime: new Date(event.at),
-          metadata: details,
-        });
-        reporter.endSpan(operation, { output }, new Date(event.at));
-        const phase = event.phase === 'cleared' ? 'canceled' : event.phase;
-        if (['completed', 'failed', 'canceled'].includes(phase)) {
-          task.end = {
-            phase,
-            at: event.at,
-            output: { ...output, state: phase },
-            level: phase === 'failed' ? 'ERROR' : phase === 'canceled' ? 'WARNING' : 'DEFAULT',
-          };
-          closeTask(task, new Date(event.at));
-        }
-      }
-      if (event.phase === 'disposed') suspendTasks(id);
-      if (event.phase === 'disposed' || event.phase === 'cleared') {
-        nativeInboxes.delete(id);
-        inboxInputs.delete(id);
-      }
-    } catch (error) {
-      console.error(`[${diagnostic}] inbox reporting failed:`, error);
-    }
-  });
-
+  const inbox = trackInbox(
+    ctx,
+    config,
+    reporter,
+    diagnostic,
+    afterMedia,
+    traceContexts,
+    sessions,
+    parentFor,
+  );
+  const { endTurn, suspendTasks } = inbox;
   // ------------------------------------------------------------------
   // Subagent child sessions: session/created precedes both subagent/start
   // and the child's first generation, and the durable header already links
@@ -877,7 +292,7 @@ export function collect(
     // Parent under the enclosing delegation tool span only when it is unique;
     // concurrent tools have no reliable stack-top ordering, so use the known
     // parent subagent/root instead of attributing the child to an arbitrary tool.
-    const openTools = openToolSpans.get(parentSessionId) ?? [];
+    const openTools = tools.openSpans(parentSessionId) ?? [];
     const parentObservation =
       (openTools.length === 1 ? openTools[0] : undefined) ??
       children.get(parentSessionId)?.span ??
@@ -978,7 +393,7 @@ export function collect(
               metadata: { turn: data.turn, detachedHook: true },
             })
           : undefined;
-      const tool = data.callId ? toolCalls.get(sessionId)?.get(data.callId) : undefined;
+      const tool = data.callId ? tools.call(sessionId, data.callId) : undefined;
       const hookName = config.captureContent ? reporter.mask({ name: data.name }).name : undefined;
       const span = reporter.startSpan(
         completed?.parent ??
@@ -1076,7 +491,7 @@ export function collect(
       if (pending?.size === 0) openHooks.delete(sessionId);
       return;
     }
-    if (event.type === 'turn/end' || event.type === 'turn/start') toolCalls.delete(sessionId);
+    if (event.type === 'turn/end' || event.type === 'turn/start') tools.endTurn(sessionId);
     if (event.type === 'turn/end') closeHooks(sessionId, true);
     // The parent's catalog fact names a direct child; the name is how send_message addresses it.
     if (event.type === 'subagent/catalog') {
@@ -1136,7 +551,7 @@ export function collect(
           at = new Date(),
         ) => {
           compactions.delete(sessionId);
-          openOperations.delete(close);
+
           operationSessions.delete(close);
           reporter.endSpan(span, update, at);
           if (root && sessions.get(sessionId) === root) {
@@ -1145,7 +560,7 @@ export function collect(
           }
         };
         compactions.set(sessionId, { id: event.data.compactionId, span, startTime, finish });
-        openOperations.add(close);
+
         operationSessions.set(close, sessionId);
         break;
       }
@@ -1225,15 +640,15 @@ export function collect(
             level: 'WARNING',
             metadata: { terminatedBy: 'superseded' },
           });
-        inboxInputs.delete(sessionId);
+        inbox.clearInputs(sessionId);
         sessions.delete(sessionId);
         pendingTurns.set(sessionId, {
           turn: event.data.turn,
           startTime: new Date(event.time),
-          context: nativeInboxes.has(sessionId) ? undefined : traceContexts.get(sessionId),
+          context: inbox.has(sessionId) ? undefined : traceContexts.get(sessionId),
         });
         // Ordinary turns consume request context at start, even if they remain empty.
-        if (!nativeInboxes.has(sessionId)) traceContexts.delete(sessionId);
+        if (!inbox.has(sessionId)) traceContexts.delete(sessionId);
         break;
       }
       case 'user/message': {
@@ -1256,7 +671,7 @@ export function collect(
       case 'turn/end': {
         if (
           pendingTurns.has(sessionId) &&
-          (nativeInboxes.has(sessionId) || event.data.reason.kind !== 'completed')
+          (inbox.has(sessionId) || event.data.reason.kind !== 'completed')
         )
           traceFor(sessionId);
         pendingTurns.delete(sessionId);
@@ -1296,7 +711,7 @@ export function collect(
 
   ctx.on('session/disposed', (session) => {
     const sessionId: string = session.id;
-    for (const close of [...openOperations]) {
+    for (const close of [...operationSessions.keys()]) {
       if (operationSessions.get(close) === sessionId) close('session_disposed');
     }
     const child = children.get(sessionId);
@@ -1316,13 +731,11 @@ export function collect(
     sessions.delete(sessionId);
     traceContexts.delete(sessionId);
     pendingTurns.delete(sessionId);
-    nativeInboxes.delete(sessionId);
-    inboxInputs.delete(sessionId);
+    inbox.dispose(sessionId);
     for (const [key, completed] of completedTurns) {
       if (completed.sessionId === sessionId) completedTurns.delete(key);
     }
-    openToolSpans.delete(sessionId);
-    toolCalls.delete(sessionId);
+    tools.dispose(sessionId);
     // End an abandoned root (crash-orphaned turn or between-turns one-off
     // trace) — v5 spans only export on end, so dropping it open would lose
     // everything it recorded.
@@ -1340,432 +753,16 @@ export function collect(
     // trace). A crashed run leaves the span open — it never exports.
   });
 
-  // ------------------------------------------------------------------
-  // Generation per LLM call. The waterfall is SYNCHRONOUS (cordis returns
-  // the outermost listener's return value as the stream), so the listener
-  // must not be async — it returns an async-generator tee instead.
-  // ------------------------------------------------------------------
-  ctx.on('llm/stream', (options, next) => {
-    const parent =
-      (options.purpose === 'compaction' && options.sessionId
-        ? compactions.get(options.sessionId)?.span
-        : undefined) ?? parentFor(options.sessionId);
-    // A session-less call's trace root has no session lifecycle to close it
-    // (it is never cached in `sessions`), so it rides this call's: un-ended
-    // spans never export in v5 — end it when the call settles.
-    const oneOffRoot = options.sessionId ? null : parent;
-    const generationName = options.purpose ? `llm-call [${options.purpose}]` : 'llm-call';
-    const modelParameters = modelParametersOf(options, config.captureContent);
-    const maxPayloadBytes = config.maxPayloadBytes ?? 4 * 1024 * 1024;
-    const requestBudget = newPayloadBudget(maxPayloadBytes);
-    const rawBudget = newPayloadBudget(maxPayloadBytes);
-    const outputBudget = newPayloadBudget(maxPayloadBytes);
-    const requestBody = requestBodyOf(options, config.captureContent);
-    const input = boundPayload(requestBody, requestBudget, reporter);
-    const generation = reporter.startGeneration(parent, {
-      name: generationName,
-      model: options.model,
-      provider: options.provider,
-      input,
-      modelParameters,
-      metadata: {
-        purpose: options.purpose,
-        requestedModel: options.model,
-        requestedProvider: options.provider,
-      },
-    });
-    if (
-      generation &&
-      config.captureContent &&
-      options.messages.some((message) => message.content.some((block) => block.type === 'image'))
-    ) {
-      const budget = { remaining: mediaOptions.maxBytes };
-      enrichInput(
-        generation,
-        Promise.all(
-          options.messages.map(async (message) => ({
-            ...message,
-            content: await displayBlocks(
-              message.content,
-              ctx.get('attachments'),
-              mediaOptions,
-              options.signal,
-              budget,
-            ),
-          })),
-        ).then((messages) => {
-          const enrichmentBudget = newPayloadBudget(maxPayloadBytes);
-          const enriched = boundPayload({ ...requestBody, messages }, enrichmentBudget, reporter);
-          requestBudget.truncated ||= enrichmentBudget.truncated;
-          return enriched;
-        }),
-        options.sessionId,
-      );
-    }
-
-    // The rawest request a plugin can observe: the loop-built GenerateOptions
-    // verbatim, pre-adapter (the provider HTTP body is assembled inside the
-    // adapter — dsh exposes no seam for it). Nested under the generation,
-    // closed alongside it with the same outcome; its output is the collected
-    // chunk stream (the raw response at this seam).
-    const requestSpan = reporter.startSpan(generation, {
-      name: 'llm-request',
-      input,
-      metadata: { provider: options.provider },
-    });
-    const rawChunks: StreamChunk[] = [];
-    let chunkCount = 0;
-    let toolCallCount = 0;
-
-    let text = '';
-    let reasoning = '';
-    const toolCalls: Array<{
-      id: string;
-      type: 'function';
-      function: { name: string; arguments: string };
-    }> = [];
-    let usage: TokenUsage | undefined;
-    let finish: FinishReason | undefined;
-    let providerResponse: unknown;
-    let completionStartTime: Date | undefined;
-    let thrownMessage: string | undefined;
-    const outputBody = () =>
-      config.captureContent
-        ? toolCalls.length > 0 || reasoning
-          ? {
-              role: 'assistant',
-              ...(text ? { content: text } : {}),
-              ...(reasoning ? { thinking: [{ type: 'thinking', content: reasoning }] } : {}),
-              ...(toolCalls.length ? { tool_calls: toolCalls } : {}),
-            }
-          : text || undefined
-        : undefined;
-    let closed = false;
-    const closeCall = (terminatedBy?: LifecycleEnd) => {
-      if (closed) return;
-      closed = true;
-      const endedAt = new Date();
-      openOperations.delete(closeCall);
-      operationSessions.delete(closeCall);
-      const failure =
-        finish && (finish.kind === 'error' || finish.kind === 'aborted') ? finish : undefined;
-      // No terminal finish chunk (the consumer abandoned the stream or
-      // the adapter cut it short): the call's outcome is unknown — mark
-      // it instead of posing as a normal completion.
-      let level: ObservationLevel = 'DEFAULT';
-      let statusMessage: string | undefined;
-      if (thrownMessage !== undefined) {
-        level = 'ERROR';
-        statusMessage = contentMessage(config, thrownMessage);
-      } else if (failure) {
-        level = failure.kind === 'aborted' ? 'WARNING' : 'ERROR';
-        // `failure` is contractually required on error/aborted finishes,
-        // but a non-conformant adapter must never turn observability into
-        // a generator-level TypeError escaping into the agent loop.
-        statusMessage = contentMessage(config, failure.failure?.message ?? 'unknown failure');
-      } else if (!finish) {
-        level = 'WARNING';
-        statusMessage = 'stream closed before the terminal finish chunk';
-      }
-      // Redact complete grouped deltas before the final serialized bound;
-      // streaming capture has already bounded memory and dropped overflow whole.
-      const finalRawBudget = newPayloadBudget(maxPayloadBytes);
-      const rawOutput = boundPayload(
-        reporter.mask(redactChunks(rawChunks, reporter)),
-        finalRawBudget,
-      );
-      rawBudget.truncated ||= finalRawBudget.truncated;
-      reporter.endSpan(
-        requestSpan,
-        {
-          output: config.captureContent ? rawOutput : undefined,
-          level,
-          statusMessage,
-          metadata: {
-            chunkCount,
-            truncated: requestBudget.truncated || rawBudget.truncated || undefined,
-          },
-        },
-        endedAt,
-      );
-      if (level === 'ERROR') noteError(options.sessionId);
-      // A final independent safety bound covers the complete output envelope;
-      // an exhausted streaming budget must not erase an otherwise valid prefix.
-      const finalOutputBudget = newPayloadBudget(maxPayloadBytes);
-      const output = boundPayload(outputBody(), finalOutputBudget, reporter);
-      outputBudget.truncated ||= finalOutputBudget.truncated;
-      // Partial progress counts on every path: whatever streamed is kept.
-      afterMedia(
-        generation,
-        (endedAt) =>
-          reporter.endGeneration(
-            generation,
-            {
-              name: config.captureContent
-                ? enhanceWithFirstLine(generationName, reporter.mask(text))
-                : undefined,
-              output,
-              usage,
-              completionStartTime,
-              level,
-              statusMessage,
-              metadata: {
-                finishReason: finish?.kind,
-                providerResponse,
-                errorCode: failure?.failure?.code,
-                errorStatus: failure?.failure?.status,
-                providerRequestId: failure?.failure?.requestId,
-                providerRetryAfterMs: failure?.failure?.providerRetryAfterMs,
-                incomplete: finish ? undefined : true,
-                terminatedBy,
-                toolCallCount: toolCallCount > 0 ? toolCallCount : undefined,
-                truncated:
-                  requestBudget.truncated ||
-                  rawBudget.truncated ||
-                  outputBudget.truncated ||
-                  undefined,
-              },
-            },
-            endedAt,
-          ),
-        endedAt,
-      );
-      reporter.endSpan(oneOffRoot, {}, endedAt);
-    };
-    openOperations.add(closeCall);
-    operationSessions.set(closeCall, options.sessionId);
-    let stream: AsyncIterable<StreamChunk>;
-    try {
-      stream = next();
-    } catch (error) {
-      thrownMessage = messageOf(error);
-      closeCall();
-      throw error;
-    }
-
-    // Replay unchanged; unload can finish the observation before this iterator settles.
-    return (async function* () {
-      try {
-        for await (const chunk of stream) {
-          if (closed) {
-            yield chunk;
-            continue;
-          }
-          chunkCount += 1;
-          if (config.captureContent) capturePayloadChunk(chunk, rawChunks, rawBudget);
-          // TTFT is the first real token — block boundaries, usage frames and
-          // empty heartbeat deltas are not completions (the predicate above).
-          if (completionStartTime === undefined && isTokenDelta(chunk)) {
-            completionStartTime = new Date();
-          }
-          switch (chunk.type) {
-            case 'text-delta':
-              if (config.captureContent) text = appendAssembledText(text, chunk.text, outputBudget);
-              break;
-            case 'reasoning-delta':
-              if (config.captureContent)
-                reasoning = appendAssembledText(reasoning, chunk.text, outputBudget);
-              break;
-            case 'block-end':
-              if (chunk.block.type === 'tool-call') {
-                toolCallCount += 1;
-                if (config.captureContent) {
-                  if (outputBudget.remaining <= 0) {
-                    outputBudget.truncated = true;
-                    break;
-                  }
-                  const envelopeBytes = Buffer.byteLength(
-                    JSON.stringify({
-                      id: chunk.block.id,
-                      type: 'function',
-                      function: { name: chunk.block.name, arguments: '' },
-                    }),
-                  );
-                  if (envelopeBytes > outputBudget.remaining) {
-                    outputBudget.truncated = true;
-                    outputBudget.remaining = 0;
-                    break;
-                  }
-                  captureToolCall(
-                    {
-                      id: chunk.block.id,
-                      type: 'function',
-                      function: {
-                        name: chunk.block.name,
-                        arguments: reporter.mask(chunk.block.arguments),
-                      },
-                    },
-                    toolCalls,
-                    outputBudget,
-                  );
-                }
-              }
-              break;
-            case 'usage':
-              usage = chunk.usage;
-              break;
-            case 'finish':
-              finish = chunk.reason;
-              // Adapter-owned response facts stay opaque; never guess a served model from a route.
-              if (config.captureContent && chunk.replayState)
-                providerResponse = boundPayload(
-                  chunk.replayState.response,
-                  newPayloadBudget(maxPayloadBytes),
-                  reporter,
-                );
-              break;
-          }
-          yield chunk;
-        }
-      } catch (error) {
-        // The raw message stays local — redaction gates what crosses to
-        // Langfuse, and `undefined` (not an empty string) is the no-throw
-        // discriminator.
-        thrownMessage = messageOf(error);
-        throw error;
-      } finally {
-        closeCall();
-      }
-    })();
-  });
-
-  // ------------------------------------------------------------------
-  // Span per tool pipeline, including pre/post hooks and denied calls.
-  // Open spans are tracked per session
-  // so a subagent span opened mid-dispatch (foreground delegation) parents
-  // under the enclosing tool span.
-  // ------------------------------------------------------------------
-  ctx.on(
-    'tools/pre-execute',
-    (exec, next) => {
-      const sessionId = exec.agent?.id;
-      const parent = parentFor(sessionId);
-      // An agent-less dispatch's trace root has no session lifecycle to close
-      // it — it rides this dispatch's (same one-off rule as llm/stream).
-      const oneOffRoot = sessionId ? null : parent;
-      // Argument summaries are argument content — they ride captureContent.
-      const maxPayloadBytes = config.maxPayloadBytes ?? 4 * 1024 * 1024;
-      const inputBudget = newPayloadBudget(maxPayloadBytes);
-      const args = config.captureContent
-        ? boundPayload(exec.arguments, inputBudget, reporter)
-        : undefined;
-      const argSummary = config.captureContent ? toolCallSummary(args) : undefined;
-      const span = reporter.startSpan(parent, {
-        name: `tool:${exec.name}${argSummary ? ` [${argSummary}]` : ''}`,
-        asType: 'tool',
-        input: args,
-        metadata: { callId: exec.callId, toolName: exec.name },
-      });
-      if (sessionId && span) {
-        openToolSpans.set(sessionId, [...(openToolSpans.get(sessionId) ?? []), span]);
-        const calls = toolCalls.get(sessionId) ?? new Map();
-        calls.set(exec.callId, {
-          span,
-          turn: children.get(sessionId)?.turn ?? sessions.get(sessionId)?.turn,
-        });
-        toolCalls.set(sessionId, calls);
-      }
-      let closed = false;
-      const closeTool = (terminatedBy: LifecycleEnd = 'plugin_unloaded') =>
-        finishTool({
-          level: 'WARNING',
-          statusMessage:
-            terminatedBy === 'session_disposed'
-              ? 'session disposed during tool call'
-              : 'plugin unloaded during tool call',
-          metadata: { terminatedBy },
-        });
-      function finishTool(
-        update: NonNullable<Parameters<InstrumentationReporter['endSpan']>[1]>,
-        display?: Promise<unknown>,
-      ): void {
-        if (closed) return;
-        closed = true;
-        const endedAt = new Date();
-        openOperations.delete(closeTool);
-        operationSessions.delete(closeTool);
-        toolResults.delete(exec);
-        if (sessionId && toolCalls.get(sessionId)?.get(exec.callId)?.span === span) {
-          const calls = toolCalls.get(sessionId)!;
-          calls.delete(exec.callId);
-          if (!calls.size) toolCalls.delete(sessionId);
-        }
-        if (sessionId && span) {
-          const remaining = (openToolSpans.get(sessionId) ?? []).filter((s) => s !== span);
-          if (remaining.length) openToolSpans.set(sessionId, remaining);
-          else openToolSpans.delete(sessionId);
-        }
-        const end = (output = update.output) => {
-          const outputBudget = newPayloadBudget(maxPayloadBytes);
-          const bounded =
-            output === undefined ? undefined : boundPayload(output, outputBudget, reporter);
-          const statusBudget = newPayloadBudget(maxPayloadBytes);
-          const status =
-            update.statusMessage === undefined
-              ? undefined
-              : boundPayload(update.statusMessage, statusBudget, reporter);
-          reporter.endSpan(
-            span,
-            {
-              ...update,
-              output: bounded,
-              statusMessage: typeof status === 'string' ? status : undefined,
-              metadata: {
-                ...update.metadata,
-                truncated:
-                  inputBudget.truncated ||
-                  outputBudget.truncated ||
-                  statusBudget.truncated ||
-                  undefined,
-              },
-            },
-            endedAt,
-          );
-          reporter.endSpan(oneOffRoot, {}, endedAt);
-        };
-        if (display)
-          trackMedia(
-            display.then(end).catch((error) => {
-              console.error(`[${diagnostic}] media projection failed:`, error);
-              end();
-            }),
-            mediaSessions(sessionId),
-          );
-        else end();
-      }
-      openOperations.add(closeTool);
-      operationSessions.set(closeTool, sessionId);
-      toolResults.set(exec, (result) => {
-        if (closed) return;
-        const info = result.isError ? result.error.info : undefined;
-        const declined = info !== undefined && DECLINED_TOOL_CODES.has(info.code);
-        if (result.isError && !declined) noteError(sessionId);
-        const update = {
-          output: config.captureContent ? result.content : undefined,
-          level: (!result.isError ? 'DEFAULT' : declined ? 'WARNING' : 'ERROR') as ObservationLevel,
-          statusMessage: result.isError ? contentMessage(config, result.error.message) : undefined,
-          metadata: { errorCode: info?.code, errorName: info?.name },
-        };
-        if (
-          span &&
-          config.captureContent &&
-          result.content.some((block) => block.type === 'image')
-        ) {
-          finishTool(
-            update,
-            displayBlocks(result.content, ctx.get('attachments'), mediaOptions, exec.signal),
-          );
-        } else finishTool(update);
-      });
-      return next();
-    },
-    { prepend: true },
+  const operations = { operationSessions, media, parentFor, noteError };
+  trackModelCalls(ctx, config, reporter, operations, (id) => compactions.get(id)?.span);
+  const tools = trackTools(
+    ctx,
+    config,
+    reporter,
+    operations,
+    diagnostic,
+    (id) => children.get(id)?.turn ?? sessions.get(id)?.turn,
   );
-
-  ctx.on('tools/result', (exec, result) => {
-    toolResults.get(exec)?.(result);
-  });
-
   if (contextEvent === 'langfuse/context' || mediaOptions.enabled) {
     ctx.on('session/flush', async (session) => {
       await drainMedia(session.id);
@@ -1779,7 +776,7 @@ export function collect(
   ctx.effect(() => {
     return async () => {
       const endedAt = new Date();
-      for (const close of openOperations) close('plugin_unloaded');
+      for (const close of operationSessions.keys()) close('plugin_unloaded');
       for (const sessionId of openHooks.keys()) closeHooks(sessionId);
       await drainMedia();
       // End every tracked observation still open before shutting the exporter
@@ -1805,14 +802,11 @@ export function collect(
         );
       sessions.clear();
       pendingTurns.clear();
-      nativeInboxes.clear();
-      inboxInputs.clear();
-      inboxTasks.clear();
+      inbox.clear();
       completedTurns.clear();
       traceContexts.clear();
       children.clear();
-      openToolSpans.clear();
-      toolCalls.clear();
+      tools.clear();
       await reporter.shutdown();
     };
   });

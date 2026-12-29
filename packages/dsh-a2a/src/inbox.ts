@@ -19,6 +19,7 @@ import type { Session, SessionEvent } from '@deepseek-ai/dsh-session';
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence';
 import type { A2aBridge, TaskEntry } from './bridge.js';
 import { InboxChanges } from './inbox-changes.js';
+import type { A2aInboxEvent } from './inbox-event.js';
 import { InboxHistory } from './inbox-history.js';
 import type { A2aTurnContext } from './index.js';
 import type { A2aServer } from './server.js';
@@ -40,25 +41,7 @@ import { agentTextMessage, SessionTranslator, terminalStatusUpdate } from './tra
 export const INBOX_EXTENSION =
   'https://github.com/TGYD-helige/dsh-plugins/blob/main/packages/dsh-a2a/README.md';
 
-export interface A2aInboxEvent {
-  phase: string;
-  contextId: string;
-  at: number;
-  pending: number;
-  target?: 'next-turn' | 'next-step';
-  input?: string;
-  position?: number;
-  agentStatus?: string;
-  taskId?: string;
-  taskIds?: string[];
-  messageId?: string;
-  referenceTaskIds?: string[];
-  nativeMessageId?: string;
-  queuedAt?: number;
-  selectedAt?: number;
-  turn?: number;
-  step?: number;
-}
+export type { A2aInboxEvent } from './inbox-event.js';
 
 const RETAINED_INPUTS = `${INBOX_EXTENSION}#retained-inputs`;
 const LEGACY_RETAINED_INPUTS =
@@ -309,6 +292,7 @@ export class NativeInbox implements A2aInbox {
           if (!run || !task || run.scope !== taskScopeKey(context)) return;
           const state = snapshot.status?.state;
           void task.done.then(() => {
+            if (task.task.status?.state !== state) return;
             task.delivered = state;
             this.retire(run, task);
           });
@@ -1267,7 +1251,11 @@ export class NativeInbox implements A2aInbox {
     return creating.then(checkScope);
   }
 
-  private observe(phase: string, run: ContextRun, fields: Partial<A2aInboxEvent> = {}): void {
+  private observe(
+    phase: A2aInboxEvent['phase'],
+    run: ContextRun,
+    fields: Partial<A2aInboxEvent> = {},
+  ): void {
     try {
       const pending =
         this.stopping && this.retainPending
@@ -1301,7 +1289,7 @@ export class NativeInbox implements A2aInbox {
   }
 
   private observeInput(
-    phase: string,
+    phase: A2aInboxEvent['phase'],
     run: ContextRun,
     message: UserMessage,
     fields: Partial<A2aInboxEvent> = {},
@@ -1659,6 +1647,7 @@ export class NativeInbox implements A2aInbox {
     // after terminal persistence, local publication and all preadmitted sends.
     run.history.retired.set(task.task.id, task.delivered);
     run.tasks.delete(task.task.id);
+    if (run.goalOwner?.task === task) run.goalOwner = undefined;
   }
 
   private task(task: Task, bus: ExecutionEventBus, context: ServerCallContext): TaskRun {
