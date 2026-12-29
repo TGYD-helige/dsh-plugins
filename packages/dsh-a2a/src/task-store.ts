@@ -147,8 +147,11 @@ export interface ManagedTaskStore extends TaskStore {
   close?(): Promise<void>;
 }
 
+type TerminalListener = (task: Task, context: ServerCallContext) => void;
+
 /** Only the in-process store needs to distinguish live replies from committed prefixes. */
 export interface InboxTaskStore extends ManagedTaskStore {
+  onTerminalSaved?(listener: TerminalListener): () => void;
   checkpoint?(task: Task, context: ServerCallContext, prefixes?: ReplyPrefixes): Promise<void>;
 }
 
@@ -242,6 +245,13 @@ const TERMINAL_REOPEN_GUARD_MS = 24 * 60 * 60 * 1000;
 
 /** Saves task snapshots on state transitions while keeping active deltas in process. */
 export class SanitizedTaskStore implements InboxTaskStore {
+  private readonly terminalListeners = new Set<TerminalListener>();
+  onTerminalSaved(listener: TerminalListener) {
+    this.terminalListeners.add(listener);
+    return () => {
+      this.terminalListeners.delete(listener);
+    };
+  }
   private readonly lastState = new Map<string, TaskState>();
   private readonly writes = new Map<
     string,
@@ -415,6 +425,14 @@ export class SanitizedTaskStore implements InboxTaskStore {
     if (latest) this.writes.delete(task.id);
     if (terminalState !== undefined) this.rememberTerminal(task.id, terminalState);
     if (latest || terminalState !== undefined) this.liveHistory.delete(task.id);
+    if (terminalState !== undefined)
+      for (const listener of this.terminalListeners) {
+        try {
+          listener(snapshot, context);
+        } catch (error) {
+          console.error('[dsh-a2a] terminal task observer failed:', error);
+        }
+      }
   }
 
   async load(taskId: string, context: ServerCallContext): Promise<Task | undefined> {

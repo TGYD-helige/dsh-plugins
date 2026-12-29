@@ -19,6 +19,7 @@ import type { Session, SessionEvent } from '@deepseek-ai/dsh-session';
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence';
 import type { A2aBridge, TaskEntry } from './bridge.js';
 import { InboxChanges } from './inbox-changes.js';
+import { InboxHistory } from './inbox-history.js';
 import type { A2aTurnContext } from './index.js';
 import type { A2aServer } from './server.js';
 import { coalesceStreamUpdates, flushStreamUpdates } from './stream-update-coalescer.js';
@@ -211,6 +212,7 @@ interface TaskRun {
   done: Promise<void>;
   finish(): void;
   settled: boolean;
+  delivered?: TaskState;
   headers: Map<string, unknown>;
   selectedAt: Map<string, number>;
   deferredSelected: Map<string, { selectedAt: number; turn?: number }>;
@@ -252,7 +254,7 @@ interface ContextRun {
   discardInput?: boolean;
   /** Full admission commits, drained before shutdown disposal. */
   commits: Set<Promise<void>>;
-  // shortcut: settled handles live until context clear/unload; reclaim once task delivery exposes a drain acknowledgment.
+  history: InboxHistory;
   tasks: Map<string, TaskRun>;
   restoring: Map<string, Promise<TaskRun>>;
   active?: TaskRun;
@@ -298,6 +300,20 @@ export class NativeInbox implements A2aInbox {
       notifications,
     );
     bridge.inbox = this;
+    const onTerminalSaved = store.onTerminalSaved?.bind(store);
+    if (onTerminalSaved)
+      ctx.effect(() =>
+        onTerminalSaved((snapshot, context) => {
+          const run = this.contexts.get(snapshot.contextId);
+          const task = run?.tasks.get(snapshot.id);
+          if (!run || !task || run.scope !== taskScopeKey(context)) return;
+          const state = snapshot.status?.state;
+          void task.done.then(() => {
+            task.delivered = state;
+            this.retire(run, task);
+          });
+        }),
+      );
     this.persistence = ctx.get('sessionPersistence');
     if (retainPending)
       ctx.on('session/event', (session, event) => {
@@ -1172,6 +1188,7 @@ export class NativeInbox implements A2aInbox {
           entry,
           scope,
           paused: false,
+          history: new InboxHistory(),
           tasks: new Map(),
           restoring: new Map(),
           claimed: new Set(),
@@ -1216,6 +1233,7 @@ export class NativeInbox implements A2aInbox {
           const committed = snapshots.size
             ? this.committedInputs(run, new Set(snapshots.keys()), events)
             : new Map<string, Message[]>();
+          for (const event of events) run.history.record(event);
           run.canceledMessages = this.canceledMessageIds(events);
           for (const snapshot of snapshots.values()) {
             this.assertLiveEntry(run);
@@ -1489,6 +1507,7 @@ export class NativeInbox implements A2aInbox {
       return (
         run.canceledMessages.has(message.messageId) ||
         Boolean(owned?.discardInput) ||
+        (!!taskId && run.history.retired.get(taskId) === TaskState.TASK_STATE_CANCELED) ||
         owned?.task.status?.state === TaskState.TASK_STATE_CANCELED
       );
     };
@@ -1549,7 +1568,7 @@ export class NativeInbox implements A2aInbox {
     if (!owner) {
       const raced = run.inFlightAdmissions.get(message.messageId);
       if (raced) return awaitInFlight(raced);
-      if (yielded) owner = this.liveMessageOwner(run, message.messageId);
+      if (yielded) owner = this.localMessageOwner(run, message.messageId);
     }
     if (!resolvedFailed && isCanceledOwner(owner?.taskId))
       throw new RequestMalformedError('Message was canceled and cannot be retried.');
@@ -1597,7 +1616,7 @@ export class NativeInbox implements A2aInbox {
       );
   }
 
-  private liveMessageOwner(
+  private localMessageOwner(
     run: ContextRun,
     messageId: string,
   ): { taskId: string; message: Message } | undefined {
@@ -1605,39 +1624,41 @@ export class NativeInbox implements A2aInbox {
       const message = owned.task.history.find((item) => item.messageId === messageId);
       if (message) return { taskId: owned.task.id, message };
     }
-    return undefined;
+    // A local task can retire while the retry is awaiting an earlier store read.
+    const historical = run.history.owner(messageId);
+    return historical && run.history.retired.has(historical.taskId)
+      ? { taskId: historical.taskId, message: historical.message }
+      : undefined;
   }
 
   private messageOwner(
     run: ContextRun,
     messageId: string,
   ): { taskId: string; message: Message; fromSplice?: boolean } | undefined {
-    const live = this.liveMessageOwner(run, messageId);
+    const live = this.localMessageOwner(run, messageId);
     if (live) return live;
-    // Settled tasks are not resident after a restart; their input persists in the session.
     const encoded = JSON.stringify(messageId);
-    const matchSource = (source: UserMessage['source'] | undefined) => {
-      if (source?.kind !== 'a2a' || !source.message.includes(encoded)) return undefined;
-      const message = Message.fromJSON(JSON.parse(source.message));
-      return message.messageId === messageId ? { taskId: source.taskId, message } : undefined;
-    };
     for (const item of this.pending(run)) {
-      const matched = matchSource(item.source);
-      if (matched) return matched;
+      const source = item.source;
+      if (source.kind !== 'a2a' || !source.message.includes(encoded)) continue;
+      const message = Message.fromJSON(JSON.parse(source.message));
+      if (message.messageId === messageId) return { taskId: source.taskId, message };
     }
-    let splicedFallback: { taskId: string; message: Message; fromSplice: true } | undefined;
-    for (const event of run.entry.handle.agent.session.snapshotEvents()) {
-      if (event.type === 'user/message') {
-        const matched = matchSource(event.data.source);
-        if (matched) return matched;
-      } else if (event.type === 'agent/inbox/spliced') {
-        for (const inserted of event.data.inserted) {
-          const matched = matchSource(inserted.source);
-          if (matched) splicedFallback = { ...matched, fromSplice: true };
-        }
-      }
-    }
-    return splicedFallback;
+    return run.history.owner(messageId);
+  }
+
+  private retire(run: ContextRun, task: TaskRun) {
+    if (
+      !task.settled ||
+      !task.delivered ||
+      task.pendingRequests ||
+      run.tasks.get(task.task.id) !== task
+    )
+      return;
+    // Request handlers retain their own bus until completion. Only release our lookup
+    // after terminal persistence, local publication and all preadmitted sends.
+    run.history.retired.set(task.task.id, task.delivered);
+    run.tasks.delete(task.task.id);
   }
 
   private task(task: Task, bus: ExecutionEventBus, context: ServerCallContext): TaskRun {
@@ -1714,6 +1735,7 @@ export class NativeInbox implements A2aInbox {
     )
       return;
     const run = await this.context(snapshot.contextId, context);
+    if (run.history.retired.has(snapshot.id)) return;
     let task = run.tasks.get(snapshot.id);
     if (!task) task = await this.restoreTask(run, snapshot, context);
     task.pendingRequests++;
@@ -1742,6 +1764,7 @@ export class NativeInbox implements A2aInbox {
     const snapshot = await this.store.load(taskId, context);
     if (!snapshot || isTerminalTask(snapshot)) return;
     const run = await this.context(snapshot.contextId, context);
+    if (run.history.retired.has(taskId)) return;
     const task = run.tasks.get(taskId) ?? (await this.restoreTask(run, snapshot, context));
     if (task.settled) {
       await task.done;
@@ -1773,14 +1796,14 @@ export class NativeInbox implements A2aInbox {
       throw new Error('Message was canceled and cannot be retried.');
     if (target === 'next-step' && run.active !== task)
       throw new Error('Steering must address an active task.');
-    const duplicate = () => Boolean(this.liveMessageOwner(run, a2aMessage.messageId));
+    const duplicate = () => Boolean(this.localMessageOwner(run, a2aMessage.messageId));
     const existingInFlight = run.inFlightAdmissions.get(a2aMessage.messageId);
     const ownedReservation =
       existingInFlight?.attach && existingInFlight.context === context
         ? existingInFlight
         : undefined;
     const conflict =
-      this.liveMessageOwner(run, a2aMessage.messageId) ??
+      this.localMessageOwner(run, a2aMessage.messageId) ??
       (ownedReservation ? undefined : existingInFlight);
     if (conflict) {
       this.assertMatchingParts(conflict.message, a2aMessage);
@@ -1928,6 +1951,8 @@ export class NativeInbox implements A2aInbox {
         }
         // Enqueue without waking an idle driver before durability completes so
         // fast turn completion cannot mask a failing flush or precede submitted ACK.
+        // Even if send throws before its first splice, retries must still find the saved admission.
+        run.history.remember(message.source, false, a2aMessage.messageId);
         run.entry.handle.agent.send(message, target, false);
         // Explicit discard markers survive cancel/clear state resets. Disposal
         // and retain-pending shutdown deliberately leave them unset.
@@ -2397,6 +2422,7 @@ export class NativeInbox implements A2aInbox {
   onSessionEvent(session: Session, event: SessionEvent): boolean {
     const run = this.contexts.get(session.id);
     if (!run) return false;
+    run.history.record(event);
     if (event.type === 'turn/start') {
       run.claimed.clear();
       run.pendingWakeIds = undefined;
@@ -2521,7 +2547,11 @@ export class NativeInbox implements A2aInbox {
       [TaskState.TASK_STATE_FAILED, TaskState.TASK_STATE_CANCELED].includes(
         task.final.data.status!.state,
       );
-    if (task.settled || this.stopping) return;
+    if (task.settled) {
+      this.retire(run, task);
+      return;
+    }
+    if (this.stopping) return;
     if (terminal) {
       this.discard(
         run,

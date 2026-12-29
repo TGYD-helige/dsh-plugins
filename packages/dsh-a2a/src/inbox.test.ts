@@ -1800,6 +1800,55 @@ describe('native A2A inbox', () => {
       },
     });
 
+  it('retires execution only after a successful terminal write and keeps retry ownership', async () => {
+    const backend = new MemoryTaskStore();
+    const store = new SanitizedTaskStore(backend);
+    const f = harness([], store);
+    const request = f.send('one');
+    await request.execution;
+    const run = (
+      f.native as unknown as {
+        contexts: Map<string, { tasks: Map<string, unknown> }>;
+      }
+    ).contexts.get('context')!;
+    const call = new ServerCallContext();
+    const message = Message.fromJSON({
+      contextId: 'context',
+      messageId: 'one',
+      role: 'ROLE_USER',
+      parts: [{ text: 'one' }],
+    });
+    expect(run.tasks.has('task-one')).toBe(true);
+    const stale = await store.load('task-one', call);
+    vi.spyOn(backend, 'save').mockRejectedValueOnce(new Error('write failed'));
+    await expect(f.native.beforeTask('task-one', call)).rejects.toThrow('write failed');
+    expect(run.tasks.has('task-one')).toBe(true);
+    expect(await f.native.retriedTask(message, call)).toBe('task-one');
+    await f.native.beforeTask('task-one', call);
+    expect(run.tasks.has('task-one')).toBe(false);
+    vi.spyOn(store, 'load').mockResolvedValueOnce(stale);
+    await f.native.beforeTask('task-one', call);
+    expect(run.tasks.has('task-one')).toBe(false);
+    expect(await f.native.retriedTask(message, call)).toBe('task-one');
+    await expect(f.native.retriedTask({ ...message, parts: [] }, call)).rejects.toThrow(
+      'different message',
+    );
+    expect(f.consumed).toHaveLength(1);
+  });
+
+  it('keeps retries on the saved failed task if native enqueue threw before a splice', async () => {
+    const f = harness([], new SanitizedTaskStore(new MemoryTaskStore()));
+    const { port } = await f.start();
+    vi.mocked(f.agent.send).mockImplementationOnce(() => {
+      throw new Error('enqueue failed');
+    });
+    const first = await parkedSend(port, 1, 'enqueue-failed', 'input');
+    expect(first.result.task.status.state).toBe('TASK_STATE_FAILED');
+    const retry = await parkedSend(port, 2, 'enqueue-failed', 'input');
+    expect(retry.result.task.id).toBe(first.result.task.id);
+    expect(f.agent.send).toHaveBeenCalledOnce();
+  });
+
   const flushMicrotasks = async () => {
     for (let i = 0; i < 6; i++) await Promise.resolve();
   };
