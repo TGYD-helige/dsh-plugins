@@ -27,6 +27,7 @@ import {
 } from '@a2a-js/sdk';
 import { resolveUserScope, type ServerCallContext, type TaskStore } from '@a2a-js/sdk/server';
 import { abortable } from './content.js';
+import { textOf, withText } from './stream-replay.js';
 
 function inboxMetadata(message: Message): Record<string, unknown> {
   const value = message.metadata?.dshAgent;
@@ -337,48 +338,43 @@ export class SanitizedTaskStore implements InboxTaskStore {
     const guard = this.terminalStates.get(task.id);
     if (guard && guard.expiresAt <= Date.now()) this.terminalStates.delete(task.id);
     else if (guard && state !== guard.state) return;
-    // shortcut: WORKING deltas clone and concatenate per event; use chunk accumulators if long streams make this hot path measurable.
-    const history = structuredClone(task.history ?? []);
+    const previousHistory = this.liveHistory.get(task.id);
+    const scope = scopeOf(context);
+    const previous = previousHistory?.scope === scope ? previousHistory : undefined;
     const current = task.status?.message;
+    const working = state === TaskState.TASK_STATE_WORKING;
+    const delta = working && current?.role === Role.ROLE_AGENT ? textOf(current) : undefined;
+    const source = task.history ?? [];
+    // Avoid cloning the growing reply string only to overwrite it with the new prefix.
+    const index =
+      delta !== undefined && previous
+        ? source.findIndex((m) => m.messageId === current?.messageId)
+        : -1;
+    const prefix =
+      index >= 0
+        ? textOf(previous?.history.find((m) => m.messageId === current?.messageId))
+        : undefined;
+    let history: Message[];
+    if (prefix !== undefined && delta !== undefined) {
+      const draft = source.slice();
+      draft[index] = withText(source[index], '');
+      history = structuredClone(draft);
+      history[index] = withText(history[index], prefix + delta);
+    } else history = structuredClone(source);
     if (current?.role === Role.ROLE_USER) commitInboxInput(history, current);
-    const discarded =
-      state === TaskState.TASK_STATE_WORKING && current && discardAttempt(history, current);
-    if (!discarded && state === TaskState.TASK_STATE_WORKING && current?.role === Role.ROLE_AGENT) {
-      const previous = this.liveHistory
-        .get(task.id)
-        ?.history.find((message) => message.messageId === current.messageId);
-      const index = history.findIndex((message) => message.messageId === current.messageId);
-      const before = previous?.parts[0]?.content;
-      const delta = current.parts[0]?.content;
-      if (index >= 0 && before?.$case === 'text' && delta?.$case === 'text') {
-        history[index] = {
-          ...history[index],
-          parts: [
-            {
-              ...history[index].parts[0],
-              content: { $case: 'text', value: before.value + delta.value },
-            },
-          ],
-        };
-      }
-    }
+    const discarded = working && current && discardAttempt(history, current);
     if (
       (state === TaskState.TASK_STATE_INPUT_REQUIRED || state === TaskState.TASK_STATE_COMPLETED) &&
       current
     ) {
       commitReply(history, structuredClone(current));
     }
-    const previousHistory = this.liveHistory.get(task.id);
-    const scope = scopeOf(context);
-    const live = {
-      scope,
-      history,
-      committed: previousHistory?.scope === scope ? previousHistory.committed : undefined,
-    };
+    const live = { scope, history, committed: previous?.committed };
     const terminalState = isTerminalTask(task) ? state : undefined;
     // A failed terminal retry must never restore another uncommitted snapshot.
     if (terminalState === undefined) this.liveHistory.set(task.id, live);
-    const unchanged = !checkpoint && state !== undefined && this.lastState.get(task.id) === state;
+    const unchanged =
+      !!previous && !checkpoint && state !== undefined && this.lastState.get(task.id) === state;
     if (unchanged && !discarded) return;
     let snapshot = { ...task, history };
     if (!unchanged) snapshot = sanitizeTask(snapshot, checkpoint?.prefixes);
@@ -438,18 +434,16 @@ export class SanitizedTaskStore implements InboxTaskStore {
   async load(taskId: string, context: ServerCallContext): Promise<Task | undefined> {
     const live = this.liveHistory.get(taskId);
     if (live?.scope !== scopeOf(context)) return this.inner.load(taskId, context);
-    const task = live.committed
-      ? structuredClone(live.committed)
-      : await this.inner.load(taskId, context);
+    const task = live.committed ?? (await this.inner.load(taskId, context));
     if (!task) return task;
-    const history = structuredClone(live.history);
+    const history = live.history;
     const current = task.status?.message;
     const message = current && history.find((entry) => entry.messageId === current.messageId);
-    return {
+    return structuredClone({
       ...task,
       history,
       status: message && task.status ? { ...task.status, message } : task.status,
-    };
+    });
   }
 
   list(params: ListTasksRequest, context: ServerCallContext): Promise<ListTasksResponse> {
