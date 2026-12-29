@@ -357,7 +357,7 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
   });
 
   // Initialize object-storage archival components ONLY when archive.enabled is true.
-  // When archival is off, no S3 client or SDK is loaded and dsh_session_archives is untouched.
+  // When archival is off, no S3 client or SDK is loaded and ai_session_archives is untouched.
   let destinationRouter: ArchiveDestinationRouter | undefined;
   let attachmentSync: AttachmentSyncManager | undefined;
   let archiveWorker: SessionArchiveWorker | undefined;

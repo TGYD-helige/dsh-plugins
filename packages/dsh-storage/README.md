@@ -169,14 +169,16 @@ On a freshly initialized backend returned by `createDatabaseBackend`, run `await
 
 ## Verified whole-file archival (optional)
 
-Deployments that want whole-file native session backup and cold restoration can enable `archive` alongside SQL mirroring. Archival is disabled by default: existing SQL-only deployments require neither `@aws-sdk/client-s3` nor the optional `dsh_session_archives` table.
+Deployments that want whole-file native session backup and cold restoration can enable `archive` alongside SQL mirroring. Archival is disabled by default: existing SQL-only deployments require neither `@aws-sdk/client-s3` nor the optional `ai_session_archives` table.
 
 - **Unified whole-file transport**: uses `putObject`, `getObject` (never byte ranges), and `headObject`. Either configure the built-in S3-compatible provider (`@aws-sdk/client-s3` is an optional peer imported dynamically only when initialized) or inject a host transport via `ctx.provide('dshArchiveTransport', transport)` / scoped `ctx.provide('dshArchiveResolver', resolver)`.
-- **Verified publication**: flushes native persistence, migrates `migration-required` logs via native exclusive write open, verifies file stability and referenced native attachments (`AttachmentStore`, extracted from `user/message`, `assistant/message`, `tool/result`, and queued `agent/inbox/spliced` events), uploads to a unique candidate key, and commits atomically via scalar `revision` CAS in `dsh_session_archives`.
+- **Verified publication**: flushes native persistence, migrates `migration-required` logs via native exclusive write open, verifies file stability and referenced native attachments (`AttachmentStore`, extracted from `user/message`, `assistant/message`, `tool/result`, and queued `agent/inbox/spliced` events), uploads to a unique candidate key, and commits atomically via scalar `revision` CAS in `ai_session_archives`.
 - **Cold preparation & attachments**: call `prepareSession(sessionId, options)` before opening a writer (reuses valid local hits with zero downloads; restores committed archives atomically and re-verifies via DSH reopen; allows initial SQL reconstruction only when confirmed never archived and verified complete). Call `ensureLocalAttachment(sessionId, ref, options)` to verify authorization and restore missing native attachments on demand.
 - **Retention**: SQL row pruning (`archive.retention.pruneArchivedMessages`) defaults to `false` and is rejected when `archive.enabled` is `false`. When explicitly enabled, only the scalar-revision CAS winner may prune covered rows in bounded batches after verifying object checksums, referenced attachments, and (for pre-compaction active rows) SQL persistence of the `utility_compressor` checkpoint. Latest effective context, newer writes, unverified rows without `metadata.seq`, child sessions, child catalogs, and lifetime rollup counts/timestamps are preserved. Cleanup progress is tracked via `cleanupWatermark` so interrupted pruning resumes safely without re-uploading. In dynamic `dshStorageResolver` mode with pruning enabled, leases must supply a stable `targetId` for cross-lease rollover syncs and retries; when `targetId` is omitted, rollover backup fails closed and surfaces the missing identity on `drainArchive()`.
 
 ### Case-sensitive whole-file archive keys
+
+If you already use the previous archive table, stop archive writers and rename the table and its indexes to match the new Prisma schema before upgrading. Preserve the existing rows. Do not use `prisma db push` to perform the rename.
 
 For new and existing MySQL or SQL Server installations, run the matching script after `prisma db push` before enabling whole-file backup. Repeat this step if a migration recreates the manifest columns. Prisma schemas do not specify their collation. With a case-insensitive key, the backend rejects a colliding publish to protect the existing manifest.
 
@@ -185,7 +187,7 @@ For new and existing MySQL or SQL Server installations, run the matching script 
 
 MySQL and SQL Server can ignore trailing ASCII spaces when comparing these keys. Before upgrading, check existing scopes and session IDs for that suffix. Resolve any affected identities in the host and migrate their manifests and object references together before resuming. The backend rejects trailing spaces on either component before upload and on direct manifest writes. It never trims opaque IDs.
 
-Schedule the upgrade while archive writers are stopped. The scripts rebuild indexes on `dsh_session_archives` and preserve existing rows, revisions, and object keys. Verify that both `scope` and `session_id` use the selected binary collation before resuming. SQLite, PostgreSQL, and SQL-only mirrors need no extra step.
+Schedule the upgrade while archive writers are stopped. The scripts rebuild indexes on `ai_session_archives` and preserve existing rows, revisions, and object keys. Verify that both `scope` and `session_id` use the selected binary collation before resuming. SQLite, PostgreSQL, and SQL-only mirrors need no extra step.
 
 ## Archive a session
 

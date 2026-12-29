@@ -2,7 +2,7 @@
  * Focused E2E scenarios for @amaster.ai/dsh-storage:
  *   1. PR 1 dynamic database routing: 3 distinct sessions routed via one
  *      `dshStorageResolver` to real SQLite, MySQL, and PostgreSQL databases.
- *   2. `archive.enabled: false` (no `dsh_session_archives` table, zero S3 writes)
+ *   2. `archive.enabled: false` (no `ai_session_archives` table, zero S3 writes)
  *      vs `archive.enabled: true` (manifest commit + RustFS object verification).
  *   3. Before vs after compaction (`compaction/end`) state transitions across SQL
  *      and S3 archive (PostgreSQL + RustFS), with pruning off -> on + cold restore.
@@ -314,13 +314,13 @@ async function verifyArchiveToggle(
   mods,
   { workDir, sqliteUrl, sqliteBackend, observer, s3, s3Bucket, s3Config },
 ) {
-  // 2a. archive.enabled: false with dsh_session_archives dropped AND real S3 config supplied
-  //     (must not touch dsh_session_archives and must upload zero objects to the bucket).
+  // 2a. archive.enabled: false with ai_session_archives dropped AND real S3 config supplied
+  //     (must not touch ai_session_archives and must upload zero objects to the bucket).
   const archiveOffDbPath = join(workDir, 'archive-off.db');
   const archiveOffUrl = `file:${archiveOffDbPath}`;
   pushSchema('sqlite', archiveOffUrl);
   const rawOffDb = new DatabaseSync(archiveOffDbPath);
-  rawOffDb.exec('DROP TABLE dsh_session_archives');
+  rawOffDb.exec('DROP TABLE ai_session_archives');
   rawOffDb.close();
 
   const offRoot = join(workDir, 'archive-off-sessions');
