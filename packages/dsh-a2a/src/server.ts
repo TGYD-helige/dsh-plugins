@@ -59,6 +59,7 @@ import {
   subscriptionBus,
   withStreamConnection,
 } from './stream-connection.js';
+import { StreamReplay } from './stream-replay.js';
 import { discardAttempt, retryCorrection } from './task-store.js';
 
 const isWorking = (state?: TaskState) =>
@@ -222,7 +223,7 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
   type TaskBusRecord = {
     broadcast: DefaultExecutionEventBus;
     requests: Set<DefaultExecutionEventBus>;
-    replay: AgentExecutionEvent[];
+    replay: StreamReplay;
     corrections?: {
       message: Message;
       events: AgentExecutionEvent[];
@@ -256,7 +257,7 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
     };
     for (const correction of record.corrections ?? []) correction.finish?.();
     record.corrections = undefined;
-    record.replay = [];
+    record.replay.clear();
     record.broadcast.finished();
     if (record.cleanupPending) finalizeTaskCleanup(taskId, record);
   };
@@ -279,58 +280,13 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
         const created = {
           broadcast,
           requests: new Set<DefaultExecutionEventBus>(),
-          replay: [] as AgentExecutionEvent[],
+          replay: new StreamReplay(),
         };
         task = created;
         taskBuses.set(taskId, created);
         broadcast.on('event', (event) => {
-          if (event.kind === 'task') {
-            created.replay = [event];
-          } else if (event.kind === 'statusUpdate') {
-            const previous = created.replay.at(-1);
-            const priorMessage = previous?.kind === 'statusUpdate' && previous.data.status?.message;
-            const message = event.data.status?.message;
-            const before = priorMessage ? priorMessage.parts[0]?.content : undefined;
-            const delta = message?.parts[0]?.content;
-            if (
-              previous?.kind === 'statusUpdate' &&
-              previous.data.status?.state === TaskState.TASK_STATE_WORKING &&
-              event.data.status?.state === TaskState.TASK_STATE_WORKING &&
-              priorMessage &&
-              message &&
-              priorMessage.messageId === message.messageId &&
-              before?.$case === 'text' &&
-              delta?.$case === 'text'
-            ) {
-              // shortcut: replay compaction joins text per delta; use chunks if long streams make this measurable.
-              created.replay[created.replay.length - 1] = {
-                ...event,
-                data: {
-                  ...event.data,
-                  status: {
-                    ...event.data.status,
-                    message: {
-                      ...message,
-                      parts: [
-                        {
-                          ...message.parts[0],
-                          content: { $case: 'text', value: before.value + delta.value },
-                        },
-                      ],
-                    },
-                  },
-                },
-              };
-            } else created.replay.push(event);
-          } else created.replay.push(event);
+          created.replay.push(event);
           const state = event.kind === 'statusUpdate' ? event.data.status?.state : undefined;
-          // Keep the settling event until the persisted snapshot catches up.
-          if (
-            state !== undefined &&
-            state !== TaskState.TASK_STATE_WORKING &&
-            state !== TaskState.TASK_STATE_SUBMITTED
-          )
-            created.replay = [event];
           if (
             state !== undefined &&
             [
@@ -577,7 +533,7 @@ export async function startA2aServer(options: A2aServerOptions): Promise<A2aServ
       }
       const stream = observeTask(super.resubscribe(...args));
       try {
-        const replay = task.replay.slice();
+        const replay = task.replay.snapshot();
         const last = replay.at(-1);
         const settledAtAttach =
           replay.length === 1 &&

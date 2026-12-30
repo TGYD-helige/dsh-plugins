@@ -1,3 +1,4 @@
+import { lookup } from 'node:dns/promises';
 import { mkdtemp, readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -19,7 +20,9 @@ import type {
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment';
 import type { Session, SessionEvent, SessionId, TurnEndReason } from '@deepseek-ai/dsh-session';
 import type { ToolDispatchExecution } from '@deepseek-ai/dsh-tools';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+
+vi.mock('node:dns/promises', { spy: true });
 
 // The real dsh-agent root module imports workspace-internal packages
 // (dsh-scope) absent from this dev install — the bridge needs only
@@ -30,6 +33,7 @@ vi.mock('@deepseek-ai/dsh-agent', () => ({ installModelSelection: mocks.installM
 import type { A2aApprovalCodec } from './approval.js';
 import { A2aBridge, type TaskEntry } from './bridge.js';
 import { DshAgentExecutor } from './executor.js';
+import { NativeInbox } from './inbox.js';
 import { startA2aServer } from './server.js';
 import { MemoryTaskStore, SanitizedTaskStore } from './task-store.js';
 
@@ -426,8 +430,6 @@ describe('A2aBridge + DshAgentExecutor', () => {
     bridge = new A2aBridge(ctx, { cwd: '/tmp', agentOptions: { model: 'm' } });
     mocks.installModelSelection.mockClear();
   });
-
-  afterEach(vi.unstubAllGlobals);
 
   async function executeMessage(taskId: string, contextId: string, message: Message) {
     const executor = new DshAgentExecutor(bridge);
@@ -1738,6 +1740,102 @@ describe('A2aBridge + DshAgentExecutor', () => {
     expect(agents.created).toHaveLength(2);
   });
 
+  it.each(['stat', 'resume'])(
+    'finishes accepted cold cleanup when unload interrupts %s',
+    async (phase) => {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let entered!: () => void;
+      const waiting = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const pause = async () => {
+        entered();
+        await gate;
+      };
+      new NativeInbox(ctx, bridge, new MemoryTaskStore());
+      onTestFinished(() => ctx.fiber.dispose());
+      ctx.provide('sessionPersistence', {
+        stat: async () => {
+          if (phase === 'stat') await pause();
+          return { id: 'ctx1' };
+        },
+      });
+      const clear = vi.fn();
+      agents.registry.resume = vi.fn(
+        async ({ resumeSessionId }: { resumeSessionId: SessionId }) => {
+          if (phase === 'resume') await pause();
+          const handle = await agents.registry.create({ sessionId: resumeSessionId });
+          Object.defineProperty(handle.agent, 'inbox', { value: { clear } });
+          return handle;
+        },
+      );
+      const stored = vi.fn(async () => ['saved']);
+      const clearing = bridge.clearContext('ctx1', stored);
+      await waiting;
+      const shutdown = bridge.dispose();
+      release();
+      await expect(clearing).resolves.toEqual(['saved']);
+      await shutdown;
+      expect(clear).toHaveBeenCalledOnce();
+      expect(agents.created[0].handle.dispose).toHaveBeenCalledOnce();
+      expect(stored).toHaveBeenCalledOnce();
+    },
+  );
+
+  it('shares disposal with a concurrent context clear', async () => {
+    const { entry } = await bridge.ensureTask('t1', 'ctx1');
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let entered!: () => void;
+    const waiting = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    vi.mocked(entry.handle.agent.whenIdle).mockImplementationOnce(async () => {
+      entered();
+      await gate;
+    });
+    const clearing = bridge.clearContext('ctx1');
+    await waiting;
+    const shutdown = bridge.dispose();
+    await new Promise((resolve) => setImmediate(resolve));
+    release();
+    await Promise.all([clearing, shutdown]);
+    expect(entry.handle.dispose).toHaveBeenCalledOnce();
+  });
+
+  it('releases an agent created during unload and refuses rebinding', async () => {
+    let creationStarted!: () => void;
+    let releaseCreation!: () => void;
+    const started = new Promise<void>((resolve) => {
+      creationStarted = resolve;
+    });
+    const creationGate = new Promise<void>((resolve) => {
+      releaseCreation = resolve;
+    });
+    ctx.provide('agentPresets', {
+      resolve: async () => {
+        creationStarted();
+        await creationGate;
+        return { id: 'code' };
+      },
+      mount: async () => {},
+    });
+    const creating = bridge.ensureTask('t1', 'ctx1');
+    await started;
+
+    const shutdown = bridge.dispose();
+
+    releaseCreation();
+    await expect(creating).rejects.toThrow(/unload/);
+    await shutdown;
+    await expect(bridge.ensureTask('t2', 'ctx1')).rejects.toThrow(/unload/);
+    expect(agents.created[0].handle.dispose).toHaveBeenCalledOnce();
+  });
   it('waits for an in-flight creation and blocks rebinding through stored cleanup', async () => {
     let creationStarted!: () => void;
     let releaseCreation!: () => void;
@@ -2072,6 +2170,31 @@ describe('A2aBridge + DshAgentExecutor', () => {
       },
     );
 
+    it('does not start queued file preparation after shutdown begins', async () => {
+      const materializeFile = vi.fn(async () => ({ readablePath: '/remote/doc.docx' }));
+      ctx.provide('a2aFileMaterializer', { materializeFile });
+      const message = {
+        ...userMessage(''),
+        parts: [part({ $case: 'raw', value: Buffer.from(docBytes) }, DOCX, 'doc.docx')],
+      };
+      const executor = new DshAgentExecutor(bridge);
+      const first = new DefaultExecutionEventBus();
+      let shutdown: Promise<void> | undefined;
+      first.on('event', (event) => {
+        if (event.kind === 'task') shutdown = bridge.dispose();
+      });
+      const next = new DefaultExecutionEventBus();
+      const { isFinished } = collect(next);
+      await Promise.all([
+        executor.execute(requestContext(userMessage('first'), 't1', 'ctx1'), first),
+        executor.execute(requestContext(message, 't2', 'ctx1'), next),
+      ]);
+      expect(shutdown).toBeDefined();
+      await shutdown;
+      expect(isFinished()).toBe(true);
+      expect(materializeFile).not.toHaveBeenCalled();
+    });
+
     it('materializes non-image files without saving another host attachment', async () => {
       const store = fakeAttachments();
       const materializeFile = vi.fn(async () => ({ readablePath: '/sandbox/ctx1/doc.docx' }));
@@ -2223,12 +2346,11 @@ describe('A2aBridge + DshAgentExecutor', () => {
     it('degrades a failed download to a note instead of failing the turn', async () => {
       const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
       const store = fakeAttachments();
-      vi.stubGlobal(
-        'fetch',
-        vi.fn(async () => {
-          throw new TypeError('fetch failed');
-        }),
-      );
+      vi.mocked(lookup).mockRejectedValueOnce(new Error('DNS unavailable'));
+      onTestFinished(() => {
+        vi.mocked(lookup).mockReset();
+        spy.mockRestore();
+      });
       const message: Message = {
         ...userMessage('hi'),
         parts: [
@@ -2241,7 +2363,10 @@ describe('A2aBridge + DshAgentExecutor', () => {
       expect(agents.created[0].prompts[0]).toContain('not delivered');
       expect(statusUpdates(seen).at(-1)!.status?.state).toBe(TaskState.TASK_STATE_INPUT_REQUIRED);
       expect(spy.mock.calls.some(([p]) => String(p).includes('[dsh-a2a]'))).toBe(true);
-      spy.mockRestore();
+      expect(lookup).toHaveBeenCalledWith(
+        'cdn.example.com',
+        expect.objectContaining({ all: true }),
+      );
     });
 
     it('maps a data part onto JSON text instead of failing', async () => {

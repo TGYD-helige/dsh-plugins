@@ -125,7 +125,8 @@ export class A2aBridge {
   inbox?: NativeInbox;
   private readonly tasks = new Map<string, TaskEntry>(); // taskId → entry
   private readonly bySession = new Map<string, TaskEntry>(); // sessionId (== contextId) → entry
-  private readonly clearing = new Set<string>();
+  private shutdown?: Promise<void>;
+  private readonly clearing = new Map<string, Promise<void>>();
   private readonly creating = new Map<string, Set<Promise<unknown>>>();
   private readonly admissions = new AdmissionGate();
   private readonly executing = new Map<string, Set<Promise<void>>>();
@@ -204,6 +205,10 @@ export class A2aBridge {
     }
   }
 
+  private assertOpen(): void {
+    if (this.shutdown) throw new Error('A2A plugin is unloading.');
+  }
+
   /**
    * Resolve the live task entry, creating the session/agent when needed.
    * `freshTask` tells the executor to anchor the SDK's ResultManager with an
@@ -215,6 +220,7 @@ export class A2aBridge {
     taskId: string,
     contextId: string,
   ): Promise<{ entry: TaskEntry; freshTask: boolean }> {
+    this.assertOpen();
     const admission = this.admissions.acquire(contextId);
     const creation = admission.ready.then(() => this.ensureTaskInner(taskId, contextId));
     let pending = this.creating.get(contextId);
@@ -235,9 +241,9 @@ export class A2aBridge {
   private async ensureTaskInner(
     taskId: string,
     contextId: string,
-    clearing = false,
   ): Promise<{ entry: TaskEntry; freshTask: boolean }> {
-    if (this.clearing.has(contextId) && !clearing) throw new Error('Context is being cleared.');
+    this.assertOpen();
+    if (this.clearing.has(contextId)) throw new Error('Context is being cleared.');
     const existing = this.tasks.get(taskId);
     if (existing) return { entry: existing, freshTask: false };
 
@@ -269,15 +275,16 @@ export class A2aBridge {
     }
 
     const sessionId = SessionId(contextId);
-    const borrowed = this.inbox ? this.ctx.agents.get?.(sessionId) : undefined;
-    const handle = borrowed
-      ? { agent: borrowed, dispose: async () => {} }
-      : await this.createAgent(sessionId);
+    const { handle, borrowed } = await this.acquireAgent(sessionId);
+    if (this.shutdown) {
+      await handle.dispose();
+      throw new Error('A2A plugin is unloading.');
+    }
     const entry: TaskEntry = {
       taskId,
       sessionId,
       handle,
-      borrowed: !!borrowed,
+      borrowed,
       translator: new SessionTranslator(taskId, contextId, this.options.agentOptions?.model),
       bus: null,
       turnActive: false,
@@ -294,7 +301,15 @@ export class A2aBridge {
     return { entry, freshTask: true };
   }
 
-  private async createAgent(sessionId: SessionId): Promise<AgentHandle> {
+  private async acquireAgent(sessionId: SessionId, persisted = false) {
+    const borrowed = this.inbox ? this.ctx.agents.get?.(sessionId) : undefined;
+    const handle = borrowed
+      ? { agent: borrowed, dispose: async () => {} }
+      : await this.createAgent(sessionId, persisted);
+    return { handle, borrowed: !!borrowed };
+  }
+
+  private async createAgent(sessionId: SessionId, knownPersisted: boolean): Promise<AgentHandle> {
     const selection = this.resolveSelection();
 
     // The web profile disables the host-plane tool plugins — agents get tools
@@ -329,7 +344,7 @@ export class A2aBridge {
     const persistence = this.ctx.get('sessionPersistence') as
       | { stat(id: SessionId): Promise<unknown> }
       | undefined;
-    const persisted = await persistence?.stat(sessionId);
+    const persisted = knownPersisted || (await persistence?.stat(sessionId));
     return persisted
       ? await this.ctx.agents.resume({
           resumeSessionId: sessionId,
@@ -353,6 +368,8 @@ export class A2aBridge {
     signal?: AbortSignal,
     taskId = message.taskId,
   ): Promise<ContentBlock[]> {
+    this.assertOpen();
+    if (this.clearing.has(contextId)) throw new Error('Context is being cleared.');
     const abort = new AbortController();
     this.preparing.set(abort, { contextId, taskId });
     const readSignal = signal ? AbortSignal.any([signal, abort.signal]) : abort.signal;
@@ -379,6 +396,7 @@ export class A2aBridge {
 
   /** Reuse a still-bound inbox entry for the same scope, or bind a new one. */
   async ensureInboxContext(contextId: string, scope: string): Promise<TaskEntry> {
+    this.assertOpen();
     if (this.clearing.has(contextId)) throw new Error('Context is being cleared.');
     const existing = this.bySession.get(contextId);
     const entry =
@@ -536,6 +554,7 @@ export class A2aBridge {
 
   /** Include content preparation in the work a context clear must drain. */
   async trackExecution(contextId: string, run: () => Promise<void>): Promise<void> {
+    this.assertOpen();
     const execution = run();
     let pending = this.executing.get(contextId);
     if (!pending) {
@@ -573,6 +592,7 @@ export class A2aBridge {
         return;
       }
       await Promise.allSettled(previous);
+      this.assertOpen();
       if (this.clearing.has(entry.sessionId as string))
         throw new Error('Context is being cleared.');
       if (entry.terminalState) {
@@ -718,8 +738,15 @@ export class A2aBridge {
     contextId: string,
     clearStored: (liveIds: string[]) => Promise<string[]> = async (ids) => ids,
   ): Promise<string[]> {
+    this.assertOpen();
     if (this.clearing.has(contextId)) throw new Error('Context is already being cleared.');
-    this.clearing.add(contextId);
+    let finished!: () => void;
+    this.clearing.set(
+      contextId,
+      new Promise<void>((resolve) => {
+        finished = resolve;
+      }),
+    );
     for (const [abort, pending] of this.preparing)
       if (pending.contextId === contextId) abort.abort();
     try {
@@ -729,8 +756,17 @@ export class A2aBridge {
         const persistence = this.ctx.get('sessionPersistence') as
           | { stat(id: SessionId): Promise<unknown> }
           | undefined;
-        if (await persistence?.stat(SessionId(contextId)))
-          await this.ensureTaskInner(randomUUID(), contextId, true);
+        const id = SessionId(contextId);
+        if (await persistence?.stat(id)) {
+          // An accepted clear owns this temporary handle through unload. Never publish a task binding.
+          const { handle } = await this.acquireAgent(id, true);
+          try {
+            handle.agent.inbox?.clear();
+            await handle.agent.whenIdle();
+          } finally {
+            await handle.dispose();
+          }
+        }
       }
       const entry = this.bySession.get(contextId);
       if (entry) {
@@ -754,6 +790,7 @@ export class A2aBridge {
       return await clearStored(entry ? [entry.taskId] : []);
     } finally {
       this.clearing.delete(contextId);
+      finished();
     }
   }
 
@@ -783,19 +820,28 @@ export class A2aBridge {
   }
 
   /** Dispose every owned agent (plugin unload / server shutdown). */
-  async dispose(): Promise<void> {
+  dispose(): Promise<void> {
+    this.shutdown ??= Promise.resolve().then(() => this.drain());
+    return this.shutdown;
+  }
+
+  private async drain(): Promise<void> {
     for (const abort of this.preparing.keys()) abort.abort();
+    await Promise.all(this.clearing.values());
     try {
       await this.inbox?.shutdown();
     } catch (error) {
       console.error('[dsh-a2a] native inbox shutdown failed:', error);
     }
+    await Promise.allSettled([...this.creating.values()].flatMap((pending) => [...pending]));
     const entries = [...this.tasks.values()];
     this.tasks.clear();
     this.bySession.clear();
     for (const entry of entries) {
-      this.withdrawApprovals(entry);
       this.settleEntry(entry, 'Plugin unloaded.');
+    }
+    await Promise.allSettled([...this.executing.values()].flatMap((pending) => [...pending]));
+    for (const entry of entries) {
       try {
         await entry.handle.dispose();
       } catch (error) {

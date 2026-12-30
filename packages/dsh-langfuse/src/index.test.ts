@@ -405,7 +405,11 @@ describe('dsh-langfuse plugin', () => {
       secretKey: 'secret-inbox-test',
     });
     const session = sessionOf('queue');
-    const event = (phase: string, taskId?: string, taskIds?: string[]) =>
+    const event = (
+      phase: Parameters<Events['a2a/inbox']>[0]['phase'],
+      taskId?: string,
+      taskIds?: string[],
+    ) =>
       ctx.emit('a2a/inbox', {
         phase,
         contextId: 'queue',
@@ -470,7 +474,7 @@ describe('dsh-langfuse plugin', () => {
       secretKey: 'secret-inbox-test',
     });
     const session = sessionOf('native');
-    const inbox = (phase: string) =>
+    const inbox = (phase: Parameters<Events['a2a/inbox']>[0]['phase']) =>
       ctx.emit('a2a/inbox', {
         phase,
         contextId: 'native',
@@ -573,7 +577,7 @@ describe('dsh-langfuse plugin', () => {
       const session = sessionOf('native');
       const original = {
         contextId: 'native',
-        phase: 'resolved',
+        phase: 'resolved' as const,
         pending: 0,
         at: 1000,
         taskId: 'task-a',
@@ -1725,7 +1729,7 @@ describe('dsh-langfuse plugin', () => {
         secretKey: 'secret-inbox-test',
       });
       const session = sessionOf('native');
-      const inbox = (phase: string, taskId = 'task-a') =>
+      const inbox = (phase: Parameters<Events['a2a/inbox']>[0]['phase'], taskId = 'task-a') =>
         ctx.emit('a2a/inbox', {
           phase,
           contextId: session.id,

@@ -67,6 +67,11 @@ import {
   type DatabaseBackendUrlOptions,
   type DatabaseProvider,
 } from './backends/database.js';
+import {
+  ARCHIVE_IN_PROGRESS,
+  MESSAGE_COUNT_BASELINE_KEY,
+  TOKEN_BASELINE_KEY,
+} from './backends/database-records.js';
 import { compressionSnapshot } from './compaction.js';
 import { replayAssistant } from './message-results.js';
 import { mergeToolResult, projectEvent, toolResultCallId, usageSampleOf } from './projector.js';
@@ -293,9 +298,7 @@ interface SessionAccum {
 
 /** Metadata key for our usage bookkeeping — namespaced so other writers' fields never collide with it. */
 const LAST_USAGE_KEY = 'dsh-storage:lastUsage';
-const TOKEN_BASELINE_KEY = 'dsh-storage:token-baseline';
-const MESSAGE_COUNT_BASELINE_KEY = 'dsh-storage:message-count-baseline';
-const ARCHIVE_IN_PROGRESS = 'dsh-storage:archive-in-progress';
+
 const PARENT_SESSION_KEY = 'dsh-storage:parentSessionId';
 
 /** Shape-guarded restore of our usage sample from arbitrary metadata. */
@@ -484,6 +487,14 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
   // overlapping session or tool IDs never share rollups, caches, batches, or queues.
   const sessions = new Map<string, SessionAccum>();
   const toolCallMessages = new Map<string, Map<string, string>>();
+  function cachedSession(key: string, targetId: string | undefined) {
+    const stored = sessions.get(key);
+    if (stored?.targetId === targetId) return stored;
+    sessions.delete(key);
+    toolCallMessages.delete(key);
+    return undefined;
+  }
+
   const TOOL_CALL_CACHE_LIMIT = 1000;
   const requiresScope = router.isDynamic || Boolean(destinationRouter?.isDynamic);
   const scopeRegistry = new SessionScopeRegistry(requiresScope, resolver);
@@ -733,7 +744,7 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
           scope,
           async (backend, targetId) => {
             leasedTargetId = targetId ?? leasedTargetId;
-            const accum = sessions.get(scopedKey);
+            const accum = cachedSession(scopedKey, targetId);
             if (accum && !accum.metadata[ARCHIVE_IN_PROGRESS]) {
               // Freeze inside the session queue: all earlier events have now
               // committed, and this first baseline survives every retry until
@@ -869,12 +880,7 @@ export function apply(ctx: Context, config: StoragePluginConfig): void {
         await backend.upsertMessage(snapshot);
         return;
       }
-      let stored = sessions.get(scopedKey);
-      if (stored && stored.targetId !== targetId) {
-        sessions.delete(scopedKey);
-        toolCallMessages.delete(scopedKey);
-        stored = undefined;
-      }
+      let stored = cachedSession(scopedKey, targetId);
       if (!stored) {
         stored = { ...(await seedAccum(backend, sessionId)), targetId };
         sessions.set(scopedKey, stored);

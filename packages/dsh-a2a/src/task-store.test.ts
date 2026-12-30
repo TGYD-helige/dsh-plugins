@@ -402,6 +402,21 @@ describe('SanitizedTaskStore', () => {
     ).toEqual(['m1']);
   });
 
+  it('never merges a live text prefix from another scope into a checkpoint', async () => {
+    const store = new SanitizedTaskStore(new MemoryTaskStore());
+    const other = new ServerCallContext({ tenant: 'other' });
+    const working = (text: string) => {
+      const value = task(TaskState.TASK_STATE_WORKING);
+      const reply = agentTextMessage('t1', 'c1', text, 'answer');
+      value.status!.message = reply;
+      value.history.push(reply);
+      return value;
+    };
+    await store.save(working('first'), ctx);
+    await store.checkpoint(working('second'), other);
+    expect((await store.load('t1', other))?.history.at(-1)?.parts[0].content?.value).toBe('second');
+  });
+
   it('shows the complete text so far when polling a working task', async () => {
     const store = new SanitizedTaskStore(new MemoryTaskStore());
     const running = task(TaskState.TASK_STATE_WORKING);
